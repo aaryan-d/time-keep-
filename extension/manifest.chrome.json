@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "name": "Time Usage Tracker",
   "version": "0.1.0",
-  "description": "Tracks website activity and feeds it to the local Time Usage Tracker server (127.0.0.1:5600).",
+  "description": "Tracks website activity; feeds the local agent (default, 127.0.0.1:5600) or, in server mode, the main server directly.",
   "background": {
     "service_worker": "background.js"
   },

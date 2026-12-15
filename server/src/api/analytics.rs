@@ -12,8 +12,13 @@
 //! OWN device's web-event intervals are clipped out at query time too, so
 //! browser time is never double-counted as both an app row and website rows —
 //! including historical data ingested before agent-side suppression landed.
-//! Web events also carry `detail`/`detail_kind` (channel/subreddit/account) and
-//! `browser`, exposed via by_site/by_browser + `browser`/`detail_kind` filters.
+//! AUTHORITATIVE DEDUPE (§19): the same rule drives `/current` — when web
+//! (extension) events exist for a device+interval, the desktop browser-app row
+//! is SUPERSEDED by the web entry everywhere it overlaps (summary/timeline/
+//! top-apps/daily/trends/sunburst via cancel-out; /current via
+//! [`preferred_active`]). Web events also carry `detail`/`detail_kind`
+//! (channel/subreddit/account) and `browser`, exposed via by_site/by_browser +
+//! `browser`/`detail_kind` filters.
 
 use std::collections::{BTreeMap, HashMap};
 
@@ -536,6 +541,45 @@ fn date_str_from_day_index(idx: i64) -> String {
 // GET /api/v2/current — live latest merged event (§5.5)
 // ---------------------------------------------------------------------------
 
+/// AUTHORITATIVE DEDUPE (§19) for /current: when the latest active row is a
+/// browser-app WINDOW row, a same-device WEB row overlapping its interval
+/// SUPERSEDES it — the extension's website entry is the authoritative record of
+/// what the user is doing in that browser, while the desktop app row is only the
+/// generic fallback. This mirrors the query-time cancel-out below (browser time
+/// is counted once, as web) so /current never reports "Firefox" while the
+/// extension's web rows cover the same interval — even when the app row started
+/// LATER (recent_events orders by starttime DESC, so the app row would otherwise
+/// win). Non-browser apps, other devices, and non-overlapping rows are untouched.
+fn preferred_active<'a>(rows: &'a [EventRow], active: Option<&'a EventRow>) -> Option<&'a EventRow> {
+    let a = match active {
+        Some(a) => a,
+        None => return None,
+    };
+    if a.bucket_id != BUCKET_WINDOW {
+        return Some(a); // web/afk rows: nothing to supersede
+    }
+    let app = a.data.get("app").and_then(Value::as_str).unwrap_or("");
+    let exe = a.data.get("exe").and_then(Value::as_str).unwrap_or("");
+    if !is_browser_app(app, exe) {
+        return Some(a); // non-browser app: web events don't supersede it
+    }
+    // Latest same-device web row whose interval overlaps the window row.
+    let mut best: Option<&EventRow> = None;
+    for r in rows {
+        if r.bucket_id != BUCKET_WEB || r.device_id != a.device_id {
+            continue;
+        }
+        if r.starttime_ms > a.endtime_ms || r.endtime_ms < a.starttime_ms {
+            continue; // no overlap
+        }
+        match best {
+            Some(b) if r.starttime_ms <= b.starttime_ms => {}
+            _ => best = Some(r),
+        }
+    }
+    best.or(Some(a))
+}
+
 /// Elapsed for the latest row (§16.2 emission model — mirrors the agent's read
 /// side): an agent-bucket row (window/afk) still reading duration 0 is an OPEN
 /// segment — the activity continues until `now`, so elapsed = now - starttime.
@@ -572,6 +616,11 @@ pub async fn current(
             break;
         }
     }
+
+    // §19 AUTHORITATIVE DEDUPE: a browser-app row overlapping same-device web
+    // events is SUPERSEDED by the web entry — /current reports the website, not
+    // the generic browser app (browser time counted once, as web).
+    let active = preferred_active(&rows, active);
 
     // Idle wins when the latest afk event is "idle" AND its interval overlaps
     // the latest activity (or there is no activity) — an app segment overlapping
@@ -1074,6 +1123,10 @@ pub async fn devices(
 
 // ---------------------------------------------------------------------------
 // GET /api/v2/export (§5.5 — json|csv file download, grouped by day)
+//
+// Raw event view (idle overlaps NOT clipped), EXCEPT §19.2 supersede: browser-app
+// window rows covered by same-device web events emit their post-cancel-out
+// sub-intervals, so web-covered browser time contributes 0 ms here too.
 // ---------------------------------------------------------------------------
 
 pub async fn export(
@@ -1092,11 +1145,17 @@ pub async fn export(
     let rules = load_rules(&state.db, principal.user_id)?;
 
     let mut rows = state.db.events_in_range(principal.user_id, start, end, q.device.as_deref())?;
+    // §19.2 supersede source from UNFILTERED rows (filters never change cancellations).
+    let web_by_device = web_intervals_by_device(&rows);
     if let Some(cf) = q.category.as_deref() {
         rows.retain(|r| category_name(&rules, r).eq_ignore_ascii_case(cf));
     }
 
-    // Row objects (sorted by start → grouped-by-day naturally).
+    // Row objects (sorted by start → grouped-by-day naturally). §19.2: browser-app
+    // window rows covered by same-device web events emit their post-cancel-out
+    // sub-intervals here too — web-covered time contributes 0 ms in the export
+    // (fully covered rows drop out; fragmented remainders split into parts). Idle
+    // overlaps are NOT clipped: export stays the raw event view otherwise.
     let mut row_objs: Vec<Value> = Vec::with_capacity(rows.len());
     for row in &rows {
         let (kind, name) = match classify(row) {
@@ -1106,17 +1165,19 @@ pub async fn export(
             None => ("afk", String::new()), // afk not-idle: keep in exports, unlabeled
         };
         let cat = categorize(&rules, &row.data).map(|r| r.name.clone()).unwrap_or_default();
-        row_objs.push(json!({
-            "date": timeutil::local_date_str(row.starttime_ms, offset),
-            "start_ms": row.starttime_ms,
-            "end_ms": row.endtime_ms,
-            "type": kind,
-            "name": name,
-            "domain": row.data.get("domain").and_then(Value::as_str).unwrap_or(""),
-            "category": cat,
-            "device": row.device_id,
-            "duration_ms": row.endtime_ms - row.starttime_ms,
-        }));
+        for (s, e) in effective_intervals(row, &[], &web_by_device) {
+            row_objs.push(json!({
+                "date": timeutil::local_date_str(s, offset),
+                "start_ms": s,
+                "end_ms": e,
+                "type": kind,
+                "name": name,
+                "domain": row.data.get("domain").and_then(Value::as_str).unwrap_or(""),
+                "category": cat,
+                "device": row.device_id,
+                "duration_ms": e - s,
+            }));
+        }
     }
 
     let filename = format!("activity-timer-export.{fmt}");
@@ -1325,6 +1386,90 @@ mod tests {
             endtime_ms: start + dur,
             data: json!({}),
         }
+    }
+
+    fn row_on(bucket: &str, start: i64, dur: i64, device: &str, data: Value) -> EventRow {
+        EventRow {
+            id: 1,
+            bucket_id: bucket.to_string(),
+            device_id: device.to_string(),
+            starttime_ms: start,
+            endtime_ms: start + dur,
+            data,
+        }
+    }
+
+    // --- §19 authoritative dedupe: /current prefers web over browser-app rows ---
+
+    #[test]
+    fn current_prefers_web_over_overlapping_browser_app_row() {
+        // App row starts LATER (recent_events DESC would pick it) but the web
+        // interval covers it → the web entry supersedes.
+        let win = row_on(BUCKET_WINDOW, 5_000, 10_000, "dev", json!({"app": "Firefox", "exe": "firefox.exe"}));
+        let web = row_on(BUCKET_WEB, 3_000, 9_000, "dev", json!({"url": "https://reddit.com/r/rust"}));
+        let rows = vec![win, web];
+        let pref = preferred_active(&rows, Some(&rows[0])).unwrap();
+        assert_eq!(pref.bucket_id, BUCKET_WEB);
+    }
+
+    #[test]
+    fn browser_app_detected_by_name_without_exe_is_superseded() {
+        let win = row_on(BUCKET_WINDOW, 5_000, 10_000, "dev", json!({"app": "Librewolf"}));
+        let web = row_on(BUCKET_WEB, 4_000, 20_000, "dev", json!({"url": "https://youtube.com/"}));
+        let rows = vec![win, web];
+        let pref = preferred_active(&rows, Some(&rows[0])).unwrap();
+        assert_eq!(pref.bucket_id, BUCKET_WEB);
+    }
+
+    #[test]
+    fn browser_app_kept_when_no_web_overlap() {
+        // Web row ended before the app row started → no overlap → app stands.
+        let win = row_on(BUCKET_WINDOW, 10_000, 5_000, "dev", json!({"app": "Firefox", "exe": "firefox.exe"}));
+        let web = row_on(BUCKET_WEB, 1_000, 5_000, "dev", json!({"url": "https://reddit.com/"}));
+        let rows = vec![win, web];
+        let pref = preferred_active(&rows, Some(&rows[0])).unwrap();
+        assert_eq!(pref.bucket_id, BUCKET_WINDOW);
+    }
+
+    #[test]
+    fn other_devices_web_events_never_supersede() {
+        // Per-device scoping: another machine's browsing must not cancel this one.
+        let win = row_on(BUCKET_WINDOW, 5_000, 10_000, "dev-a", json!({"app": "Chrome", "exe": "chrome.exe"}));
+        let web = row_on(BUCKET_WEB, 3_000, 9_000, "dev-b", json!({"url": "https://reddit.com/"}));
+        let rows = vec![win, web];
+        let pref = preferred_active(&rows, Some(&rows[0])).unwrap();
+        assert_eq!(pref.bucket_id, BUCKET_WINDOW);
+    }
+
+    #[test]
+    fn non_browser_app_rows_are_never_superseded() {
+        // Web events overlapping a VS Code window row don't supersede it — the
+        // cancel-out (and this dedupe) only applies to browser apps.
+        let win = row_on(BUCKET_WINDOW, 5_000, 10_000, "dev", json!({"app": "Visual Studio Code", "exe": "code.exe"}));
+        let web = row_on(BUCKET_WEB, 3_000, 9_000, "dev", json!({"url": "https://reddit.com/"}));
+        let rows = vec![win, web];
+        let pref = preferred_active(&rows, Some(&rows[0])).unwrap();
+        assert_eq!(pref.bucket_id, BUCKET_WINDOW);
+    }
+
+    #[test]
+    fn latest_overlapping_web_row_wins_when_several_exist() {
+        let win = row_on(BUCKET_WINDOW, 5_000, 10_000, "dev", json!({"app": "Firefox", "exe": "firefox.exe"}));
+        let web_old = row_on(BUCKET_WEB, 1_000, 6_000, "dev", json!({"url": "https://old.example/"}));
+        let web_new = row_on(BUCKET_WEB, 4_000, 8_000, "dev", json!({"url": "https://new.example/"}));
+        let rows = vec![win, web_old, web_new];
+        let pref = preferred_active(&rows, Some(&rows[0])).unwrap();
+        assert_eq!(pref.bucket_id, BUCKET_WEB);
+        assert_eq!(pref.data.get("url").and_then(Value::as_str), Some("https://new.example/"));
+    }
+
+    #[test]
+    fn web_and_missing_active_rows_pass_through() {
+        let web = row_on(BUCKET_WEB, 3_000, 9_000, "dev", json!({"url": "https://reddit.com/"}));
+        let rows = vec![web.clone()];
+        let pref = preferred_active(&rows, Some(&rows[0])).unwrap();
+        assert_eq!(pref.bucket_id, BUCKET_WEB);
+        assert!(preferred_active(&rows, None).is_none());
     }
 
     #[test]

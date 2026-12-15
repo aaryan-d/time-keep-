@@ -1312,3 +1312,354 @@ async fn website_detail_browser_dimension_and_cancel_out() {
     assert_eq!(r.body["detail_kind"], json!("subreddit"));
     assert_eq!(r.body["browser"], json!("Firefox"));
 }
+
+/// §19.2 AUTHORITATIVE DEDUPE: for a device+interval covered by web events, the
+/// browser-app row is superseded EVERYWHERE — /current prefers the web entry
+/// (even though the app row starts LATER), and summary/timeline/top-apps/export
+/// contribute 0 ms for it. Browser time lands in exactly one source (web).
+#[tokio::test]
+async fn web_events_supersede_browser_app_row_everywhere() {
+    let (mut app, _path) = test_app_seeded("dedupe", "admin", "admin-pass-1").await;
+
+    let r = call(
+        &mut app,
+        Method::POST,
+        "/api/v2/auth/login",
+        None,
+        Some(json!({ "username": "admin", "password": "admin-pass-1" })),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK);
+    let token = r.body["token"].as_str().unwrap().to_string();
+
+    let now = timeutil::now_ms();
+    let base = now - 300_000; // 5 min ago — everything lands inside [0, range_end]
+    let range_end = now + 60_000;
+
+    // dev-dedupe (base-relative):
+    //   A web [base, base+90s]     reddit.com/r/rust browser=Firefox → Reddit/subreddit
+    //   B win [base+30s, base+60s] Firefox (firefox.exe) — FULLY covered by A
+    //     → superseded everywhere: 0 ms in summary/timeline/export, /current shows A.
+    let r = call(
+        &mut app,
+        Method::POST,
+        "/api/v2/ingest",
+        Some(&token),
+        Some(json!({
+            "device": { "id": "dev-dedupe", "hostname": "dedupe-pc", "os": "windows" },
+            "events": [
+                { "bucket": "aw-watcher-web", "timestamp_ms": base, "duration_ms": 90_000,
+                  "data": { "url": "https://reddit.com/r/rust", "title": "rust", "browser": "Firefox" } },
+                { "bucket": "aw-watcher-window", "timestamp_ms": base + 30_000, "duration_ms": 30_000,
+                  "data": { "app": "Firefox", "exe": "firefox.exe", "title": "rust" } },
+            ],
+        })),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert_eq!(r.body["inserted"], json!(2));
+
+    // ---- summary: browser time counted ONCE (web only) -----------------------
+    let r = call(
+        &mut app,
+        Method::GET,
+        &format!("/api/v2/summary?start_ms=0&end_ms={range_end}&device=dev-dedupe"),
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert_eq!(r.body["total_ms"].as_i64().unwrap(), 90_000, "browser time counted once (web only)");
+    let by_app = r.body["by_app"].as_array().unwrap();
+    assert!(
+        !by_app.iter().any(|a| a["name"] == json!("Firefox")),
+        "fully covered browser-app row must contribute 0 ms to by_app"
+    );
+    let by_site = r.body["by_site"].as_array().unwrap();
+    assert_eq!(by_site.len(), 1);
+    assert_eq!(by_site[0]["name"], json!("Reddit"));
+    assert_eq!(by_site[0]["ms"], json!(90_000));
+
+    // ---- timeline: no browser-app segment; only the web interval --------------
+    let r = call(
+        &mut app,
+        Method::GET,
+        &format!("/api/v2/timeline?start_ms=0&end_ms={range_end}&device=dev-dedupe"),
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK);
+    let intervals = r.body["intervals"].as_array().unwrap();
+    assert!(!intervals.iter().any(|t| t["name"] == json!("Firefox")), "browser-app row must not appear in the timeline");
+    assert_eq!(intervals.len(), 1);
+    assert_eq!(intervals[0]["name"], json!("Reddit"));
+    assert_eq!(intervals[0]["start_ms"].as_i64().unwrap(), base);
+    assert_eq!(intervals[0]["end_ms"].as_i64().unwrap(), base + 90_000);
+
+    // ---- /current: the WEB entry wins even though the app row starts LATER ----
+    let r = call(&mut app, Method::GET, "/api/v2/current?device=dev-dedupe", Some(&token), None).await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert_eq!(r.body["type"], json!("browser"), "/current must prefer the web entry over the browser-app row");
+    assert_ne!(r.body["type"], json!("app"));
+    assert_eq!(r.body["site"], json!("Reddit"));
+    assert_eq!(r.body["detail"], json!("rust"));
+    assert_eq!(r.body["browser"], json!("Firefox"));
+    assert_eq!(r.body["since_ms"].as_i64().unwrap(), base);
+    assert_eq!(r.body["duration_ms"].as_i64().unwrap(), 90_000);
+
+    // ---- export: web-covered browser time contributes 0 ms (row drops out) ----
+    let r = call(
+        &mut app,
+        Method::GET,
+        &format!("/api/v2/export?start_ms=0&end_ms={range_end}&device=dev-dedupe&format=json"),
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK);
+    let rows = r.body["rows"].as_array().unwrap();
+    assert!(
+        !rows.iter().any(|row| row["type"] == json!("app") && row["name"] == json!("Firefox")),
+        "fully covered browser-app row must not contribute ms to the export"
+    );
+    let web_row = rows.iter().find(|row| row["type"] == json!("browser")).expect("web row in export");
+    assert_eq!(web_row["duration_ms"].as_i64().unwrap(), 90_000);
+}
+
+/// §19.2 item 3 DIRECT-MODE PARITY: in direct mode there is NO agent-side
+/// cancel-out — the server's query-time cancel-out is the only guard, and it is
+/// device-scoped. With the extension reporting under the SAME device id as the
+/// agent (§19.1 alignment), exactly one source is counted per interval.
+#[tokio::test]
+async fn direct_mode_aligned_device_id_counts_browser_time_once() {
+    let (mut app, _path) = test_app_seeded("align", "admin", "admin-pass-1").await;
+
+    let r = call(
+        &mut app,
+        Method::POST,
+        "/api/v2/auth/login",
+        None,
+        Some(json!({ "username": "admin", "password": "admin-pass-1" })),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK);
+    let token = r.body["token"].as_str().unwrap().to_string();
+
+    let now = timeutil::now_ms();
+    let base = now - 300_000;
+    let range_end = now + 60_000;
+
+    // Batch 1 — the AGENT's relay shape (desktop watchers), device "dev-shared":
+    //   win [base+15s, base+45s] Chrome (chrome.exe), 30 s.
+    let r = call(
+        &mut app,
+        Method::POST,
+        "/api/v2/ingest",
+        Some(&token),
+        Some(json!({
+            "device": { "id": "dev-shared", "hostname": "shared-pc", "os": "windows" },
+            "events": [
+                { "bucket": "aw-watcher-window", "timestamp_ms": base + 15_000, "duration_ms": 30_000,
+                  "data": { "app": "Chrome", "exe": "chrome.exe", "title": "docs" } },
+            ],
+        })),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert_eq!(r.body["inserted"], json!(1));
+
+    // Batch 2 — the EXTENSION's direct server-mode shape (§5.4, same device id):
+    //   web [base, base+60s] youtube.com browser=Librewolf — FULLY covers the app row.
+    let r = call(
+        &mut app,
+        Method::POST,
+        "/api/v2/ingest",
+        Some(&token),
+        Some(json!({
+            "device": { "id": "dev-shared", "hostname": "shared-pc", "os": "windows" },
+            "events": [
+                { "bucket": "aw-watcher-web", "timestamp_ms": base, "duration_ms": 60_000,
+                  "data": { "url": "https://youtube.com/@LTT", "title": "LTT", "browser": "Librewolf" } },
+            ],
+        })),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert_eq!(r.body["inserted"], json!(1));
+
+    // Exactly one source counted: the web interval only (app row fully covered).
+    let r = call(
+        &mut app,
+        Method::GET,
+        &format!("/api/v2/summary?start_ms=0&end_ms={range_end}&device=dev-shared"),
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert_eq!(r.body["total_ms"].as_i64().unwrap(), 60_000, "exactly one source counted per interval");
+    let by_app = r.body["by_app"].as_array().unwrap();
+    assert!(!by_app.iter().any(|a| a["name"] == json!("Chrome")), "covered browser-app row contributes 0 ms");
+    let devices = r.body["devices"].as_array().unwrap();
+    assert_eq!(devices.len(), 1, "aligned sources land under ONE device");
+    assert_eq!(devices[0]["id"], json!("dev-shared"));
+    assert_eq!(devices[0]["ms"].as_i64().unwrap(), 60_000);
+
+    // /current prefers the web entry (app row starts later but is superseded).
+    let r = call(&mut app, Method::GET, "/api/v2/current?device=dev-shared", Some(&token), None).await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert_eq!(r.body["type"], json!("browser"));
+    assert_eq!(r.body["site"], json!("YouTube"));
+}
+
+/// §19.1 THE CRITICAL TRAP (pinned as documented behavior): when the agent and
+/// the extension report under DIFFERENT device ids, the per-device cancel-out
+/// cannot align them — both sources count and browser time double-counts for the
+/// overlap. This is exactly why direct mode MUST reuse the agent's device id
+/// (the extension reads it from the agent's /health at startup; see README).
+/// Per-device scoping itself stays intentional: genuinely separate machines must
+/// not cancel each other (pinned by website_detail_browser_dimension_and_cancel_out).
+#[tokio::test]
+async fn mismatched_device_ids_double_count_is_documented_behavior() {
+    let (mut app, _path) = test_app_seeded("mismatch", "admin", "admin-pass-1").await;
+
+    let r = call(
+        &mut app,
+        Method::POST,
+        "/api/v2/auth/login",
+        None,
+        Some(json!({ "username": "admin", "password": "admin-pass-1" })),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK);
+    let token = r.body["token"].as_str().unwrap().to_string();
+
+    let now = timeutil::now_ms();
+    let base = now - 300_000;
+    let range_end = now + 60_000;
+
+    // Agent under "dev-agent-x": win [base, base+60s] Firefox (firefox.exe).
+    let r = call(
+        &mut app,
+        Method::POST,
+        "/api/v2/ingest",
+        Some(&token),
+        Some(json!({
+            "device": { "id": "dev-agent-x", "hostname": "pc", "os": "windows" },
+            "events": [
+                { "bucket": "aw-watcher-window", "timestamp_ms": base, "duration_ms": 60_000,
+                  "data": { "app": "Firefox", "exe": "firefox.exe", "title": "wiki" } },
+            ],
+        })),
+    )
+    .await;
+    assert_eq!(r.body["inserted"], json!(1));
+
+    // Extension under a DIFFERENT id "ext-librewolf-…": web [base+15s, base+45s].
+    let r = call(
+        &mut app,
+        Method::POST,
+        "/api/v2/ingest",
+        Some(&token),
+        Some(json!({
+            "device": { "id": "ext-librewolf-0a1b2c3d4e5f6789" },
+            "events": [
+                { "bucket": "aw-watcher-web", "timestamp_ms": base + 15_000, "duration_ms": 30_000,
+                  "data": { "url": "https://reddit.com/r/rust", "browser": "Librewolf" } },
+            ],
+        })),
+    )
+    .await;
+    assert_eq!(r.body["inserted"], json!(1));
+
+    // DOCUMENTED double-count: 60 s (agent device) + 30 s (extension device) = 90 s.
+    // The fix is device-id alignment (§19.1), NOT cross-device cancel-out — two
+    // real machines browsing concurrently must each keep their own time.
+    let r = call(
+        &mut app,
+        Method::GET,
+        &format!("/api/v2/summary?start_ms=0&end_ms={range_end}"),
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert_eq!(r.body["total_ms"].as_i64().unwrap(), 90_000, "mismatched device ids double-count the overlap (documented)");
+    let devices = r.body["devices"].as_array().unwrap();
+    assert_eq!(devices.len(), 2);
+}
+
+/// The extension's DIRECT server-mode payload shape (§19.1) is accepted by
+/// /api/v2/ingest as-is: {device:{id, os, tz fields}, events:[{bucket, ...}]} —
+/// no new endpoint, enrichment + device clock registration applied.
+#[tokio::test]
+async fn server_mode_extension_payload_shape_accepted() {
+    let (mut app, _path) = test_app_seeded("shape", "admin", "admin-pass-1").await;
+
+    let r = call(
+        &mut app,
+        Method::POST,
+        "/api/v2/auth/login",
+        None,
+        Some(json!({ "username": "admin", "password": "admin-pass-1" })),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK);
+    let token = r.body["token"].as_str().unwrap().to_string();
+
+    let now = timeutil::now_ms();
+    // Exactly what background.js posts in server mode (device id auto-generated or
+    // agent-aligned; clock fields shipped so day boundaries follow the browser's TZ).
+    let r = call(
+        &mut app,
+        Method::POST,
+        "/api/v2/ingest",
+        Some(&token),
+        Some(json!({
+            "device": { "id": "ext-librewolf-0a1b2c3d4e5f6789", "os": "Win32", "tz_offset_min": 330, "tz_name": "India Standard Time" },
+            "events": [
+                { "bucket": "aw-watcher-web", "timestamp_ms": now - 10_000, "duration_ms": 5_000,
+                  "data": { "url": "https://github.com/aaryan-d/time-usage-tracker", "title": "repo", "browser": "Librewolf" } },
+            ],
+        })),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert_eq!(r.body["inserted"], json!(1));
+    assert_eq!(r.body["merged"], json!(0));
+    assert_eq!(r.body["rejected"], json!(0));
+
+    // Enrichment applied at ingest; device registered with its clock.
+    let r = call(&mut app, Method::GET, "/api/v2/current?device=ext-librewolf-0a1b2c3d4e5f6789", Some(&token), None).await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert_eq!(r.body["type"], json!("browser"));
+    assert_eq!(r.body["site"], json!("GitHub"));
+    assert_eq!(r.body["domain"], json!("github.com"));
+    assert_eq!(r.body["browser"], json!("Librewolf"));
+
+    let r = call(&mut app, Method::GET, "/api/v2/devices", Some(&token), None).await;
+    assert_eq!(r.status, StatusCode::OK);
+    let devs = r.body["devices"].as_array().unwrap();
+    assert_eq!(devs.len(), 1);
+    assert_eq!(devs[0]["tz_offset_min"], json!(330));
+    assert_eq!(devs[0]["tz_name"], json!("India Standard Time"));
+
+    // Heartbeat merge: the SAME timestamp+data re-sent with a grown duration merges.
+    let r = call(
+        &mut app,
+        Method::POST,
+        "/api/v2/ingest",
+        Some(&token),
+        Some(json!({
+            "device": { "id": "ext-librewolf-0a1b2c3d4e5f6789" },
+            "events": [
+                { "bucket": "aw-watcher-web", "timestamp_ms": now - 10_000, "duration_ms": 20_000,
+                  "data": { "url": "https://github.com/aaryan-d/time-usage-tracker", "title": "repo", "browser": "Librewolf" } },
+            ],
+        })),
+    )
+    .await;
+    assert_eq!(r.body["inserted"], json!(0));
+    assert_eq!(r.body["merged"], json!(1));
+}

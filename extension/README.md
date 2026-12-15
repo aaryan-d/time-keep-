@@ -1,13 +1,27 @@
 # Browser Extensions — Activity Timer
 
 Website-tracking extensions for **Librewolf**, **Zen Browser** (both Gecko/Firefox forks), and
-**Opera** (Chromium). One shared codebase, two manifests, no dependencies. The extensions talk
-**only to the local agent** (`activity-timer-agent.exe`), which caches events locally and relays
-them to the remote main server (plan.md §3.3 / §6 / §18). The extension never talks to the server
-directly.
+**Opera** (Chromium). One shared codebase, two manifests, no dependencies. The extensions have two
+**target modes** (plan.md §19.1) — the default is the local agent; an opt-in mode talks straight to
+the main server:
 
-> **Ordering (plan.md §18):** browser integration comes *after* the desktop agent. Download, run,
-> and set up `activity-timer-agent.exe` first (§17 setup flow), then install an extension.
+| Mode | `storage.local` keys | Event POST | Popup reads |
+|---|---|---|---|
+| **agent** — DEFAULT | `agent_port` (default 5600) | `POST http://127.0.0.1:<agent_port>/api/v1/buckets/aw-watcher-web/events`, body `{"events":[…]}` | agent `/api/v1/current` + `/api/v1/summary` |
+| **server** — DIRECT (opt-in) | `target_mode="server"`, `server_host`, `server_port`, `api_key`, `device_id` | `POST http://<server_host>:<server_port>/api/v2/ingest` with `Authorization: Bearer <api_key>`, body `{device:{id,…}, events:[{bucket:"aw-watcher-web",…}]}` (the existing §5.4 shape — no new endpoint) | server `/api/v2/current` + `/api/v2/summary` with the same Bearer key |
+
+- `target_mode` absent → `"agent"` → today's behavior untouched (backward compat). A bare `mode` key
+  is also accepted as an alias for `target_mode`.
+- Live retarget: switching mode/host/port in `storage.local` takes effect immediately (the background
+  script listens on `storage.onChanged`); buffered events retry against the NEW target. No extension
+  reload needed. The popup picks changes up on its next refresh.
+- **Ordering (plan.md §18/§19.1):** agent-first (§17 setup → §18 install) remains the DEFAULT and
+  recommended path; direct mode is for agent-less machines or pointing the extension straight at a
+  remote server.
+
+> **Ordering caveat (plan.md §18):** with the default agent mode, browser integration comes *after*
+> the desktop agent. Download, run, and set up `activity-timer-agent.exe` first (§17 setup flow), then
+> install an extension.
 
 ## Browser matrix — which built folder each browser loads
 
@@ -24,16 +38,75 @@ unchanged. The temporary-add-on restart caveat applies identically (see the Zen 
 
 | File | Purpose |
 |---|---|
-| `background.js` | Shared tracking logic (WebExtension API; `browser ?? chrome`) — posts tab events to the local agent |
-| `popup.html` / `popup.js` / `popup.css` | Dark toolbar widget: current activity + today's top sites/apps, read from the agent |
+| `background.js` | Shared tracking logic (WebExtension API; `browser ?? chrome`) — posts tab events to the configured target (agent or server) |
+| `popup.html` / `popup.js` / `popup.css` | Dark toolbar widget: current activity + today's top sites/apps, read from the configured target |
 | `manifest.firefox.json` | Librewolf **and Zen** manifest (MV3, `background.scripts`, gecko id `time-usage-tracker@local.dev`) |
 | `manifest.chrome.json` | Opera/Chromium manifest (MV3, `service_worker`) |
 | `build-extension.ps1` | Produces loadable `firefox\` and `chrome\` folders |
+| `smoke-test.mjs` | Stubbed-runtime tests for the target modes (`node extension\smoke-test.mjs`) — not shipped in the built folders |
 
-## Prerequisite: the local agent must be set up and running (§17)
+## Target-mode configuration (storage.local)
 
-The extensions POST to **`http://127.0.0.1:<port>/api/v1/buckets/aw-watcher-web/events`** where
-`<port>` defaults to **5600**. That port is served by `activity-timer-agent.exe`, which:
+Set the keys from the extension's debug console (Librewolf/Zen: `about:debugging` → *Inspect* next to
+the loaded add-on; Opera: `opera://extensions` → inspect the service worker / popup):
+
+```js
+// --- agent mode (default — nothing to set; these are just the defaults) ---
+browser.storage.local.set({ agent_port: 5600 });
+
+// --- server mode (DIRECT) ---
+browser.storage.local.set({
+  target_mode: "server",          // "agent" (default) | "server"
+  server_host: "my.server.example", // default 127.0.0.1
+  server_port: 5601,              // default 5600 — see the co-location rule below
+  api_key: "atk_...",             // per-user API key from the server UI (§5.3) — REQUIRED in server mode
+  device_id: "dev-abc123",        // optional — see Device-id alignment below; auto-resolved otherwise
+});
+```
+
+- **agent mode:** events go to the local agent, which enriches domain/site, caches locally, and relays
+  batches to the main server (§3.2/§6). The popup reads the agent's `/api/v1/current` + `/summary`.
+- **server mode:** events are stamped with `bucket:"aw-watcher-web"` and POSTed straight to
+  `/api/v2/ingest` with the Bearer key; the device block also ships the browser machine's clock
+  (`tz_offset_min`/`tz_name`, positive = east of UTC — same convention as the agent) so the server's
+  day boundaries follow it. The popup reads `/api/v2/current` + `/summary` with the same key.
+- **Pause awareness (§5.4):** while tracking is paused the server answers `200 {paused:true}` and
+  inserts nothing — the extension HOLDS the batch in its buffer and retries via the 60 s alarm (the
+  agent-mode equivalent is the agent's `503`-while-paused). Nothing is lost either way.
+- **Security note (§19.1):** the API key lives in `storage.local` (the browser profile) — same exposure
+  class as the agent's gitignored `agent.toml`; never committed, never echoed into the popup UI.
+- Reset everything: `browser.storage.local.remove(["target_mode","server_host","server_port","api_key","device_id","agent_port"])`.
+
+## Device-id alignment (§19.1/§19.2 — the critical trap)
+
+**Why it matters:** in DIRECT server mode there is **no agent-side cancel-out** (the extension talks
+to the server itself), so the server's query-time dedupe is the only guard — and it is **per-device**.
+If the desktop agent is ALSO running on that machine and reports under a DIFFERENT device id, the
+agent's browser-app rows (device A) and the extension's web rows (device B) sit on two devices,
+neither cancels the other, and **browser time double-counts** for the overlap.
+
+**How alignment is achieved (automatic):** when the extension switches into server mode it reads the
+local agent's `GET http://127.0.0.1:<agent_port>/health` **once** (3 s timeout, best-effort) and reuses
+the agent's `device_id` — so both sources land under ONE device id and the server's cancel-out dedupes
+them. Resolution order:
+
+1. An explicit `device_id` in `storage.local` always wins (never overwritten). Copy the agent's id from
+   its `/health`, the §17 status page, or the server's `/api/v2/devices` if you prefer setting it by hand.
+2. Otherwise the agent's `/health` is read once at startup / mode-switch; its id is reused + persisted.
+3. With no agent reachable, a stable generated id `ext-<brand>-<random hex>` (e.g.
+   `ext-librewolf-1a2b3c4d5e6f7a8b`) is persisted. A previously GENERATED id is re-checked against
+   `/health` on later startups, so alignment happens automatically as soon as an agent appears.
+
+If the ids ever mismatch (agent down at switch time, agent reinstalled with a new id), browser time
+double-counts for the overlap until you align: set `device_id` to the agent's current id (step 1) or
+remove `device_id` and reload the extension (steps 2–3 re-run). Genuinely separate machines keep their
+own device ids — that scoping is intentional (two machines browsing concurrently must not cancel each
+other out).
+
+## Prerequisite: the local agent must be set up and running (§17) — agent mode
+
+In the DEFAULT agent mode the extensions POST to **`http://127.0.0.1:<port>/api/v1/buckets/aw-watcher-web/events`**
+where `<port>` defaults to **5600**. That port is served by `activity-timer-agent.exe`, which:
 
 - caches events in a local SQLite DB and answers `/current` + `/summary` instantly;
 - relays batches to the main server (`POST /api/v2/ingest`, API-key auth) every ~10 s or ≥50 rows,
@@ -44,27 +117,43 @@ The extensions POST to **`http://127.0.0.1:<port>/api/v1/buckets/aw-watcher-web/
 JSON with `"ok": true`. If `server_reachable` is `false`, the agent is up but cannot reach the main
 server (events queue locally and are forwarded when it comes back).
 
-## Where the agent port comes from / configuring it
+In **server mode** the agent is optional — the extension talks to the server directly (see above).
 
-- The agent listens on whatever `local_port` says in `agent.toml` (default **5600**). The §17
-  post-setup status page (`http://127.0.0.1:<port>/status`) displays the **Agent port + version**,
-  so you can copy it into the extension if you changed `local_port`.
-- The extension reads **`agent_port` from `storage.local`**; if absent, it uses **5600**. Both
-  `background.js` (event POSTs) and `popup.js` (`/current`, `/summary`) honor it.
-- Set it from the extension's debug console (Librewolf/Zen: `about:debugging` → *Inspect* next to
-  the loaded add-on; Opera: `opera://extensions` → inspect the service worker / popup):
+## Port separation (§19.3) + host_permissions caveat
 
-  ```js
-  browser.storage.local.set({ agent_port: 5601 }); // or chrome.storage.local in Opera
-  ```
+| Component | Port | Notes |
+|---|---|---|
+| Agent `local_port` | **5600** default | loopback `127.0.0.1` bind only; `agent.toml` / §17 setup page |
+| Server (bare/remote) | **5600** default | binds `0.0.0.0` (`server\src\main.rs --port`) |
+| Server (Docker) | **18445 → 5600** mapped | `docker-compose.yml` |
+| Extension target port | `agent_port` default **5600** (agent mode) / `server_port` default **5600** (server mode) | `storage.local` |
 
-  A live change takes effect immediately (the background script listens on `storage.onChanged` and
-  retries its buffer against the new port). The popup picks it up on the next refresh. Reset with
-  `browser.storage.local.remove("agent_port")`.
-- **Caveat:** both manifests declare `host_permissions` for `http://localhost:5600/*` and
-  `http://127.0.0.1:5600/*` only. **If you change the agent port, add the new port to
-  `host_permissions` in `manifest.firefox.json` and `manifest.chrome.json`, then re-run the build
-  script** — otherwise the browser blocks the requests.
+**Co-location rule:** when agent + server run on the SAME machine they must not share a port — the
+agent stays **5600**, the server moves to **5601** (`activity-timer-server.exe --port 5601`, or Docker
+on 18445). The agent binds loopback, the server binds 0.0.0.0; a collision makes one bind fail at
+startup. Then set the extension's `server_port: 5601` (server mode) — agent mode keeps using
+`agent_port: 5600`. The §17 post-setup status page shows the agent's **local_port**, so you know what
+to put in `agent_port`.
+
+**host_permissions caveat (hard):** both manifests declare
+`host_permissions: ["http://localhost:5600/*", "http://127.0.0.1:5600/*"]` — port **5600 only**.
+Any non-default target requires editing `host_permissions` in `manifest.firefox.json` AND
+`manifest.chrome.json`, then re-running `build-extension.ps1` — otherwise the browser blocks the
+requests:
+
+- agent on 5601 → add `http://localhost:5601/*` + `http://127.0.0.1:5601/*`;
+- direct-to-server co-located on 5601 (or Docker's 18445) → add that port's entries;
+- a REMOTE server host → add `http://<server_host>:<port>/*` (and `https://…` if the server is behind
+  TLS — note plain `http` to a remote host exposes the API key on the wire; prefer TLS/reverse proxy).
+
+Example addition for a co-located setup:
+
+```json
+"host_permissions": [
+  "http://localhost:5600/*", "http://127.0.0.1:5600/*",
+  "http://localhost:5601/*", "http://127.0.0.1:5601/*"
+]
+```
 
 ## Build (always step 0, all browsers)
 
@@ -76,44 +165,60 @@ powershell -ExecutionPolicy Bypass -File extension\build-extension.ps1
 This creates `extension\firefox\` and `extension\chrome\`, each containing the right manifest
 copied as `manifest.json` plus the shared files (`background.js`, `popup.html`, `popup.js`,
 `popup.css`) — ready to load or zip. The script validates both manifests as JSON before copying.
-There is **no Zen-specific build** — Zen loads the same `firefox\` folder.
+There is **no Zen-specific build** — Zen loads the same `firefox\` folder. The built folder IS the
+Librewolf release artifact (§19.5); permanent install later = zip it for AMO signing (out of scope).
 
-## How the extension talks to the local agent
+After code changes, sanity-check without a browser:
 
-- **Events:** tab state changes are POSTed to
+```powershell
+node --check extension\background.js
+node --check extension\popup.js
+node extension\smoke-test.mjs   # stubbed-runtime target-mode tests
+```
+
+## How the extension talks to its target
+
+- **Events (agent mode):** tab state changes are POSTed to
   `http://127.0.0.1:<port>/api/v1/buckets/aw-watcher-web/events` as
   `{"events":[{"timestamp_ms","duration_ms","data":{"url","title","browser"}}]}` (ActivityWatch
   `aw-watcher-web` bucket shape). The agent enriches domain/site itself, auto-creates the bucket,
   and queues the batch for server relay.
+- **Events (server mode):** same events, but POSTed to `/api/v2/ingest` as
+  `{device:{id, os?, tz_offset_min?, tz_name?}, events:[{bucket:"aw-watcher-web", timestamp_ms, duration_ms, data}]}`
+  with `Authorization: Bearer <api_key>`. The server enriches domain/site/detail at ingest (§5.4) and
+  auto-creates device + bucket on first sight.
 - **Browser brand:** every event's `data` carries `browser`, detected from the user agent —
   one of `Librewolf`, `Opera`, `Firefox`, `Edge`, `Chrome`, or `Browser`. This lets the server label
   browser-directed website time, so the dashboard can show **"Librewolf · YouTube"** style labels and
   filter by browser.
 - **Heartbeat merge:** heartbeats re-send the same `timestamp_ms` + `data` with a growing
-  `duration_ms`, so the agent's merge-on-ingest folds them into ONE growing event (no row spam).
+  `duration_ms`, so merge-on-ingest folds them into ONE growing event (no row spam) — in both modes.
   Sent on state change, on the 60 s alarm, and at most every 30 s while active.
 - **Filtering:** only `http`/`https` URLs are tracked; `about:`, `moz-extension:`, `chrome:`,
-  `file:` etc. are skipped.
-- **Buffering on agent-down:** if the agent is down (or paused — it answers `503` while tracking is
-  paused), events are buffered in `storage.local` (cap 500) and retried with exponential backoff
-  (1 s → 60 s cap); delivery order is preserved. Nothing is lost. The agent itself relays to the
-  server (§3.2/§6).
-- **Popup:** reads `GET /api/v1/current` + `GET /api/v1/summary` from the same port.
+  `file:` etc. are skipped. URL → channel/subreddit/account enrichment is SERVER-SIDE (§19.4) — the
+  extension ships raw `{url, title, browser}` only, so the known-site list grows without an
+  extension update.
+- **Buffering:** if the target is down (or paused), events are buffered in `storage.local` (cap 500)
+  and retried with exponential backoff (1 s → 60 s cap); delivery order is preserved. Nothing is lost.
+  Event-driven only — no polling (§19.4): tab listeners + one 60 s alarm for re-check/retry.
+- **Popup:** reads `GET …/current` + `GET …/summary` from the configured target (agent v1 or server v2
+  + Bearer key). On-demand only — it fetches when opened/refreshed; the 1 s tick just re-renders the
+  duration readout.
 
 ---
 
 ## Install — Librewolf (step by step)
 
 1. **Build** the extension folders (command above), or use a previous build if code is unchanged.
-2. **Agent prerequisite:** confirm `activity-timer-agent.exe` is set up (§17) and running —
+2. **Agent prerequisite (agent mode):** confirm `activity-timer-agent.exe` is set up (§17) and running —
    `http://127.0.0.1:5600/health` returns `"ok": true` (use your configured port / the status page).
+   In server mode this step is optional — configure the target keys instead.
 3. Open Librewolf → address bar → **`about:debugging#/runtime/this-firefox`**.
 4. Click **"Load Temporary Add-on…"**.
 5. Navigate to `extension\firefox\` and select **`manifest.json`** (selecting any file inside the
    built folder works too).
 6. If the icon isn't visible, use the puzzle-piece (**toolbar → Manage extension**) and pin
-   **Time Usage Tracker**. Click the toolbar icon: the popup shows the current site + today's
-   totals (agent `/current` + `/summary`).
+   **Time Usage Tracker**. Click the toolbar icon: the popup shows the current site + today's totals.
 7. **Verify:** open a website → the popup shows it within a moment; agent `/health` shows
    `queued_events` climbing briefly then draining as the agent relays (~10 s flush). Server-side,
    the event appears in the server UI under your §17 setup user within ~10 s.
@@ -121,8 +226,8 @@ There is **no Zen-specific build** — Zen loads the same `firefox\` folder.
    re-load) the temporary add-on.
 
 **Important caveat:** temporary add-ons are **removed when Librewolf restarts** — you must re-load
-them after every restart. A permanent install later = zip the `firefox\` folder and submit it to
-AMO (addons.mozilla.org) for signing, then install the signed `.xpi` (out of scope for v2).
+them after every restart (§19.5). A permanent install later = zip the `firefox\` folder and submit it
+to AMO (addons.mozilla.org) for signing, then install the signed `.xpi` (out of scope for v2).
 
 **Librewolf privacy notes:** `resistFingerprinting` and policy greppings do **not** block fetches
 to `http://127.0.0.1:5600` — the extension declares explicit localhost/127.0.0.1
@@ -138,15 +243,14 @@ Zen-specific build exists.
 2. **Agent prerequisite:** same as Librewolf — `http://127.0.0.1:5600/health` → `"ok": true`.
 3. Open Zen → address bar → **`about:debugging#/runtime/this-firefox`**.
 4. Click **"Load Temporary Add-on…"** and select `extension\firefox\manifest.json`.
-5. Pin the toolbar icon if needed; the popup behaves identically to Librewolf (agent `/current` +
-   `/summary`).
+5. Pin the toolbar icon if needed; the popup behaves identically to Librewolf.
 6. **Verify:** same checklist as Librewolf — open a site, check the popup, then confirm the event
    appears server-side under the §17 setup user within ~10 s (relay flush).
 7. **After code changes:** re-run the build script, then reload/re-load in `about:debugging`.
 
 **Restart caveat (identical to Librewolf):** temporary add-ons are **removed when Zen restarts** —
-re-load after every restart. Permanent install later = zip the `firefox\` folder and submit to AMO
-for signing; install the signed `.xpi` (out of scope for v2).
+re-load after every restart (§19.5). Permanent install later = zip the `firefox\` folder and submit to
+AMO for signing; install the signed `.xpi` (out of scope for v2).
 
 **Zen privacy-default check:** Zen ships stricter privacy defaults than stock Firefox. The
 extension's explicit `http://127.0.0.1:5600/*` / `http://localhost:5600/*` `host_permissions` are
@@ -162,8 +266,8 @@ Librewolf privacy note). The fix is documentation/allowlisting, not code.
 4. Enable **Developer mode** (top-right toggle).
 5. **Load unpacked** → select the built `extension\chrome\` folder.
 6. Pin the toolbar icon if needed; verify exactly as above: open a site, check the popup widget and
-   the agent's `/health`, then confirm the event appears server-side under the §17 setup user
-   within ~10 s.
+    the agent's `/health`, then confirm the event appears server-side under the §17 setup user
+    within ~10 s.
 7. **After code changes:** re-run the build script, then `opera://extensions` → refresh icon on the
    extension (no restart caveat — unpacked loads persist).
 
@@ -176,20 +280,38 @@ extension (plan.md §9 note carries over).
 
 ## Verification checklist (run in EVERY browser)
 
+Agent mode (default):
+
 1. Agent `GET /health` reachable and `"server_reachable": true`.
 2. Popup widget shows the open site (agent-side, instant).
 3. Agent `GET /api/v1/summary` includes the site within seconds (local cache).
 4. **Server-side:** the event appears in the server UI under the §17 setup user within ~10 s
    (relay flush), with domain/site enrichment applied.
 
-If step 4 fails while steps 1–3 pass, the agent→server relay is the suspect (check `agent.toml`
-host/port/key and `server_reachable`), not the extension. If steps 2–3 fail, check the browser's
-privacy/allowlist notes for that browser above.
+Server mode (direct):
+
+1. `target_mode`/`server_host`/`server_port`/`api_key` set; non-default port/host covered by
+   `host_permissions` (see the caveat above) and the extension rebuilt/reloaded.
+2. Popup widget shows the open site within seconds (server `/api/v2/current`).
+3. Server `GET /api/v2/summary` includes the site immediately, enriched (domain/site/detail).
+4. **Dedupe check (§19.2):** with the desktop agent also active on that machine, browser time is
+   counted ONCE — confirm the extension's `device_id` matches the agent's (`/health` → `device_id`,
+   or server `/api/v2/devices` shows ONE device for the machine), and the server UI/dashboard shows
+   website rows, not a duplicated browser-app row.
+
+If step 4 fails in agent mode while steps 1–3 pass, the agent→server relay is the suspect (check
+`agent.toml` host/port/key and `server_reachable`), not the extension. If steps 2–3 fail, check the
+browser's privacy/allowlist notes for that browser above.
 
 ## Notes
 
-- Manifests keep the v1 display name ("Time Usage Tracker") and extension id; only the target
-  changed (local agent instead of the old local server). The agent serves the identical v1-shaped
-  endpoints, so no protocol change was needed.
-- `host_permissions` cover port 5600 only — see **Where the agent port comes from** above before
-  changing ports.
+- Manifests keep the v1 display name ("Time Usage Tracker") and extension id; §19 only adds the
+  target-mode settings + port caveat documentation — manifests are otherwise unchanged (§19.5: build
+  script output unchanged).
+- `host_permissions` cover port 5600 only — see **Port separation (§19.3)** above before changing
+  ports or targeting a remote host.
+- Server-side dedupe is authoritative (§19.2): web (extension) events supersede desktop browser-app
+  rows for the same device+interval in summary/timeline/top-apps/daily/trends/sunburst/export, and
+  `/current` prefers the web entry — so browser time is never recorded twice when agent + extension
+  are both active (agent mode: suppress at ingest + cancel at query; direct mode: cancel at query with
+  aligned device ids).

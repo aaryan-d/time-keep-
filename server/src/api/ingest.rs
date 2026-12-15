@@ -2,6 +2,13 @@
 //!
 //! POST /api/v2/ingest {device:{id,hostname,os}, events:[{bucket,timestamp_ms,
 //! duration_ms,data}]} → {inserted, merged, rejected}.
+//! - Batches come from the local agent's relay (§3.2) OR — in the extension's
+//!   DIRECT server mode (plan §19.1) — straight from a browser extension: the
+//!   SAME shape with `bucket:"aw-watcher-web"` events and a stable extension
+//!   device id. Device-id alignment matters here: when the agent also runs on
+//!   that machine it must report the SAME device id (§19.1/§19.2), else its
+//!   browser-app rows and the extension's web rows land under two devices and
+//!   the per-device cancel-out can't dedupe them (browser time double-counts).
 //! - Auto-creates device + buckets on first sight.
 //! - Heartbeat merge per pinned v1 semantics (§13) — idempotent retries.
 //! - Browser events enriched (domain/site from url).

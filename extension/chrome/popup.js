@@ -1,32 +1,61 @@
 /* Activity Timer popup widget — vanilla JS, no dependencies.
- * Talks to the LOCAL AGENT (activity-timer-agent) per plan.md §6 — the agent
- * serves the v1-shaped endpoints and relays events to the main server:
- *   GET /api/v1/current  -> {type, app, title, exe, url, domain, site, since_ms, duration_ms}
- *   GET /api/v1/summary  -> {start_ms, end_ms, total_ms, idle_ms, by_app[], by_site[], timeline[]}
- * The agent port is configurable via storage.local `agent_port` (default 5600) —
- * the same key background.js uses.
+ * TARGET MODES (plan §19.1; storage.local `target_mode` — the same keys
+ * background.js uses):
+ *   agent  (default) → the LOCAL AGENT (activity-timer-agent), plan.md §6:
+ *     GET http://127.0.0.1:<agent_port>/api/v1/current + /api/v1/summary
+ *     -> {type, app, title, exe, url, domain, site, since_ms, duration_ms} /
+ *        {start_ms, end_ms, total_ms, idle_ms, by_app[], by_site[], timeline[]}
+ *   server           → the MAIN SERVER directly (plan.md §5.5), Bearer api_key:
+ *     GET http://<server_host>:<server_port>/api/v2/current + /api/v2/summary
+ * Keys: target_mode ("agent"|"server"), agent_port (5600), server_host
+ * (127.0.0.1), server_port (5600 — co-located agent+server: run the server on
+ * 5601 and set this), api_key (required in server mode; never echoed into the
+ * UI). The popup fetches only when opened or refreshed — no polling is added.
  */
 
 "use strict";
 
 const DEFAULT_AGENT_PORT = 5600; // same default + storage key as background.js
+const DEFAULT_SERVER_HOST = "127.0.0.1"; // server-mode default (storage.local `server_host`)
+const DEFAULT_SERVER_PORT = 5600;        // server-mode default (storage.local `server_port`)
 const MAX_ROWS_PER_KIND = 5; // top sites + top apps shown as bars
+
+const target = {
+  mode: "agent",
+  agentPort: DEFAULT_AGENT_PORT,
+  serverHost: DEFAULT_SERVER_HOST,
+  serverPort: DEFAULT_SERVER_PORT,
+  apiKey: "",
+};
 
 let apiBase = "http://127.0.0.1:" + DEFAULT_AGENT_PORT + "/api/v1";
 
-/** Read `agent_port` from storage.local (set per README); fall back to 5600. */
-function loadApiBase() {
+function normalizePort(value, fallback) {
+  const p = Number(value);
+  return Number.isInteger(p) && p > 0 && p <= 65535 ? p : fallback;
+}
+
+/** Read the target keys from storage.local (set per README); fall back to defaults. */
+function loadTarget() {
   const api = globalThis.browser ?? globalThis.chrome;
-  return Promise.resolve(api.storage.local.get("agent_port"))
+  // `target_mode` is canonical (§19.1); a bare `mode` key is accepted as an alias.
+  return Promise.resolve(api.storage.local.get(["target_mode", "mode", "agent_port", "server_host", "server_port", "api_key"]))
     .then((stored) => {
-      const p = Number(stored && stored.agent_port);
-      const port = Number.isInteger(p) && p > 0 && p <= 65535 ? p : DEFAULT_AGENT_PORT;
-      apiBase = "http://127.0.0.1:" + port + "/api/v1";
+      const s = stored || {};
+      target.mode = s.target_mode === "server" || s.mode === "server" ? "server" : "agent";
+      target.agentPort = normalizePort(s.agent_port, DEFAULT_AGENT_PORT);
+      const host = typeof s.server_host === "string" && s.server_host.trim().length > 0 ? s.server_host.trim() : DEFAULT_SERVER_HOST;
+      target.serverHost = host;
+      target.serverPort = normalizePort(s.server_port, DEFAULT_SERVER_PORT);
+      target.apiKey = typeof s.api_key === "string" ? s.api_key.trim() : "";
+      apiBase = target.mode === "server"
+        ? `http://${target.serverHost}:${target.serverPort}/api/v2`
+        : `http://127.0.0.1:${target.agentPort}/api/v1`;
     })
     .catch(() => { /* keep the default base */ });
 }
 
-let currentBaseMs = 0;   // duration_ms reported by the agent for "current"
+let currentBaseMs = 0;   // duration_ms reported by the target for "current"
 let currentBaseAt = 0;   // Date.now() when that reading was taken
 let tickTimer = null;
 
@@ -56,8 +85,12 @@ function domainOf(url) {
 async function getJson(path) {
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), 5000);
+  const headers = {};
+  if (target.mode === "server" && target.apiKey) {
+    headers["Authorization"] = "Bearer " + target.apiKey; // §5.3 API-key auth on /api/v2/*
+  }
   try {
-    const res = await fetch(apiBase + path, { signal: ctrl.signal });
+    const res = await fetch(apiBase + path, { signal: ctrl.signal, headers });
     if (!res.ok) throw new Error("HTTP " + res.status);
     return await res.json();
   } finally {
@@ -67,7 +100,14 @@ async function getJson(path) {
 
 function setStatus(online) {
   $("status-dot").className = "dot " + (online ? "online" : "offline");
-  $("offline-note").classList.toggle("hidden", online);
+  const note = $("offline-note");
+  note.classList.toggle("hidden", online);
+  if (!online) {
+    // Name the actual target so server-mode users aren't told to start the agent.
+    note.textContent = target.mode === "server"
+      ? `Server offline — check server_host / server_port / api_key (${target.serverHost}:${target.serverPort}).`
+      : `Agent offline — start activity-timer-agent (127.0.0.1:${target.agentPort}) to see data.`;
+  }
 }
 
 function renderCurrent(cur) {
@@ -145,7 +185,7 @@ function renderToday(summary) {
 }
 
 async function refresh() {
-  await loadApiBase(); // pick up any agent_port change since the last read
+  await loadTarget(); // pick up any mode/port/host/api_key change since the last read
   const [currentRes, summaryRes] = await Promise.allSettled([
     getJson("/current"),
     getJson("/summary"),

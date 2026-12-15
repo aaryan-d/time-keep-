@@ -17,12 +17,21 @@
  *     merge-on-ingest folds them into ONE growing event instead of spamming rows. Sent on
  *     state change, on the 60 s alarm, and at most every 30 s while active.
  *   - Only http/https URLs count; about:/chrome:/moz-extension:/file: etc. skipped.
- *   - Events POST to the LOCAL AGENT (activity-timer-agent) at
- *     http://127.0.0.1:<port>/api/v1/buckets/aw-watcher-web/events as
- *     {"events":[{timestamp_ms,duration_ms,data}]}; the agent enriches domain/site,
- *     caches locally, and relays batches to the main server (plan.md §3.3/§6).
- *   - The agent port is configurable: storage.local key `agent_port` overrides the
- *     default 5600 (settings hook below; see README for the host_permissions caveat).
+ *   - TARGET MODES (plan §19.1; storage.local `target_mode`, default "agent"):
+ *       agent  → POST http://127.0.0.1:<agent_port>/api/v1/buckets/aw-watcher-web/events
+ *                {"events":[…]} — the LOCAL AGENT enriches, caches, and relays to the
+ *                main server (§3.3/§6).
+ *       server → POST http://<server_host>:<server_port>/api/v2/ingest, Bearer <api_key>,
+ *                {device:{id,…}, events:[{bucket:"aw-watcher-web",…}]} (§5.4 shape) —
+ *                straight to the main server. Paused server answers 200 {paused:true}:
+ *                the batch is held and retried (mirrors the agent's 503-while-paused).
+ *     Keys: `target_mode`, `agent_port` (5600), `server_host` (127.0.0.1), `server_port`
+ *     (5600; co-located agent+server → server on 5601), `api_key`, `device_id`.
+ *   - DEVICE-ID ALIGNMENT (§19.1/§19.2 trap): direct mode has NO agent-side cancel-out,
+ *     so the device_id MUST match the agent's reported id or browser time double-counts.
+ *     Explicit id wins → else the agent's /health is read ONCE and its id reused → else a
+ *     stable `ext-<brand>-<hex>` id is generated (re-checked on later startups). README
+ *     covers the host_permissions caveat for non-default ports/hosts.
  *   - Unsent events are buffered in storage.local (agent-down resilience) with
  *     backoff; a serialized promise chain preserves delivery order.
  *   - Chromium MV3 may kill the idle service worker: state is persisted to
@@ -54,8 +63,11 @@ const BROWSER_BRAND = (() => {
   return "Browser";
 })();
 
-const DEFAULT_AGENT_PORT = 5600; // agent local_port default (plan §3.2); override via storage.local `agent_port`
-const AGENT_HOST = "127.0.0.1";  // loopback only — the agent binds 127.0.0.1, never a remote host
+const DEFAULT_AGENT_PORT = 5600;   // agent local_port default (plan §3.2); override via storage.local `agent_port`
+const AGENT_HOST = "127.0.0.1";    // loopback only — the agent binds 127.0.0.1, never a remote host
+const DEFAULT_SERVER_HOST = "127.0.0.1"; // server-mode default; override via storage.local `server_host`
+const DEFAULT_SERVER_PORT = 5600;         // server default port; override via `server_port` (co-located: use 5601)
+const WEB_BUCKET = "aw-watcher-web";      // bucket stamped on every event in server mode (§5.4 shape)
 const ALARM_NAME = "time-tracker-recheck";
 const ALARM_PERIOD_MINUTES = 1;           // 60 s re-check + queue retry cadence
 const HEARTBEAT_MIN_INTERVAL_MS = 30_000; // heartbeat at most every 30 s while active
@@ -75,29 +87,177 @@ let backoffUntil = 0;
 let backoffMs = 1_000;
 let debounceTimer = null;
 let heartbeatTimer = null;
-let agentPort = DEFAULT_AGENT_PORT; // resolved from storage.local `agent_port` at startup
 
-// --- settings hook: configurable agent port (plan §3.3) ----------------------
-// storage.local key `agent_port` overrides the default 5600. A live change takes
-// effect immediately via the onChanged listener below — no extension reload needed.
-// NOTE: a non-default port must also be covered by host_permissions in the
-// manifest (both ship with 5600 only) — see README.
+// --- target modes (plan §19.1: agent default + server-mode direct ingest) -----
+// Resolved from storage.local at startup and re-resolved on live changes:
+//   target_mode  "agent" (default) | "server"
+//   agent_port   agent local port, default 5600        (agent mode; also where the
+//                /health device-id alignment read goes in server mode)
+//   server_host  main-server host, default 127.0.0.1   (server mode)
+//   server_port  main-server port, default 5600        (server mode; when the
+//                agent and server are co-located run the server on 5601 and set
+//                this to 5601 — the two defaults collide on 5600 otherwise)
+//   api_key      Bearer key for /api/v2/ingest         (server mode, required)
+//   device_id    stable device id stamped on batches   (server mode — see
+//                resolveDeviceId() below for the §19.1 alignment rules)
+// A live change takes effect immediately via the onChanged listener below — no
+// extension reload needed. NOTE: non-default ports/hosts must also be covered by
+// host_permissions in the manifest (both ship with 127.0.0.1/localhost:5600 only)
+// — see README.
 
-function normalizePort(value) {
+const target = {
+  mode: "agent", // "agent" | "server" (storage.local `target_mode`)
+  agentPort: DEFAULT_AGENT_PORT,
+  serverHost: DEFAULT_SERVER_HOST,
+  serverPort: DEFAULT_SERVER_PORT,
+  apiKey: "",
+  deviceId: "",
+};
+
+// `target_mode` is the canonical key (§19.1); a bare `mode` key is accepted as an
+// alias so either naming works from storage.local.
+const TARGET_KEYS = ["target_mode", "mode", "agent_port", "server_host", "server_port", "api_key", "device_id"];
+
+function normalizePort(value, fallback) {
   const p = Number(value);
-  return Number.isInteger(p) && p > 0 && p <= 65535 ? p : DEFAULT_AGENT_PORT;
+  return Number.isInteger(p) && p > 0 && p <= 65535 ? p : fallback;
 }
 
-/** Read `agent_port` from storage.local; fall back to the default 5600. */
-function loadAgentPort() {
-  return Promise.resolve(api.storage.local.get("agent_port"))
-    .then((stored) => { agentPort = normalizePort(stored && stored.agent_port); })
-    .catch(() => { agentPort = DEFAULT_AGENT_PORT; });
+function normalizeHost(value) {
+  return typeof value === "string" && value.trim().length > 0 ? value.trim() : DEFAULT_SERVER_HOST;
 }
 
-/** POST target on the local agent — rebuilt from the current port. */
-function eventsUrl() {
-  return `http://${AGENT_HOST}:${agentPort}/api/v1/buckets/aw-watcher-web/events`;
+/** Read all target keys from storage.local in one shot; keep defaults on error. */
+function loadTarget() {
+  return Promise.resolve(api.storage.local.get(TARGET_KEYS))
+    .then((stored) => {
+      const s = stored || {};
+      target.mode = s.target_mode === "server" || s.mode === "server" ? "server" : "agent";
+      target.agentPort = normalizePort(s.agent_port, DEFAULT_AGENT_PORT);
+      target.serverHost = normalizeHost(s.server_host);
+      target.serverPort = normalizePort(s.server_port, DEFAULT_SERVER_PORT);
+      target.apiKey = typeof s.api_key === "string" ? s.api_key.trim() : "";
+      target.deviceId = typeof s.device_id === "string" && s.device_id.trim().length > 0 ? s.device_id.trim() : "";
+    })
+    .catch(() => { /* keep defaults — agent mode on 127.0.0.1:5600 */ });
+}
+
+// --- device id (§19.1 alignment + §19.2 dedupe) --------------------------------
+// Auto-generated ids carry the "ext-" prefix; anything else in storage.local is
+// treated as user/agent-set and never overwritten. The agent's own ids look like
+// "dev-<hex>" (agent/src/main.rs), so the prefixes can't collide.
+
+function isGeneratedDeviceId(id) {
+  return typeof id === "string" && id.startsWith("ext-");
+}
+
+function makeDeviceId() {
+  // §19.1 shape: ext-<brand>-<random hex>, brand lowercased (e.g. ext-librewolf-…).
+  const brand = BROWSER_BRAND.toLowerCase();
+  let hex = "";
+  try {
+    const bytes = new Uint8Array(8);
+    crypto.getRandomValues(bytes);
+    hex = Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+  } catch (err) {
+    hex = Math.random().toString(36).slice(2, 10) + Date.now().toString(36);
+  }
+  return `ext-${brand}-${hex}`;
+}
+
+function persistDeviceId() {
+  try {
+    api.storage.local.set({ device_id: target.deviceId });
+  } catch (err) {
+    console.warn("time-tracker: could not persist device_id", err);
+  }
+}
+
+/** Synchronous defensive fallback — by flush time resolveDeviceId() has run. */
+function ensureDeviceId() {
+  if (!target.deviceId) {
+    target.deviceId = makeDeviceId();
+    persistDeviceId();
+  }
+  return target.deviceId;
+}
+
+/** Best-effort read of the agent's device id from its /health endpoint (§6).
+ *  Null on ANY failure (agent down, wrong port, non-JSON) — never throws. */
+function fetchAgentDeviceId() {
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 3_000);
+  return fetch(`http://${AGENT_HOST}:${target.agentPort}/health`, { signal: ctrl.signal })
+    .then((res) => (res.ok ? res.json() : null))
+    .then((j) => {
+      const id = j && typeof j.device_id === "string" ? j.device_id.trim() : "";
+      return id.length > 0 ? id : null;
+    })
+    .catch(() => null)
+    .finally(() => clearTimeout(timer));
+}
+
+/** Resolve the server-mode device id (§19.1 alignment — the critical trap):
+ *  direct mode has NO agent-side cancel-out, so if the desktop agent is ALSO
+ *  running on this machine its browser-app rows and the extension's web rows must
+ *  land under ONE device id or browser time double-counts (server dedupe is
+ *  per-device). Order: explicit non-generated id wins → read the agent's /health
+ *  ONCE and reuse its id → else keep/generate a stable ext-<brand>-<hex> id.
+ *  A previously GENERATED id is re-checked on later startups so alignment happens
+ *  as soon as an agent appears (the old id keeps working meanwhile). */
+function resolveDeviceId() {
+  if (target.deviceId && !isGeneratedDeviceId(target.deviceId)) {
+    return Promise.resolve(target.deviceId); // user/agent-set: never touched
+  }
+  return fetchAgentDeviceId().then((agentId) => {
+    if (agentId) {
+      target.deviceId = agentId; // aligned with the agent's reported device id
+    } else if (!target.deviceId) {
+      target.deviceId = makeDeviceId(); // no agent seen: stable generated id
+    }
+    persistDeviceId();
+    return target.deviceId;
+  });
+}
+
+/** Device block for the server-mode ingest body (§5.4): stable id + this machine's
+ *  local clock so the server's day boundaries follow the browser's timezone — same
+ *  convention as the agent (positive = east of UTC, e.g. IST = +330). */
+function serverDevice() {
+  const device = { id: ensureDeviceId() };
+  const platform = (typeof navigator !== "undefined" && navigator.platform) || "";
+  if (platform) device.os = platform;
+  try {
+    // JS getTimezoneOffset() returns UTC−local in minutes → flip to local−UTC.
+    device.tz_offset_min = -new Date().getTimezoneOffset();
+    const zone = Intl.DateTimeFormat().resolvedOptions().timeZone;
+    if (zone) device.tz_name = zone;
+  } catch (err) { /* clock fields are optional — omit on exotic engines */ }
+  return device;
+}
+
+/** Build the POST for one batch against the configured target. */
+function ingestRequest(batch) {
+  if (target.mode === "server") {
+    // §5.4 shape: {device:{id,...}, events:[{bucket,timestamp_ms,duration_ms,data}]}
+    const events = batch.map((e) => ({
+      bucket: WEB_BUCKET,
+      timestamp_ms: e.timestamp_ms,
+      duration_ms: e.duration_ms,
+      data: e.data,
+    }));
+    return {
+      url: `http://${target.serverHost}:${target.serverPort}/api/v2/ingest`,
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${target.apiKey}` },
+      body: JSON.stringify({ device: serverDevice(), events }),
+    };
+  }
+  // v1 agent shape: {events:[...]} — the bucket is implied by the URL path.
+  return {
+    url: `http://${AGENT_HOST}:${target.agentPort}/api/v1/buckets/${WEB_BUCKET}/events`,
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ events: batch }),
+  };
 }
 
 // --- persistence -------------------------------------------------------------
@@ -158,17 +318,25 @@ function flushQueue() {
   if (queue.length === 0) return Promise.resolve();
   if (Date.now() < backoffUntil) return Promise.resolve(); // alarm/startup retries later
   const batch = queue.splice(0, BATCH_SIZE);
-  return fetch(eventsUrl(), {
+  const req = ingestRequest(batch); // target-mode aware: agent v1 shape or server §5.4 shape
+  return fetch(req.url, {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ events: batch }),
+    headers: req.headers,
+    body: req.body,
   })
     .then((res) => {
-      if (!res.ok) throw new Error("HTTP " + res.status);
-      backoffMs = 1_000;
-      backoffUntil = 0;
-      saveState();
-      if (queue.length > 0) pump(); // drain remaining batches in order
+      if (!res.ok) throw new Error("HTTP " + res.status); // agent answers 503 while paused
+      // Pause awareness (§19.1/§5.4): the server IGNORES ingest while paused and
+      // answers 200 {paused:true} — hold the batch and let the 60 s alarm retry it
+      // later (mirrors the agent's 503-while-paused buffer). Parsed defensively:
+      // the agent's v1 endpoint never sets this flag; non-JSON bodies pass through.
+      return res.json().catch(() => null).then((j) => {
+        if (j && j.paused === true) throw new Error("paused");
+        backoffMs = 1_000;
+        backoffUntil = 0;
+        saveState();
+        if (queue.length > 0) pump(); // drain remaining batches in order
+      });
     })
     .catch(() => {
       queue.unshift(...batch);
@@ -298,21 +466,32 @@ api.alarms.onAlarm.addListener((alarm) => {
   if (alarm && alarm.name === ALARM_NAME) onAlarm();
 });
 
-// Settings hook: a live `agent_port` change in storage.local retargets delivery
-// immediately (buffered events are retried against the new port right away).
+// Settings hook: a live change to ANY target key (mode/ports/host/api_key/device_id)
+// retargets delivery immediately — buffered events are retried against the new
+// target right away.
 if (api.storage.onChanged && typeof api.storage.onChanged.addListener === "function") {
   api.storage.onChanged.addListener((changes, areaName) => {
-    if (areaName !== "local" || !changes || !changes.agent_port) return;
-    agentPort = normalizePort(changes.agent_port.newValue);
-    pump();
+    if (areaName !== "local" || !changes) return;
+    if (!TARGET_KEYS.some((k) => Object.prototype.hasOwnProperty.call(changes, k))) return;
+    loadTarget().then(() => {
+      // Switching INTO server mode resolves the device id (agent /health alignment).
+      if (target.mode === "server") return resolveDeviceId();
+    }).then(() => pump());
   });
 }
 
 // --- startup / install: rehydrate, seed from the current active tab ----------
 
-loaded = loadAgentPort().then(loadState).then(() => {
-  api.alarms.create(ALARM_NAME, { periodInMinutes: ALARM_PERIOD_MINUTES });
-  startHeartbeatTimer();
-  schedule(handleActiveTab); // seed state (or re-sync after worker restart)
-  pump();                    // flush anything buffered while the agent was down
-});
+loaded = loadTarget()
+  .then(() => {
+    // Server mode needs a stable, agent-aligned device id (§19.1) — best-effort,
+    // never blocks tracking (falls back to a generated ext-<brand>-<hex> id).
+    if (target.mode === "server") return resolveDeviceId();
+  })
+  .then(() => loadState())
+  .then(() => {
+    api.alarms.create(ALARM_NAME, { periodInMinutes: ALARM_PERIOD_MINUTES });
+    startHeartbeatTimer();
+    schedule(handleActiveTab); // seed state (or re-sync after worker restart)
+    pump();                    // flush anything buffered while the target was down
+  });
