@@ -253,11 +253,15 @@ node extension\smoke-test.mjs   # stubbed-runtime target-mode + channel-extracti
   Event-driven only — no polling (§19.4): tab listeners + one 60 s alarm for re-check/retry.
 - **Popup:** reads `GET …/current` + `GET …/summary` from the configured target (agent v1 or server v2
   + Bearer key). On-demand only — it fetches when opened/refreshed; the 1 s tick just re-renders the
-  duration readout. **The Current line shows the channel when present** — `YouTube — <channel>` (e.g.
-  "YouTube — vlogbrothers") — so you can verify the content-script extraction directly in the popup. The
-  server's `/api/v2/current` exposes `detail`; the agent's `/api/v1/current` does not yet, so in agent
-  mode the channel shows once the event has reached the server (top-sites) — the extension still stamps
-  it on the event either way.
+  duration readout. In agent mode the agent's `/api/v1/current` is **web-preferred** — while the
+  extension is actively posting it reports the **extension's website entry** (site + title), not the
+  agent's window-title entry — so the popup shows the extension's own website entry; it is NOT a mirror
+  of what the desktop exe (window watcher) reports. (When the extension goes quiet, the window entry
+  takes over — expected.) **The Current line shows the channel when present** — `YouTube — <channel>`
+  (e.g. "YouTube — vlogbrothers") — so you can verify the content-script extraction directly in the
+  popup. The server's `/api/v2/current` exposes `detail`; the agent's `/api/v1/current` does not yet, so
+  in agent mode the popup shows site-only "YouTube" and the channel shows once the event has reached the
+  server (top-sites) — the extension still stamps it on the event either way.
 
 ---
 
@@ -369,6 +373,35 @@ Channel name + focus-resume checks (run in EVERY browser):
 If step 4 fails in agent mode while steps 1–3 pass, the agent→server relay is the suspect (check
 `agent.toml` host/port/key and `server_reachable`), not the extension. If steps 2–3 fail, check the
 browser's privacy/allowlist notes for that browser above.
+
+## Communication troubleshooting — verify the extension → agent → server chain
+
+When a site (or a YouTube channel) doesn't show up, walk the chain in order:
+
+1. **Agent `/health`** (`http://127.0.0.1:<agent_port>/health`): `"ok": true`;
+   `"server_reachable": true` = the agent can reach the main server; `"queued_events"` climbs briefly
+   then drains as batches relay (~10 s flush). A queue that keeps growing (or `server_reachable:false`)
+   points at the relay (`agent.toml` host/port/key), not the extension — events queue locally and are
+   never lost.
+2. **Popup CURRENT line:** open a YouTube `/watch` video → within seconds the Current line shows the
+   site entry. It reads the configured target's `/current`; in agent mode that is the agent's
+   `/api/v1/current`, which is **web-preferred** — while the extension posts it reports the
+   **extension's website entry**, not the agent's window-title entry (dispel the "the extension just
+   reports what the exe reports" reading — the popup is the extension's own website entry). The channel
+   suffix appears when the target exposes `detail`: server (direct) mode instantly; the agent's
+   `/current` does not yet, so an agent-mode popup showing site-only "YouTube" is **expected** — verify
+   the channel at step 3.
+3. **Server top-sites / dashboard:** within ~10 s (relay flush) the row shows **"YouTube — <channel>"**
+   with the channel NAME (e.g. "vlogbrothers"). If the dashboard shows only the video title or
+   site-only "YouTube", one of two things happened:
+   - the **content-script DOM read fell back** — no usable channel name (page not fully loaded when
+     opened; the background holds the page's first event 2.5 s waiting for the channel message, then
+     falls back to URL-only); or
+   - the **web event isn't reaching the server** — check the agent's `queued_events` /
+     `server_reachable` / relay config (agent mode), or `host_permissions` + target keys (server mode).
+4. **After code changes:** re-run `build-extension.ps1`, then reload the extension — Librewolf/Zen:
+   `about:debugging` → reload (or remove + re-load); Opera: `opera://extensions` → refresh the
+   extension. A stale build/add-on is the most common cause of "my change didn't appear".
 
 ## Notes
 

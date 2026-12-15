@@ -107,6 +107,19 @@ page). In direct-to-server mode the agent is optional — configure the target k
    addresses. Extensions with explicit localhost `host_permissions` are normally exempt —
    if data isn't arriving, verify this setting for the extension.
 
+### YouTube channel extraction — "YouTube — <channel>"
+
+`yt-channel.js` is a **content script** registered for `youtube.com` pages in both builds. On a
+`/watch` page it reads the channel NAME from the DOM (visible text preferred — never @handles or
+"UC…" IDs) and stamps it on the web event, so YouTube rows carry a channel instead of staying
+site-only. The popup's **CURRENT** line shows **"YouTube — <channel>"** when the target exposes the
+detail: direct-to-server mode shows it instantly; in default agent mode the agent's `/current` does
+not expose `detail` yet, so the popup shows site-only "YouTube" and the channel appears in the
+server's top-sites after the relay (~10 s). Note the popup reads the agent's `/api/v1/current`, which
+is **web-preferred** — while the extension is posting it shows the extension's website entry, not the
+agent's window-title entry. Site-only on the dashboard means the DOM read fell back (page not fully
+loaded) or the event hasn't arrived yet — see Troubleshooting below.
+
 ### Target modes & ports (agent / direct-to-server)
 
 All settings live in the extension's `storage.local` (set from the debug console:
@@ -216,3 +229,30 @@ curl http://localhost:18445/api/v2/health     # {"ok":true,…}
   network access — allowlist the extension id `time-usage-tracker@local.dev`. The
   extension's explicit `http://127.0.0.1:5600/*` / `http://localhost:5600/*`
   `host_permissions` are the exemption path.
+
+### Communication troubleshooting — the extension → agent → server chain
+
+When a site (or a YouTube channel) doesn't show up, verify the chain in order:
+
+1. **Agent `/health`** — `http://127.0.0.1:5600/health` → `"ok": true`;
+   `"server_reachable": true` = the agent can reach the server; `"queued_events"` climbs
+   briefly then drains as batches relay (~10 s flush). A growing queue (or
+   `server_reachable:false`) points at the relay (`agent.toml` host/port/key), not the
+   extension — events queue locally and are never lost.
+2. **Popup CURRENT line** — open a YouTube `/watch` video → within seconds the Current line
+   shows the site entry. The popup reads the agent's `/api/v1/current`, which is
+   **web-preferred**: while the extension is posting it reports the **extension's website
+   entry**, not the agent's window-title entry — the popup is not a mirror of what the exe
+   reports. The channel suffix (`YouTube — <channel>`) appears when the target exposes
+   `detail` — direct-to-server mode instantly; the agent's `/current` does not yet, so an
+   agent-mode popup showing site-only "YouTube" is expected. Verify the channel at step 3.
+3. **Server top-sites** — within ~10 s the dashboard row shows **"YouTube — <channel>"**
+   (channel NAME). Dashboard showing only the video title / site-only "YouTube" means either
+   the **channel DOM read fell back** (page not fully loaded — the background holds the
+   first event 2.5 s waiting for the channel message, then falls back to URL-only) **or the
+   web event isn't reaching the server** (check agent `queued_events` / relay; direct mode:
+   `host_permissions` + target keys).
+4. **After code changes:** re-run `build-extension.ps1`, then reload the extension —
+   Librewolf/Zen: `about:debugging` → reload (or remove + re-load); Opera:
+   `opera://extensions` → refresh. A stale build/add-on is the most common cause of
+   "my change didn't appear".
