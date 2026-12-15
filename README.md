@@ -13,7 +13,9 @@ The client–server tracker ships a small Windows agent you simply **download an
 double-click** (ActivityWatch-style). It tracks desktop apps + idle time, caches
 everything locally in SQLite, and relays batches to your main server under your own
 account. No installer, no dependencies — one exe (~2 MB), loopback-only HTTP,
-< ~20 MB RAM, near-idle CPU (§16 budgets).
+< ~20 MB RAM, near-idle CPU (§16 budgets). Built with the **GUI subsystem**
+(`windows_subsystem = "windows"`): double-click or autostart opens **no console
+window** — the system-tray icon is the only UI.
 
 ### Get it
 
@@ -47,12 +49,38 @@ override the file); passing `--api-key` (or having any `agent.toml`) skips setup
 ### Status page
 
 After setup, `http://127.0.0.1:5600/` (or `/status`) shows one minimal page — server
-reachable + host:port, queued events, paused, device id/hostname/OS/tz, RSS/CPU/
-wakeups last minute, agent port + version. It polls the agent's own `/health` every
-5 s; no charts, no dashboard (analytics live on the main server). The displayed
-**agent port** is what you set as `agent_port` in the browser extensions.
+reachable + host:port, queued events, paused, device id/hostname/OS/tz, efficiency
+metrics from `/health` (`rss_kb`, `cpu_ms_last_min`, `wakeups_last_min`), agent port +
+version. It polls the agent's own `/health` every 5 s; no charts, no dashboard
+(analytics live on the main server). The displayed **agent port** is what you set as
+`agent_port` in the browser extensions.
+
+### Tray icon
+
+The agent lives in the system tray (raw `Shell_NotifyIcon` FFI — a hidden message-only
+window on its own thread; zero CPU/wakeups while idle). Right-click menu:
+
+| Item | Action |
+|---|---|
+| **Open status page** | opens `http://127.0.0.1:<port>/status` in your browser |
+| **Pause tracking / Resume tracking** | sticky local pause — the server pause poller won't override it until you resume here (server-side pause still wins over resume) |
+| **Quit** | graceful shutdown (same path as Ctrl+C); the icon is removed cleanly |
 
 ### Autostart & upgrades
+
+On a successful setup save the agent registers itself under
+`HKCU\Software\Microsoft\Windows\CurrentVersion\Run` (value `ActivityTimerAgent`,
+pointing at its own exe) so it starts hidden at every logon — per-user, no admin
+rights. Manage it from the CLI (registers/removes, then exits):
+
+```powershell
+.\activity-timer-agent.exe --register-autostart
+.\activity-timer-agent.exe --remove-autostart
+```
+
+Equivalent manual removal:
+`reg delete "HKCU\Software\Microsoft\Windows\CurrentVersion\Run" /v ActivityTimerAgent /f`.
+Or use a Startup-folder shortcut instead:
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File scripts\autostart.ps1          # install
@@ -67,9 +95,15 @@ your configuration and local cache. Re-open `/setup` any time to change server/a
 ## Features
 
 - **Real app names** — Win32 foreground-window tracking reports "Adobe Photoshop",
-  not a generic "browser" label (friendly exe→app name map + fallback).
+  not a generic "browser" label (case-insensitive exe→app map + fallback;
+  `taskmgr.exe` → **Task Manager**).
 - **Meaningful site names** — browsing `github.com` shows **"GitHub"** via the
   browser extension (domain→brand map, server-side enrichment).
+- **Browser cancel-out** — while the browser extension is actively posting web events
+  (last ingest within ~120 s), the agent suppresses the generic browser app row:
+  browser time is attributed to the extension's website entries, never double-counted
+  as a "Chrome"/"Firefox" row. When the extension goes quiet, browsers are tracked
+  normally again.
 - **Idle detection** — AFK gaps after a configurable no-input threshold (default 180 s).
 - **Auto-retention** — events older than N days are purged automatically at startup
   and daily (default 90). ActivityWatch has no retention; this is built in.
@@ -197,9 +231,16 @@ One shared codebase, two MV3 manifests — details in [`extension/README.md`](ex
 3. **Opera**: open `opera://extensions` → enable *Developer mode* → *Load unpacked*
    → select `extension\chrome\`.
 
-The extension posts website events to the running server automatically; if the
-server is down it buffers events locally and retries with backoff. The toolbar
-popup shows current activity + today's totals.
+The extension posts website events to the **local agent** at
+`http://127.0.0.1:<agent_port>/api/v1/buckets/aw-watcher-web/events`. Every event
+carries `data.browser` (Librewolf / Opera / Firefox / Edge / Chrome) so browser-directed
+website time is labeled per brand — Librewolf is detected case-insensitively (official
+builds emit `LibreWolf`, some distro builds `librewolf`). The agent port is configurable
+via the `storage.local` key `agent_port` (default 5600 — set it to the port shown on
+the agent's status page; non-default ports must also be covered by the manifest's
+`host_permissions`, see [`extension/README.md`](extension/README.md)). If the agent is
+down it buffers events locally and retries with backoff. The toolbar popup shows
+current activity + today's totals.
 
 ## Autostart at logon
 
