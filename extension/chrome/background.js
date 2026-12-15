@@ -18,11 +18,19 @@
  *     state change, on the 60 s alarm, and at most every 30 s while active.
  *   - DETAIL EXTRACTION (light): youtube.com/watch URLs carry no channel handle, so
  *     server-side URL enrichment yields site-only there. On tab change for those pages
- *     the background reads the channel anchor once via tabs.executeScript
- *     (host_permissions pre-granted in both manifests) and stamps data.detail +
- *     data.detail_kind on the event — server enrichment passes supplied detail through.
- *     Every failure falls back to URL-only; no polling. reddit/x/twitch need no DOM read
- *     — their URLs already parse to channel/subreddit/account. See the extraction section.
+ *     the background reads the channel NAME once via tabs.executeScript (host_permissions
+ *     pre-granted in both manifests) and stamps data.detail + data.detail_kind on the
+ *     event — server enrichment passes supplied detail through. Candidates prefer the
+ *     VISIBLE name text over href handles; "YouTube"/"@handle"/"UC…"-ID forms are rejected,
+ *     so the stamped value is a clean name. Every failure falls back to URL-only; no
+ *     polling. reddit/x/twitch need no DOM read — their URLs already parse to
+ *     channel/subreddit/account. See the extraction section.
+ *   - FOCUS-BASED RESUME (leave/return precision): tabs.onActivated only fires for tab
+ *     changes INSIDE browser windows — switching to a desktop app and back can fire
+ *     nothing, so the row would keep heartbeating across the excursion and never resume.
+ *     windows.onFocusChanged covers both browsers: on focus LOSS the current row closes
+ *     with its exact duration; on REGAIN the active tab's page reopens as a fresh event
+ *     (reconciliation prevents duplicate opens). See handleWindowFocusChanged().
  *   - Only http/https URLs count; about:/chrome:/moz-extension:/file: etc. skipped.
  *   - TARGET MODES (plan §19.1; storage.local `target_mode`, default "agent"):
  *       agent  → POST http://127.0.0.1:<agent_port>/api/v1/buckets/aw-watcher-web/events
@@ -95,6 +103,7 @@ let backoffUntil = 0;
 let backoffMs = 1_000;
 let debounceTimer = null;
 let heartbeatTimer = null;
+let focused = true; // browser-window focus: assumed until a blur event / startup probe proves otherwise
 
 // --- target modes (plan §19.1: agent default + server-mode direct ingest) -----
 // Resolved from storage.local at startup and re-resolved on live changes:
@@ -357,47 +366,71 @@ function flushQueue() {
 // --- light DOM detail extraction (YouTube /watch has no channel in the URL) -------
 // Server-side URL enrichment yields channel/subreddit/account for known sites, EXCEPT
 // youtube.com/watch… — a /watch URL carries no handle, so it enriches to site-only. For
-// those pages the background reads the channel anchor from the page DOM ONCE per tab
+// those pages the background reads the channel NAME from the page DOM ONCE per tab
 // change (tabs.executeScript; host_permissions pre-granted in both manifests) and stamps
 // data.detail + data.detail_kind on the event — server enrichment passes supplied detail
-// through untouched (it only fills detail when absent). LIGHT: fires only on page open
-// for listed hosts, no polling, every failure falls back to URL-only. The FIRST event of
-// such a page is held until the read resolves or times out, so all events of the page
-// carry identical data and merge-on-ingest folds them into ONE row (merge compares
-// timestamp AND data — a mid-page data change would insert an overlapping duplicate).
+// through untouched (it only fills detail when absent). Candidates are collected in
+// priority order and prefer the VISIBLE name text over href handles; empty / "YouTube" /
+// "@handle" / legacy "UC…"-ID forms are rejected, so the stamped value is always a clean
+// NAME (e.g. "vlogbrothers"). LIGHT: fires only on page open for listed hosts, no polling,
+// every failure falls back to URL-only. The FIRST event of such a page is held until the
+// read resolves or times out, so all events of the page carry identical data and
+// merge-on-ingest folds them into ONE row (merge compares timestamp AND data — a mid-page
+// data change would insert an overlapping duplicate).
 
 const YT_WATCH_DETAIL_SCRIPT = `(function () {
   try {
     var text = function (el) { return el ? (el.textContent || "").trim() : ""; };
-    var handleOf = function (href) {
-      var m = /\\/@([^\\/?#]+)/.exec(href || "");
-      return m ? m[1] : "";
+    // Accept only candidates that look like a channel NAME: non-empty, not the site
+    // name itself, no leading "@" handle form, and not a legacy UC… channel ID.
+    // Whitespace is collapsed so nested markup never leaks into the value.
+    var clean = function (raw) {
+      if (!raw) return "";
+      var t = String(raw).replace(/\\s+/g, " ").trim().replace(/^@+/, "").trim();
+      if (!t || t.toLowerCase() === "youtube") return "";
+      if (/^UC[0-9A-Za-z_-]{20,}$/.test(t)) return ""; // legacy channel ID, not a name
+      return t;
     };
-    // 1) @handle anchor — owner-area first (sidebar recommendations also carry /@ links).
-    var anchors = [
-      document.querySelector('ytd-watch-metadata a[href*="/@"]'),
-      document.querySelector('#owner a[href*="/@"]'),
-      document.querySelector('a[href*="/@"]')
-    ];
-    for (var i = 0; i < anchors.length; i++) {
-      var a = anchors[i];
-      if (!a) continue;
-      var h = handleOf(a.getAttribute("href"));
-      if (h) return { detail: h, detail_kind: "channel" };
-      var t = text(a);
+    var q = function (sel) {
+      try { return document.querySelector(sel); } catch (e) { return null; }
+    };
+    // Candidate tiers — VISIBLE NAME text first, in priority order:
+    // 1) owner-area channel anchors (sidebar recommendations also carry /@ links).
+    var ownerSels = ['ytd-watch-metadata a[href*="/@"]', '#owner a[href*="/@"]'];
+    for (var i = 0; i < ownerSels.length; i++) {
+      var t = clean(text(q(ownerSels[i])));
       if (t) return { detail: t, detail_kind: "channel" };
     }
-    // 2) legacy /channel/UC… link.
-    var c = document.querySelector('a[href*="/channel/"]');
+    // 2) legacy /channel/ link — NAME text only; the UC… id in the href is never used.
+    var c = q('a[href*="/channel/"]');
     if (c) {
-      var m = /\\/channel\\/([^\\/?#]+)/.exec(c.getAttribute("href") || "");
-      if (m) return { detail: m[1], detail_kind: "channel" };
+      var ct = clean(text(c));
+      if (ct) return { detail: ct, detail_kind: "channel" };
     }
-    // 3) channel-name element (watch metadata / owner panel).
-    var n = document.querySelector('ytd-channel-name') || document.querySelector('#owner-channel-name');
-    var nt = text(n);
-    if (nt) return { detail: nt, detail_kind: "channel" };
-    return null;
+    // 3) any @handle anchor — NAME text (clean() strips a leading "@").
+    var at = clean(text(q('a[href*="/@"]')));
+    if (at) return { detail: at, detail_kind: "channel" };
+    // 4) dedicated channel-name elements (watch metadata / owner panel).
+    var nameSels = ['#channel-name', 'ytd-channel-name', '.channel-name'];
+    for (var j = 0; j < nameSels.length; j++) {
+      var nt = clean(text(q(nameSels[j])));
+      if (nt) return { detail: nt, detail_kind: "channel" };
+    }
+    // 5) #owner-channel-name.
+    var ot = clean(text(q('#owner-channel-name')));
+    if (ot) return { detail: ot, detail_kind: "channel" };
+    // 6) last resort: the @handle from an anchor's href — still a name-like value,
+    //    "@" stripped; used only when no visible text exists anywhere.
+    var hrefSels = ownerSels.concat(['a[href*="/@"]']);
+    for (var k = 0; k < hrefSels.length; k++) {
+      var a = q(hrefSels[k]);
+      var m = a ? /\\/@([^\\/?#]+)/.exec(a.getAttribute("href") || "") : null;
+      if (m) {
+        var h = clean(m[1]);
+        if (h) return { detail: h, detail_kind: "channel" };
+      }
+    }
+    return null; // nothing usable → caller falls back to URL-only
   } catch (e) {
     return null; // DOM read failed → caller falls back to URL-only
   }
@@ -531,6 +564,7 @@ function maybeHeartbeat(now) {
 
 /** Single source of truth for "what is the active tab right now". */
 async function handleActiveTab() {
+  if (!focused) return; // browser unfocused (user away): no (re)opening until focus returns
   const now = Date.now();
   const tabs = await api.tabs.query({ active: true, currentWindow: true });
   const tab = tabs && tabs[0];
@@ -550,6 +584,43 @@ async function handleActiveTab() {
   } else {
     closeCurrent(now);
     openPage(tab, now);
+  }
+}
+
+// --- window-focus tracking (leave/return precision) -----------------------------
+// tabs.onActivated only fires for tab changes INSIDE browser windows — switching to a
+// desktop app and back can fire NOTHING, so the row would keep heartbeating across the
+// excursion and never resume on return. windows.onFocusChanged fires in both browsers
+// (Firefox/Gecko and Chromium): on LOSS (windowId -1) the current row closes with its
+// exact duration and (re)opening is suppressed until focus returns; on REGAIN
+// (windowId >= 0, also window-to-window switches inside the browser) the active tab's
+// page reopens as a fresh event. handleActiveTab reconciles against existing state, so
+// duplicate focus/activation events never double-open. The agent side already closes its
+// app row on leaving the browser (event-driven foreground capture) and cancel-out
+// dedupes any residual overlap — leave/return is precise end-to-end.
+
+/** Best-effort startup probe: if the browser starts unfocused (e.g. the extension was
+ *  loaded while the user is away), don't open rows until focus arrives. Never blocks. */
+function seedFocus() {
+  if (!api.windows || typeof api.windows.getLastFocused !== "function") return Promise.resolve();
+  return Promise.resolve(api.windows.getLastFocused({ populate: true }))
+    .then((w) => {
+      if (w && typeof w.focused === "boolean") focused = w.focused;
+    })
+    .catch(() => {}); // unknown → keep assumed-focused
+}
+
+function handleWindowFocusChanged(windowId) {
+  if (windowId == null || windowId < 0) {
+    // Browser LOST focus (user switched to another app/window): close the row now so
+    // the away time isn't counted; suppress (re)opening until focus returns.
+    focused = false;
+    schedule(() => closeCurrent(Date.now()));
+  } else {
+    // Focus REGAINED (or moved between browser windows): reopen for the active tab —
+    // a fresh event (duration 0); reconciliation prevents duplicate opens.
+    focused = true;
+    schedule(handleActiveTab);
   }
 }
 
@@ -606,6 +677,11 @@ api.tabs.onUpdated.addListener((tabId, changeInfo) => {
   if (urlChanged || titleSettled) scheduleRecheck();
 });
 
+// Focus-based resume: fires when the browser window gains/loses focus (both browsers).
+if (api.windows && api.windows.onFocusChanged && typeof api.windows.onFocusChanged.addListener === "function") {
+  api.windows.onFocusChanged.addListener((windowId) => handleWindowFocusChanged(windowId));
+}
+
 api.alarms.onAlarm.addListener((alarm) => {
   if (alarm && alarm.name === ALARM_NAME) onAlarm();
 });
@@ -640,6 +716,9 @@ loaded = loadTarget()
       state.pendingDetail = false;
       saveState();
     }
+    return seedFocus(); // best-effort: don't open rows if the browser starts unfocused
+  })
+  .then(() => {
     api.alarms.create(ALARM_NAME, { periodInMinutes: ALARM_PERIOD_MINUTES });
     startHeartbeatTimer();
     schedule(handleActiveTab); // seed state (or re-sync after worker restart)

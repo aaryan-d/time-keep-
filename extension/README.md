@@ -38,12 +38,12 @@ unchanged. The temporary-add-on restart caveat applies identically (see the Zen 
 
 | File | Purpose |
 |---|---|
-| `background.js` | Shared tracking logic (WebExtension API; `browser ?? chrome`) — posts tab events to the configured target (agent or server); attaches YouTube `/watch` channel detail via a one-shot DOM read |
+| `background.js` | Shared tracking logic (WebExtension API; `browser ?? chrome`) — posts tab events to the configured target (agent or server); attaches YouTube `/watch` channel NAME via a one-shot DOM read (visible text only — never @handles/IDs); closes the web row when the browser window loses focus and reopens it on focus-regain |
 | `popup.html` / `popup.js` / `popup.css` | Dark toolbar widget: current activity + today's top sites/apps, read from the configured target |
 | `manifest.firefox.json` | Librewolf **and Zen** manifest (MV3, `background.scripts`, gecko id `time-usage-tracker@local.dev`) |
 | `manifest.chrome.json` | Opera/Chromium manifest (MV3, `service_worker`) |
 | `build-extension.ps1` | Produces loadable `firefox\` and `chrome\` folders |
-| `smoke-test.mjs` | Stubbed-runtime tests for the target modes + YouTube `/watch` channel extraction (stubbed `tabs.executeScript`) (`node extension\smoke-test.mjs`) — not shipped in the built folders |
+| `smoke-test.mjs` | Stubbed-runtime tests for the target modes + YouTube `/watch` channel-name extraction + focus-based resume (stubbed `tabs.executeScript` / `windows.onFocusChanged`) (`node extension\smoke-test.mjs`) — not shipped in the built folders |
 
 ## Target-mode configuration (storage.local)
 
@@ -220,14 +220,28 @@ node extension\smoke-test.mjs   # stubbed-runtime target-mode + channel-extracti
 - **Channel on `/watch` pages via DOM:** a `youtube.com/watch?v=…` URL carries no channel handle, so
   URL enrichment yields site-only there. The background script closes that gap LIGHTLY: on tab change
   for YouTube watch pages it runs one `tabs.executeScript` read (host_permissions pre-granted — no
-  manual permission change) that prefers the owner-area `a[href*="/@"]` handle, then
-  `a[href*="/channel/"]`, then `ytd-channel-name` / `#owner-channel-name` text, and stamps
-  `data.detail` + `data.detail_kind:"channel"` on the event — server enrichment passes supplied detail
-  through untouched. It fires ONLY on tab change for those hosts (no polling); every failure (DOM not
-  ready, read error, 2.5 s deadline) falls back to URL-only. The page's FIRST event is held until the
-  read resolves so all events of the page carry identical data and merge-on-ingest folds them into ONE
-  row — no duplicate/overlapping rows. reddit/x/twitch need no DOM read: their URLs already parse to
-  subreddit/account/channel (the mechanism is table-driven in `background.js` if another host ever needs it).
+  manual permission change) and stamps `data.detail` + `data.detail_kind:"channel"` on the event —
+  server enrichment passes supplied detail through untouched. Candidates are collected in priority
+  order and prefer the VISIBLE channel NAME text over href handles: owner-area anchor text
+  (`ytd-watch-metadata` / `#owner`) → `a[href*="/channel/"]` text → any `a[href*="/@"]` text (leading
+  "@" stripped) → `#channel-name` / `ytd-channel-name` / `.channel-name` → `#owner-channel-name`; the
+  @handle from an anchor's href is only a last resort when no visible text exists. Candidates that are
+  empty, `"YouTube"`, or a legacy `UC…` channel ID are rejected, so the stamped value is always a clean
+  NAME (e.g. `"vlogbrothers"` — never `"@vlogbrothers"` or `"UCh…"`). It fires ONLY on tab change for
+  those hosts (no polling); every failure (DOM not ready, read error, 2.5 s deadline, empty read) falls
+  back to URL-only. The page's FIRST event is held until the read resolves so all events of the page
+  carry identical data and merge-on-ingest folds them into ONE row — no duplicate/overlapping rows.
+  reddit/x/twitch need no DOM read: their URLs already parse to subreddit/account/channel (the
+  mechanism is table-driven in `background.js` if another host ever needs it).
+- **Focus-based resume (leave/return precision):** `tabs.onActivated` only fires for tab changes
+  INSIDE browser windows — switching to a desktop app and back can fire nothing, which would leave the
+  web row heartbeating across the excursion and never resuming. The background also listens on
+  `windows.onFocusChanged` (supported by both Firefox/Gecko and Chromium): when the browser window
+  LOSES focus the current row closes with its EXACT duration; when it REGAINS focus the active tab's
+  page reopens as a fresh event (duration 0). State reconciliation prevents duplicate opens, and the
+  60 s alarm won't reopen rows while the browser stays unfocused. The agent side already closes its app
+  row on leaving the browser (event-driven foreground capture) and cancel-out dedupes any residual
+  overlap — leave/return is precise end-to-end with no double-counting.
 - **Buffering:** if the target is down (or paused), events are buffered in `storage.local` (cap 500)
   and retried with exponential backoff (1 s → 60 s cap); delivery order is preserved. Nothing is lost.
   Event-driven only — no polling (§19.4): tab listeners + one 60 s alarm for re-check/retry.
@@ -328,6 +342,17 @@ Server mode (direct):
    counted ONCE — confirm the extension's `device_id` matches the agent's (`/health` → `device_id`,
    or server `/api/v2/devices` shows ONE device for the machine), and the server UI/dashboard shows
    website rows, not a duplicated browser-app row.
+
+Channel name + focus-resume checks (run in EVERY browser):
+
+1. **Channel on `/watch`:** open a YouTube watch video → within seconds the server UI shows the row as
+   **"YouTube — <channel>"** with the channel NAME (e.g. "vlogbrothers"), never "@handle" or a "UC…"
+   ID. Site-only "YouTube" means the DOM read fell back to URL-only (check that the page was fully
+   loaded when opened; the read has a 2.5 s deadline and fires once per tab change).
+2. **Leave/return resume:** with a video playing, switch to a desktop app → the web row STOPS at the
+   moment of leaving (exact duration) and the agent's app row takes over; return to the browser → the
+   video row RESTARTS as a fresh row. No time is counted for the excursion on either side, and no
+   duplicate/overlapping rows appear across the excursion.
 
 If step 4 fails in agent mode while steps 1–3 pass, the agent→server relay is the suspect (check
 `agent.toml` host/port/key and `server_reachable`), not the extension. If steps 2–3 fail, check the

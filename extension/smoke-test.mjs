@@ -13,7 +13,12 @@
  *   6. `mode` alias switches target mode
  *   7. YouTube /watch channel via DOM: stubbed tabs.executeScript results are attached
  *      as data.detail + data.detail_kind (exactly ONE event per page — merge-safe);
- *      failed/empty reads fall back to URL-only; no DOM read for URL-parsed sites.
+ *      failed/empty reads fall back to URL-only; no DOM read for URL-parsed sites; the
+ *      injected script's candidate tiers yield clean NAMES (no "@" / site-name / UC…-ID
+ *      leakage) across fake-DOM variants.
+ *   8. focus-based resume → blur (windowId -1) closes the row with its exact duration;
+ *      the alarm must NOT reopen while unfocused; focus-regain reopens exactly once;
+ *      no duplicate rows across the excursion.
  * No real network, no browser needed — pure Node.
  */
 
@@ -65,10 +70,10 @@ function check(name, cond, extra) {
 /** Fresh stub environment + load background.js once. Returns handles for driving. */
 function loadBackground({ health = null, dom = null } = {}) {
   const store = {}; // storage.local backing map
-  const st = { health, paused: false, dom }; // mutable server behaviour; `dom` = what the stubbed page DOM yields (null → nothing found)
+  const st = { health, paused: false, dom, focused: true }; // mutable server behaviour; `dom` = what the stubbed page DOM yields (null → nothing found)
   const calls = { fetch: [], alarms: [], executeScript: [] };
   let currentTab = { id: 1, url: "https://example.com/start", title: "Start" };
-  const listeners = { onChanged: [], onActivated: [], onUpdated: [], onAlarm: [] };
+  const listeners = { onChanged: [], onActivated: [], onUpdated: [], onAlarm: [], onFocusChanged: [] };
 
   // health: null → /health rejects (agent down); string → device_id returned.
   const responder = (url) => {
@@ -116,6 +121,13 @@ function loadBackground({ health = null, dom = null } = {}) {
       create: (name, opts) => calls.alarms.push({ name, opts }),
       onAlarm: { addListener: (fn) => listeners.onAlarm.push(fn) },
     },
+    windows: {
+      // Focus-based resume: fireFocusChanged(-1) = browser lost focus (user away),
+      // fireFocusChanged(windowId >= 0) = focus regained / moved between windows.
+      onFocusChanged: { addListener: (fn) => listeners.onFocusChanged.push(fn) },
+      // Startup focus probe: the stubbed browser is focused unless st.focused says otherwise.
+      getLastFocused: () => Promise.resolve({ id: 1, focused: st.focused !== false }),
+    },
   };
 
   globalThis.browser = api;
@@ -136,6 +148,8 @@ function loadBackground({ health = null, dom = null } = {}) {
     setTab: (t) => { currentTab = t; },
     fireActivated: () => listeners.onActivated.forEach((fn) => fn()),
     fireAlarm: () => listeners.onAlarm.forEach((fn) => fn({ name: "time-tracker-recheck" })),
+    // windowId -1 = browser lost focus; >= 0 = focus regained / window switch.
+    fireFocusChanged: (windowId) => listeners.onFocusChanged.forEach((fn) => fn(windowId)),
     // A real storage change updates the value AND notifies listeners.
     fireChanged: (changes) => {
       for (const [k, v] of Object.entries(changes)) store[k] = v.newValue;
@@ -318,22 +332,98 @@ console.log(`smoke: background.js target modes (brand=${EXPECTED_BRAND})`);
   check("yt: no DOM read for URL-parsed sites (reddit)", env3.calls.executeScript.length === 0,
     JSON.stringify(env3.calls.executeScript.map((c) => c.tabId)));
 
-  // d) The REAL injected script string vs a fake DOM — exercises the selector
-  //    preference order and the regex escaping end-to-end.
+  // d) The REAL injected script string vs fake DOM variants — exercises the candidate
+  //    tier order and the name-cleaning (no "@", no site name, no UC… ID leakage).
   const el = (href, text) => ({ getAttribute: () => href, textContent: text });
   const runScript = (code, selectors) =>
     vm.runInNewContext(code, { document: { querySelector: (sel) => selectors[sel] || null } });
   const code = env.calls.executeScript[0].code;
+
+  // Tier 1: owner-area anchors — VISIBLE NAME text wins over the href handle.
   const r1 = runScript(code, { "ytd-watch-metadata a[href*=\"/@\"]": el("https://www.youtube.com/@LTT", "LTT") });
-  check("yt script: @handle anchor (owner area) → channel handle", r1?.detail === "LTT" && r1?.detail_kind === "channel", JSON.stringify(r1));
-  const r2 = runScript(code, { "a[href*=\"/@\"]": el("/@SomeChannel", "Some Channel") });
-  check("yt script: document-wide @handle fallback", r2?.detail === "SomeChannel" && r2?.detail_kind === "channel", JSON.stringify(r2));
-  const r3 = runScript(code, { "a[href*=\"/channel/\"]": el("/channel/UCX6OQ3DkcsbYNE6H8uQVVA", "legacy") });
-  check("yt script: /channel/UC… fallback", r3?.detail === "UCX6OQ3DkcsbYNE6H8uQVVA" && r3?.detail_kind === "channel", JSON.stringify(r3));
-  const r4 = runScript(code, { "ytd-channel-name": el(null, "  Display Name  ") });
-  check("yt script: ytd-channel-name text fallback (trimmed)", r4?.detail === "Display Name" && r4?.detail_kind === "channel", JSON.stringify(r4));
-  const r5 = runScript(code, {});
-  check("yt script: empty DOM → null (URL-only fallback)", r5 === null, JSON.stringify(r5));
+  check("yt script: owner-area anchor TEXT → channel name", r1?.detail === "LTT" && r1?.detail_kind === "channel", JSON.stringify(r1));
+  const r1b = runScript(code, { "#owner a[href*=\"/@\"]": el("/@vlogbrothers", "vlogbrothers") });
+  check("yt script: #owner anchor TEXT → channel name", r1b?.detail === "vlogbrothers" && r1b?.detail_kind === "channel", JSON.stringify(r1b));
+
+  // Tier 2: legacy /channel/ link — NAME text only; the UC… id in the href is never used.
+  const r2 = runScript(code, { "a[href*=\"/channel/\"]": el("/channel/UCX6OQ3DkcsbYNE6H8uQVVA", "Legacy Name") });
+  check("yt script: /channel/ anchor TEXT → name (not the UC… id)", r2?.detail === "Legacy Name" && r2?.detail_kind === "channel", JSON.stringify(r2));
+  const r2b = runScript(code, { "a[href*=\"/channel/\"]": el("/channel/UCX6OQ3DkcsbYNE6H8uQVVA", "") });
+  check("yt script: /channel/ with empty text → no ID leakage (null)", r2b === null, JSON.stringify(r2b));
+
+  // Tier 3: document-wide @ anchor — leading "@" stripped from the text.
+  const r3 = runScript(code, { "a[href*=\"/@\"]": el("/@SomeChannel", "@Some Channel") });
+  check("yt script: @ anchor TEXT with leading @ → stripped name", r3?.detail === "Some Channel" && r3?.detail_kind === "channel", JSON.stringify(r3));
+
+  // Tiers 4/5: dedicated channel-name elements.
+  const r4 = runScript(code, { "#channel-name": el(null, "  Display Name  ") });
+  check("yt script: #channel-name text (trimmed)", r4?.detail === "Display Name" && r4?.detail_kind === "channel", JSON.stringify(r4));
+  const r4b = runScript(code, { "ytd-channel-name": el(null, "vlogbrothers") });
+  check("yt script: ytd-channel-name text fallback", r4b?.detail === "vlogbrothers" && r4b?.detail_kind === "channel", JSON.stringify(r4b));
+  const r4c = runScript(code, { "#owner-channel-name": el(null, "vlogbrothers") });
+  check("yt script: #owner-channel-name text fallback", r4c?.detail === "vlogbrothers" && r4c?.detail_kind === "channel", JSON.stringify(r4c));
+
+  // Rejections: the site name and legacy IDs are never accepted as the channel.
+  const r5 = runScript(code, { "ytd-channel-name": el(null, " YouTube ") });
+  check("yt script: 'YouTube' text rejected → null (URL-only fallback)", r5 === null, JSON.stringify(r5));
+  const r6 = runScript(code, { "ytd-channel-name": el(null, "UCX6OQ3DkcsbYNE6H8uQVVA") });
+  check("yt script: UC… ID text rejected → null (no ID leakage)", r6 === null, JSON.stringify(r6));
+  // ID text on an @ anchor → the href handle is used instead; the ID never leaks.
+  const r6b = runScript(code, { "a[href*=\"/@\"]": el("/@x", "UCX6OQ3DkcsbYNE6H8uQVVA") });
+  check("yt script: ID text + @ href → handle fallback, never the ID",
+    r6b?.detail === "x" && !/^UC/.test(String(r6b?.detail)), JSON.stringify(r6b));
+
+  // Tier 6 last resort: href @handle when no visible text exists anywhere.
+  const r7 = runScript(code, { "a[href*=\"/@\"]": el("/@vlogbrothers", "") });
+  check("yt script: empty-text @ anchor → href handle fallback (no '@')", r7?.detail === "vlogbrothers" && r7?.detail_kind === "channel", JSON.stringify(r7));
+
+  // Empty DOM → null.
+  const r8 = runScript(code, {});
+  check("yt script: empty DOM → null (URL-only fallback)", r8 === null, JSON.stringify(r8));
+}
+
+// 8. FOCUS-BASED RESUME — blur closes the row, focus-regain reopens once -----------
+{
+  const allEvents = (env) => env.calls.fetch
+    .filter((c) => (c.opts?.method ?? "GET") === "POST")
+    .flatMap((c) => JSON.parse(c.opts.body).events || []);
+
+  const env = loadBackground(); // agent mode, stubbed browser focused
+  await sleep(150); // startup seeds the start tab
+  const url = "https://www.youtube.com/watch?v=resume";
+  env.setTab({ id: 10, url, title: "vid" });
+  env.fireActivated();
+  await sleep(250); // open + DOM detail read resolves
+  const evs = () => allEvents(env).filter((e) => String(e.data?.url || "") === url);
+
+  check("focus: page opens with one event", evs().length === 1, `got ${evs().length}`);
+
+  // Leave to a desktop app: the browser window LOSES focus (windowId -1).
+  env.fireFocusChanged(-1);
+  await sleep(200);
+  const afterBlur = evs();
+  check("focus: blur closes the row (same timestamp, exact duration)",
+    afterBlur.length === 2 && afterBlur[1].timestamp_ms === afterBlur[0].timestamp_ms && afterBlur[1].duration_ms >= 0,
+    JSON.stringify(afterBlur.map((e) => [e.timestamp_ms, e.duration_ms])));
+
+  // While away the 60 s alarm must NOT reopen the row.
+  env.fireAlarm();
+  await sleep(200);
+  check("focus: no reopen while the browser stays unfocused", evs().length === 2, `got ${evs().length}`);
+
+  // Return: focus REGAINED (windowId >= 0) → the page row reopens as a fresh event.
+  env.fireFocusChanged(0);
+  await sleep(300);
+  const afterReturn = evs();
+  check("focus: focus-regain reopens the row exactly once",
+    afterReturn.length === 3 && afterReturn[2].timestamp_ms > afterBlur[1].timestamp_ms,
+    `got ${afterReturn.length}`);
+
+  // A duplicate focus event (or a stray onActivated) must not double-open.
+  env.fireFocusChanged(0);
+  env.fireActivated();
+  await sleep(250);
+  check("focus: no duplicate rows across the excursion", evs().length === 3, `got ${evs().length}`);
 }
 
 console.log(failures === 0 ? "\nsmoke: ALL PASS" : `\nsmoke: ${failures} FAILURE(S)`);
