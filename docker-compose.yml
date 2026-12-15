@@ -1,12 +1,10 @@
 # Activity Timer — server deployment (Docker Compose).
 #
-# On your server, keep this file at /mnt/apps/apps/activitytimer/docker-compose.yml, then:
-#
-#   # ONE-TIME host-side fix — the container runs as NON-ROOT uid/gid 10001,
-#   # so the host data dir must be owned by that UID/GID or SQLite cannot
-#   # create server.db (raw error: "unable to open database file"):
-#   chown -R 10001:10001 /mnt/apps/apps/activitytimer
-#   # (or, keeping root ownership: setfacl -R -m u:10001:rwx /mnt/apps/apps/activitytimer)
+# NO manual ownership commands needed: the image self-fixes the data-dir at
+# startup. The container's entrypoint runs as root, chowns /data to the app
+# user 10001:10001, then drops privileges (setpriv) before exec'ing the server
+# — exactly like the official postgres/mysql/redis images. A root-owned bind
+# mount at /data works out of the box; just bring it up:
 #
 #   docker compose up -d
 #
@@ -14,8 +12,9 @@
 #
 # Notes:
 # - ONE data volume only: the host dir is mounted straight at /data; SQLite
-#   lives in /data/server.db (+ server.db-wal / server.db-shm sidecars).
-#   No second backup volume. Restarting/recreating the container never resets it.
+#   lives in /data/server.db (+ server.db-wal / server.db-shm sidecars), all
+#   owned by 10001:10001 after the first start. No second backup volume.
+#   Restarting/recreating the container never resets it.
 # - No environment / API-key vars: the server bootstraps its admin on first run and
 #   API keys are created inside the web UI per user.
 # - Image: doomboom/activitytimer:latest (Docker Hub). Port 18445 (host) -> 5600 (container).

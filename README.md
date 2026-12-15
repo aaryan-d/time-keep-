@@ -61,23 +61,14 @@ Open the dashboard: **http://127.0.0.1:5600**
 The server ships as `doomboom/activitytimer:latest` (Docker Hub). It binds
 `0.0.0.0:5600` inside the container and keeps its SQLite DB in `/data`.
 
-> **Runtime identity — read this first.** The container runs as a **non-root
-> user with UID/GID 10001:10001** (`activitytimer`). The host directory you
-> mount at `/data` **must be owned by (or writable for) `10001:10001`**, or
-> SQLite cannot create `server.db` (+ the `-wal`/`-shm` sidecars) and the
-> container exits with `unable to open database file`. A `chmod` **inside**
-> the container cannot fix host-side ownership/ACLs — fix it on the host, once:
-
-```bash
-# TrueNAS / Linux — exact one-time fix (container UID/GID = 10001:10001):
-chown -R 10001:10001 /mnt/apps/apps/activitytimer
-# …or keep root ownership and grant the container user via ACL:
-setfacl -R -m u:10001:rwx /mnt/apps/apps/activitytimer
-```
-
-The image's entrypoint pre-flight check verifies `/data` is writable before
-starting and prints this exact hint when it isn't — you never see a raw
-SQLite error.
+> **Runtime identity — no manual ownership commands needed.** The image
+> self-fixes the data dir at startup, exactly like the official postgres/mysql/redis
+> images: the entrypoint starts as root, creates `/data` and `chown -R`s it to the
+> app user **10001:10001** (`activitytimer`), then drops privileges via `setpriv`
+> before exec'ing the server. The server process runs as 10001:10001, so SQLite can
+> create `server.db` (+ the `-wal`/`-shm` sidecars) even on a root-owned bind mount —
+> no host-side `chown`/`setfacl` step. A clear error is printed only if `/data` is
+> still unwritable after the automatic fix (read-only mount or NFS root_squash).
 
 ### docker-compose.yml
 
@@ -94,8 +85,7 @@ services:
 ```
 
 ```bash
-chown -R 10001:10001 /mnt/apps/apps/activitytimer   # one-time, see above
-docker compose up -d
+docker compose up -d                         # nothing else — ownership self-fixes
 curl http://localhost:18445/api/v2/health           # {"ok":true,…}
 ```
 

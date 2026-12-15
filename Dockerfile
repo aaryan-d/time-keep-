@@ -1,17 +1,16 @@
-# Activity Timer — main server image (deploy on your server via Docker).
-# Build:  docker build -t doomboom/activitytimer:latest .
-# Push:   docker push doomboom/activitytimer:latest
+# Activity Timer — main server image (deploy on your server via Docker). v2.1.2
+# Build:  docker build -t doomboom/activitytimer:v2.1.2 .
+#         docker tag  doomboom/activitytimer:v2.1.2 doomboom/activitytimer:latest
+# Push:   docker push doomboom/activitytimer:v2.1.2 && docker push doomboom/activitytimer:latest
 # Run:    docker run -d -p 18445:5600 -v /mnt/apps/apps/activitytimer:/data doomboom/activitytimer:latest
 #
-# IMPORTANT — runtime identity: the container runs as NON-ROOT uid/gid
-# 10001:10001 (user "activitytimer"). Any host directory bind-mounted at
-# /data MUST be owned by (or writable for) that UID/GID, otherwise SQLite
-# cannot create server.db (+ -wal/-shm). One-time host-side fix:
-#   chown -R 10001:10001 /mnt/apps/apps/activitytimer
-#   # or, keeping root ownership: setfacl -R -m u:10001:rwx <host-dir>
-# A chmod inside the container CANNOT change host-side ownership/ACLs. The
-# entrypoint pre-flight check below prints this hint on failure instead of
-# letting SQLite die with a raw "unable to open database file".
+# Runtime identity — NO manual host-side ownership commands needed. The container
+# starts as root for the entrypoint, which (like the official postgres/mysql/redis
+# images) creates + chowns the data dir to the app user 10001:10001 ("activitytimer")
+# and then drops privileges via setpriv before exec'ing the server. The SERVER
+# process runs as uid/gid 10001, so SQLite can create server.db (+ -wal/-shm) even
+# on a root-owned bind mount. A clear error is printed only if the dir is still
+# unwritable after the self-fix (e.g. read-only mount / NFS root_squash).
 #
 # Multi-stage: compile the Rust server, ship a slim runtime with the embedded UI.
 FROM rust:1-bookworm AS builder
@@ -24,24 +23,34 @@ COPY ui/     ./ui/
 RUN cargo build --release --manifest-path server/Cargo.toml
 
 FROM debian:bookworm-slim
+# util-linux provides setpriv (privilege drop — same role gosu plays in the
+# official postgres image); curl backs the HEALTHCHECK. Kept minimal.
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends ca-certificates curl \
+    && apt-get install -y --no-install-recommends ca-certificates curl util-linux \
     && rm -rf /var/lib/apt/lists/*
 
-# Non-root runtime user — UID/GID pinned explicitly to 10001:10001 so the
-# host-side ownership fix is deterministic (chown -R 10001:10001 <host-dir>).
+# App user — UID/GID pinned explicitly to 10001:10001 so the entrypoint's
+# self-chown is deterministic. The container itself starts as ROOT; only the
+# server process drops to this identity (see entrypoint below).
 RUN groupadd --gid 10001 activitytimer \
     && useradd --create-home --uid 10001 --gid 10001 activitytimer
 
 COPY --from=builder /build/server/target/release/activity-timer-server /usr/local/bin/activity-timer-server
 
-# Pre-flight entrypoint: verify the SQLite data dir is usable by uid 10001
-# BEFORE the server starts; on failure print the exact host-side fix.
+# Entrypoint (docker-library/postgres pattern): run as root, mkdir + best-effort
+# chown of the data dir to the app user, verify it is writable AS that user, then
+# drop privileges (setpriv --reuid/--regid) and exec the server.
 COPY <<'ENTRYPOINT' /usr/local/bin/docker-entrypoint.sh
 #!/bin/sh
-# Activity Timer container entrypoint — data-dir pre-flight check.
+# Activity Timer container entrypoint — self-fixes data-dir ownership at startup,
+# then drops to uid/gid 10001 before exec'ing the server. No host chown needed.
 set -eu
 
+RUN_UID=10001
+RUN_GID=10001
+SERVER=/usr/local/bin/activity-timer-server
+
+# Parse --data-dir out of the args (default /data).
 DATA_DIR="/data"
 prev=""
 for arg in "$@"; do
@@ -51,36 +60,57 @@ for arg in "$@"; do
     prev="$arg"
 done
 
+# Create the data dir as root (works on fresh/empty mounts).
 if ! mkdir -p "$DATA_DIR" 2>/dev/null; then
-    echo "ERROR: cannot create data directory '$DATA_DIR' as uid=$(id -u) gid=$(id -g)." >&2
-    echo "Fix ownership of the HOST directory mounted here, e.g.:" >&2
-    echo "  chown -R $(id -u):$(id -g) <host-dir>" >&2
+    echo "ERROR: cannot create data directory '$DATA_DIR' (uid=$(id -u) gid=$(id -g))." >&2
+    echo "The mount appears read-only, or its parent path is not writable." >&2
     exit 1
 fi
 
+# Root entrypoint: best-effort self-fix of ownership — exactly what the official
+# postgres image does for PGDATA ("find $PGDATA \! -user postgres -exec chown ...")
+# before dropping privileges. Failures are ignored here (e.g. NFS root_squash);
+# the write probe below decides whether we can proceed.
+if [ "$(id -u)" = "0" ]; then
+    chown -R "$RUN_UID":"$RUN_GID" "$DATA_DIR" 2>/dev/null || true
+fi
+
+# Verify the SERVER user can actually write here AFTER the self-chown. If this
+# still fails, no in-container fix exists (read-only mount / root_squash export).
 probe="$DATA_DIR/.write-probe.$$"
-if ! touch "$probe" 2>/dev/null; then
-    rm -f "$probe" 2>/dev/null || true
-    echo "============================================================" >&2
-    echo " ERROR: data directory '$DATA_DIR' is NOT writable by this container." >&2
-    echo " The container runs as NON-ROOT uid=$(id -u) gid=$(id -g)." >&2
-    echo " SQLite would fail with 'unable to open database file'. Instead," >&2
-    echo " fix ownership/permissions of the HOST directory mounted at" >&2
-    echo " '$DATA_DIR' (a chmod inside the container cannot change host ACLs):" >&2
-    echo "" >&2
-    echo "   chown -R $(id -u):$(id -g) <host-dir>" >&2
-    echo "   # or, keeping root ownership:" >&2
-    echo "   setfacl -R -m u:$(id -u):rwx <host-dir>" >&2
-    echo "============================================================" >&2
-    exit 1
+if [ "$(id -u)" = "0" ]; then
+    if ! setpriv --reuid="$RUN_UID" --regid="$RUN_GID" --clear-groups touch "$probe" 2>/dev/null; then
+        rm -f "$probe" 2>/dev/null || true
+        echo "============================================================" >&2
+        echo " ERROR: data directory '$DATA_DIR' is still NOT writable by the" >&2
+        echo " server user (uid=$RUN_UID gid=$RUN_GID) after the automatic" >&2
+        echo " ownership fix. This usually means the mount is read-only, or an" >&2
+        echo " NFS export with root_squash — remount it writable (or disable" >&2
+        echo " root_squash); no command inside the container can change that." >&2
+        echo "============================================================" >&2
+        exit 1
+    fi
+else
+    if ! touch "$probe" 2>/dev/null; then
+        rm -f "$probe" 2>/dev/null || true
+        echo "ERROR: data directory '$DATA_DIR' is not writable (uid=$(id -u) gid=$(id -g))." >&2
+        exit 1
+    fi
 fi
 rm -f "$probe"
 
-exec /usr/local/bin/activity-timer-server "$@"
+# Drop privileges and exec the server — postgres does `exec gosu postgres ...`;
+# we use setpriv from util-linux (no extra download, same effect). If the
+# container was started with --user already non-root, just exec directly.
+if [ "$(id -u)" = "0" ]; then
+    exec setpriv --reuid="$RUN_UID" --regid="$RUN_GID" --clear-groups "$SERVER" "$@"
+fi
+exec "$SERVER" "$@"
 ENTRYPOINT
 RUN chmod 0755 /usr/local/bin/docker-entrypoint.sh
 
-USER 10001:10001
+# NOTE: no USER directive — the container starts as root so the entrypoint can
+# chown the data dir; the server process itself drops to 10001:10001 via setpriv.
 
 ENV DATA_DIR=/data
 VOLUME /data
