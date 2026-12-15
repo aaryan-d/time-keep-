@@ -3,8 +3,11 @@
 //!
 //! - POST /api/v1/buckets/:id/events — batch ingest → {inserted, merged}
 //!   (cached locally with heartbeat merge + queued for server relay).
-//! - GET  /api/v1/current            — from the local cache (no round-trip).
-//! - GET  /api/v1/summary            — from the local cache (default: last 24 h).
+//! - GET  /api/v1/current            — from the local cache (no round-trip); web
+//!   entries pass through detail/detail_kind/browser (additive; §5.5 parity with the
+//!   server's /api/v2/current so the popup shows "YouTube — <channel>" in agent mode).
+//! - GET  /api/v1/summary            — from the local cache (default: last 24 h); by_site
+//!   carries detail/detail_kind/browsers like the server's top sites (§5.5 parity).
 //! - GET  /health                    — tiny agent status.
 //! - GET  /api/v1/health             — v1 alias {ok:true} for old popup code.
 //! - GET  /setup + POST /setup       — first-run setup website (plan §17).
@@ -428,6 +431,13 @@ async fn current(State(state): State<AppState>) -> Response {
         "url": Value::Null,
         "domain": Value::Null,
         "site": Value::Null,
+        // Website detail (channel/subreddit/account) + browser dimension — additive v1
+        // fields (null unless the current entry is a web event carrying them), so the
+        // popup can show "YouTube — <channel>" in agent mode. Same shape as the server's
+        // /api/v2/current (§5.5 parity).
+        "detail": Value::Null,
+        "detail_kind": Value::Null,
+        "browser": Value::Null,
         "since_ms": Value::Null,
         "duration_ms": Value::Null,
     });
@@ -455,7 +465,10 @@ async fn current(State(state): State<AppState>) -> Response {
         }
     } else if let Some(b) = web {
         out["type"] = json!("browser");
-        fill_data_fields(&mut out, &b.data, &["url", "domain", "site", "title"]);
+        // Pass through the cached web event's detail fields (the extension stamps
+        // data.detail/data.detail_kind from its YouTube content script; data.browser
+        // rides on every event). Absent keys stay null — additive, backward-compatible.
+        fill_data_fields(&mut out, &b.data, &["url", "domain", "site", "title", "detail", "detail_kind", "browser"]);
         out["since_ms"] = json!(b.timestamp_ms);
         out["duration_ms"] = json!(b.duration_ms); // extension-owned: stored duration stands
     }
@@ -533,7 +546,11 @@ fn summarize(events: &[EventRow], start_ms: i64, end_ms: i64) -> Value {
 
     let mut total_ms: i64 = 0; // ACTIVE time (window + web, idle excluded)
     let mut by_app: HashMap<String, i64> = HashMap::new();
-    let mut by_site: HashMap<String, (String, i64)> = HashMap::new(); // site → (domain, ms)
+    // (site name, domain, detail) → (ms, detail_kind, per-browser ms). Grouped per
+    // DETAIL so the agent-side summary matches the server's top-sites shape (§5.5
+    // parity): one row per channel/subreddit/account, additive {detail, detail_kind,
+    // browsers} fields; sites without detail keep a single row (detail null).
+    let mut by_site: HashMap<(String, String, String), (i64, String, HashMap<String, i64>)> = HashMap::new();
     let mut timeline_raw: Vec<(i64, i64, String, String)> = vec![]; // (start, end, type, name)
 
     // Pass 2: active events clipped against idle; idle segments for the timeline.
@@ -561,10 +578,24 @@ fn summarize(events: &[EventRow], start_ms: i64, end_ms: i64) -> Value {
                 } else {
                     "unknown".to_string()
                 };
+                // Website detail (channel/subreddit/account) + browser — passthrough
+                // from the cached web event's data (§5.5 parity with the server).
+                let detail = ev.data.get("detail").and_then(Value::as_str).unwrap_or("").to_string();
+                let kind = ev.data.get("detail_kind").and_then(Value::as_str).unwrap_or("");
+                let browser = ev.data.get("browser").and_then(Value::as_str).unwrap_or("");
                 for (s, e) in clip_to_active(ts, end, &idle) {
                     let dur = e - s;
                     total_ms += dur;
-                    by_site.entry(name.clone()).or_insert((domain.to_string(), 0)).1 += dur;
+                    let entry = by_site
+                        .entry((name.clone(), domain.to_string(), detail.clone()))
+                        .or_insert_with(|| (0, String::new(), HashMap::new()));
+                    entry.0 += dur;
+                    if entry.1.is_empty() && !kind.is_empty() {
+                        entry.1 = kind.to_string(); // first non-empty kind wins
+                    }
+                    if !browser.is_empty() {
+                        *entry.2.entry(browser.to_string()).or_insert(0) += dur;
+                    }
                     timeline_raw.push((s, e, "browser".into(), name.clone()));
                 }
             }
@@ -587,8 +618,9 @@ fn summarize(events: &[EventRow], start_ms: i64, end_ms: i64) -> Value {
     let mut by_app_vec: Vec<(String, i64)> = by_app.into_iter().collect();
     by_app_vec.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
 
-    let mut by_site_vec: Vec<(String, (String, i64))> = by_site.into_iter().collect();
-    by_site_vec.sort_by(|a, b| b.1 .1.cmp(&a.1 .1).then(a.0.cmp(&b.0)));
+    let mut by_site_vec: Vec<((String, String, String), (i64, String, HashMap<String, i64>))> = by_site.into_iter().collect();
+    // ms desc, then name, then detail — same ordering as the server's top-sites (§5.5).
+    by_site_vec.sort_by(|a, b| b.1 .0.cmp(&a.1 .0).then(a.0 .0.cmp(&b.0 .0)).then(a.0 .2.cmp(&b.0 .2)));
 
     let timeline = merge_intervals(timeline_raw);
 
@@ -598,7 +630,20 @@ fn summarize(events: &[EventRow], start_ms: i64, end_ms: i64) -> Value {
         "total_ms": total_ms,
         "idle_ms": idle_ms,
         "by_app": by_app_vec.into_iter().map(|(name, ms)| json!({ "name": name, "ms": ms })).collect::<Vec<_>>(),
-        "by_site": by_site_vec.into_iter().map(|(name, (domain, ms))| json!({ "name": name, "domain": domain, "ms": ms })).collect::<Vec<_>>(),
+        // Sites carry the optional detail (channel/subreddit/account) + per-browser split;
+        // additive fields — consumers that ignore them keep working (§5.5 parity).
+        "by_site": by_site_vec.into_iter().map(|((name, domain, detail), (ms, kind, browsers))| {
+            let mut browsers: Vec<(String, i64)> = browsers.into_iter().collect();
+            browsers.sort_by(|a, b| b.1 .cmp(&a.1).then(a.0.cmp(&b.0))); // ms desc, like the server
+            json!({
+                "name": name,
+                "domain": domain,
+                "detail": if detail.is_empty() { Value::Null } else { Value::String(detail) },
+                "detail_kind": if kind.is_empty() { Value::Null } else { Value::String(kind) },
+                "ms": ms,
+                "browsers": browsers.into_iter().map(|(b, ms)| json!({ "browser": b, "ms": ms })).collect::<Vec<_>>(),
+            })
+        }).collect::<Vec<_>>(),
         "timeline": timeline.into_iter().map(|(s, e, t, n)| json!({ "start_ms": s, "end_ms": e, "type": t, "name": n })).collect::<Vec<_>>(),
     })
 }
@@ -886,6 +931,53 @@ mod tests {
         assert_eq!(cur["type"].as_str(), Some("browser"));
         assert_eq!(cur["domain"].as_str(), Some("github.com"));
         assert_eq!(cur["site"].as_str(), Some("GitHub"));
+
+        drop(app); // router holds a Db clone — drop before joining the writer
+        drop(state);
+        let _ = handle.join();
+        cleanup(&path);
+    }
+
+    #[tokio::test]
+    async fn current_passes_through_web_detail_fields() {
+        // The extension stamps data.detail/data.detail_kind on YouTube /watch events
+        // (content-script channel extraction) and ships data.browser on every event.
+        // /current must pass them through so the popup shows "YouTube — <channel>" in
+        // agent mode (§5.5 parity with the server's /api/v2/current).
+        let (state, handle, path) = test_state("detailpass");
+        let app = router(state.clone());
+        let now = win32::now_ms();
+
+        let req = post_events_req(
+            BUCKET_WEB,
+            json!({ "events": [{ "timestamp_ms": now, "duration_ms": 0, "data": {
+                "url": "https://www.youtube.com/watch?v=dQw4w9WgXcQ", "title": "vid",
+                "detail": "LTT", "detail_kind": "channel", "browser": "Librewolf"
+            } }] }),
+        );
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), 200);
+
+        let cur = body_json(app.clone().oneshot(get_req("/api/v1/current")).await.unwrap()).await;
+        assert_eq!(cur["type"].as_str(), Some("browser"));
+        assert_eq!(cur["site"].as_str(), Some("YouTube")); // enriched from the URL
+        assert_eq!(cur["detail"].as_str(), Some("LTT"));
+        assert_eq!(cur["detail_kind"].as_str(), Some("channel"));
+        assert_eq!(cur["browser"].as_str(), Some("Librewolf"));
+
+        // Backward compat: a web event WITHOUT detail still answers with the additive
+        // keys present but null — old consumers see no shape change.
+        let req = post_events_req(
+            BUCKET_WEB,
+            json!({ "events": [{ "timestamp_ms": now + 1, "duration_ms": 0, "data": { "url": "https://example.com/", "title": "x" } }] }),
+        );
+        app.clone().oneshot(req).await.unwrap();
+
+        let cur = body_json(app.clone().oneshot(get_req("/api/v1/current")).await.unwrap()).await;
+        assert_eq!(cur["type"].as_str(), Some("browser"));
+        assert!(cur.get("detail").is_some() && cur["detail"].is_null());
+        assert!(cur.get("detail_kind").is_some() && cur["detail_kind"].is_null());
+        assert!(cur.get("browser").is_some() && cur["browser"].is_null());
 
         drop(app); // router holds a Db clone — drop before joining the writer
         drop(state);
@@ -1267,6 +1359,62 @@ mod tests {
         assert_eq!(chrome["end_ms"].as_i64(), Some(400));
         let idle = timeline.iter().find(|t| t["type"].as_str() == Some("idle")).unwrap();
         assert_eq!((idle["start_ms"].as_i64(), idle["end_ms"].as_i64()), (Some(400), Some(500)));
+    }
+
+    #[test]
+    fn summary_by_site_carries_detail_and_browsers() {
+        // by_site mirrors the server's top-sites shape (§5.5): one row per
+        // (site, domain, detail) with additive detail/detail_kind/browsers fields.
+        let events = vec![
+            EventRow {
+                id: 1, bucket_id: BUCKET_WEB.into(), timestamp_ms: 100, duration_ms: 300,
+                data: json!({"site": "YouTube", "domain": "youtube.com", "detail": "LTT", "detail_kind": "channel", "browser": "Librewolf"}),
+            },
+            // Same site + same detail → aggregated into the SAME row.
+            EventRow {
+                id: 2, bucket_id: BUCKET_WEB.into(), timestamp_ms: 500, duration_ms: 200,
+                data: json!({"site": "YouTube", "domain": "youtube.com", "detail": "LTT", "detail_kind": "channel", "browser": "Librewolf"}),
+            },
+            // Same site, DIFFERENT detail → its own row (server parity).
+            EventRow {
+                id: 3, bucket_id: BUCKET_WEB.into(), timestamp_ms: 800, duration_ms: 100,
+                data: json!({"site": "YouTube", "domain": "youtube.com", "detail": "vlogbrothers", "detail_kind": "channel", "browser": "Opera"}),
+            },
+            // No detail at all → additive keys present, null; browsers empty.
+            EventRow {
+                id: 4, bucket_id: BUCKET_WEB.into(), timestamp_ms: 1000, duration_ms: 50,
+                data: json!({"site": "GitHub", "domain": "github.com"}),
+            },
+        ];
+
+        let v = summarize(&events, 0, 2000);
+        assert_eq!(v["total_ms"].as_i64(), Some(650)); // 300 + 200 + 100 + 50
+
+        let by_site = v["by_site"].as_array().unwrap();
+        assert_eq!(by_site.len(), 3); // YouTube/LTT, YouTube/vlogbrothers, GitHub
+
+        // Sorted ms desc: LTT (500) first.
+        let ltt = &by_site[0];
+        assert_eq!(ltt["name"].as_str(), Some("YouTube"));
+        assert_eq!(ltt["domain"].as_str(), Some("youtube.com"));
+        assert_eq!(ltt["detail"].as_str(), Some("LTT"));
+        assert_eq!(ltt["detail_kind"].as_str(), Some("channel"));
+        assert_eq!(ltt["ms"].as_i64(), Some(500)); // 300 + 200 folded into one row
+        let browsers = ltt["browsers"].as_array().unwrap();
+        assert_eq!(browsers.len(), 1);
+        assert_eq!(browsers[0]["browser"].as_str(), Some("Librewolf"));
+        assert_eq!(browsers[0]["ms"].as_i64(), Some(500));
+
+        let vlog = &by_site[1];
+        assert_eq!(vlog["detail"].as_str(), Some("vlogbrothers"));
+        assert_eq!(vlog["ms"].as_i64(), Some(100));
+
+        // GitHub: additive keys present but null (backward-compatible shape).
+        let gh = &by_site[2];
+        assert_eq!(gh["name"].as_str(), Some("GitHub"));
+        assert!(gh.get("detail").is_some() && gh["detail"].is_null());
+        assert!(gh.get("detail_kind").is_some() && gh["detail_kind"].is_null());
+        assert_eq!(gh["browsers"].as_array().unwrap().len(), 0);
     }
 
     #[test]
