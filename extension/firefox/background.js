@@ -46,8 +46,10 @@
  *                main server (§3.3/§6).
  *       server → POST http://<server_host>:<server_port>/api/v2/ingest, Bearer <api_key>,
  *                {device:{id,…}, events:[{bucket:"aw-watcher-web",…}]} (§5.4 shape) —
- *                straight to the main server. Paused server answers 200 {paused:true}:
- *                the batch is held and retried (mirrors the agent's 503-while-paused).
+ *                straight to the main server. A paused server answers 200 {paused:true}
+ *                and a disabled device answers 200 {device_disabled:true}: the batch is
+ *                HELD (never dropped) and retried with backoff — parity with the agent
+ *                relay's 503-while-paused / hold-queue behavior (§20.3 E1/E6).
  *     Keys: `target_mode`, `agent_port` (5600), `server_host` (127.0.0.1), `server_port`
  *     (5600; co-located agent+server → server on 5601), `api_key`, `device_id`.
  *   - DEVICE-ID ALIGNMENT (§19.1/§19.2 trap): direct mode has NO agent-side cancel-out,
@@ -115,6 +117,13 @@ let backoffMs = 1_000;
 let debounceTimer = null;
 let heartbeatTimer = null;
 let focused = true; // browser-window focus: assumed until a blur event / startup probe proves otherwise
+let forceFirstEmit = false; // E5: worker restarted while a detail-hold was pending — the
+                           // page's FIRST event must be emitted at once, not heartbeat-gated
+let lastFocusedWindowId = null; // E7: windowId-driven tab queries — `currentWindow` in a
+                               // background/service-worker context is flaky across browsers
+                               // (no caller window; resolves to "last focused" inconsistently),
+                               // so once a window id is known (startup probe / focus change)
+                               // queries target it explicitly; currentWindow is the fallback.
 
 // --- target modes (plan §19.1: agent default + server-mode direct ingest) -----
 // Resolved from storage.local at startup and re-resolved on live changes:
@@ -278,7 +287,12 @@ function maybeRealignDeviceId(force) {
 
 /** Device block for the server-mode ingest body (§5.4): stable id + this machine's
  *  local clock so the server's day boundaries follow the browser's timezone — same
- *  convention as the agent (positive = east of UTC, e.g. IST = +330). */
+ *  convention as the agent (positive = east of UTC, e.g. IST = +330).
+ *  E11 — HOSTNAME IS INTENTIONALLY OMITTED: browsers expose no reliable machine
+ *  hostname to extension code, and §5.4 makes it optional; the server registers the
+ *  device by id alone. (Agent mode ships the real hostname — the agent knows it.)
+ *  Users who want a hostname can set one via the server UI's device list, or rely
+ *  on agent mode's relay. */
 function serverDevice() {
   const device = { id: ensureDeviceId() };
   const platform = (typeof navigator !== "undefined" && navigator.platform) || "";
@@ -370,6 +384,17 @@ function pump() {
   sendChain = sendChain.then(() => flushQueue()).catch(() => {});
 }
 
+/** Put a batch back at the head of the queue and schedule a retry (backoff).
+ *  realign=true only for REAL pump failures (finding 10) — a paused or
+ *  device-disabled HOLD is NOT a failure (E6) and must not force a re-align. */
+function holdBatch(batch, realign) {
+  queue.unshift(...batch);
+  backoffUntil = Date.now() + backoffMs;
+  backoffMs = Math.min(backoffMs * 2, 60_000);
+  saveState();
+  if (realign) maybeRealignDeviceId(true);
+}
+
 function flushQueue() {
   if (queue.length === 0) return Promise.resolve();
   if (Date.now() < backoffUntil) return Promise.resolve(); // alarm/startup retries later
@@ -381,13 +406,26 @@ function flushQueue() {
     body: req.body,
   })
     .then((res) => {
-      if (!res.ok) throw new Error("HTTP " + res.status); // agent answers 503 while paused
-      // Pause awareness (§19.1/§5.4): the server IGNORES ingest while paused and
-      // answers 200 {paused:true} — hold the batch and let the 60 s alarm retry it
-      // later (mirrors the agent's 503-while-paused buffer). Parsed defensively:
-      // the agent's v1 endpoint never sets this flag; non-JSON bodies pass through.
+      // Parsed defensively: the agent's v1 endpoint never sets these flags; non-JSON
+      // bodies pass through to the HTTP-status check below.
       return res.json().catch(() => null).then((j) => {
-        if (j && j.paused === true) throw new Error("paused");
+        // Pause awareness (§19.1/§5.4): the server IGNORES ingest while paused and
+        // answers 200 {paused:true} — HOLD the batch and let the 60 s alarm retry it
+        // later (mirrors the agent's 503-while-paused buffer). E6: a paused answer is
+        // NOT a pump failure — no forced device-id re-align.
+        if (j && j.paused === true) {
+          holdBatch(batch, false);
+          return;
+        }
+        // E1 (parity with the agent relay, agent\src\relay.rs): a DISABLED device
+        // answers 200 {device_disabled:true} and inserts nothing — HOLD the batch
+        // (do not drop rows) and retry with backoff until the device is re-enabled.
+        // Also not a pump failure (E6) — no forced re-align.
+        if (j && j.device_disabled === true) {
+          holdBatch(batch, false);
+          return;
+        }
+        if (!res.ok) throw new Error("HTTP " + res.status); // agent answers 503 while paused
         backoffMs = 1_000;
         backoffUntil = 0;
         saveState();
@@ -395,14 +433,10 @@ function flushQueue() {
       });
     })
     .catch(() => {
-      queue.unshift(...batch);
-      backoffUntil = Date.now() + backoffMs;
-      backoffMs = Math.min(backoffMs * 2, 60_000);
-      saveState();
       // Pump failure (finding 10): re-check the agent's device id — if the agent came
       // up after startup/mode-switch, the generated id aligns here (forced; the
       // backoff bounds how often failures — and thus reads — can happen).
-      maybeRealignDeviceId(true);
+      holdBatch(batch, true);
     });
 }
 
@@ -431,6 +465,9 @@ function flushQueue() {
 // already yield detail from URL parsing, so their predicates never fire — the entries
 // exist to keep the mechanism table-driven for future hosts. `kind` is the default
 // detail_kind when the content script supplies one without an explicit kind.
+// E12: those hosts carry NO host_permissions (unused — tab url/title metadata comes
+// from the `tabs` permission and detail is parsed server-side). A future host that
+// DOES need a DOM read would need its own host_permissions entry in both manifests.
 const DOM_DETAIL_SITES = [
   {
     matchHost: (h) => h === "youtube.com" || h.endsWith(".youtube.com"),
@@ -492,7 +529,9 @@ function samePageUrl(a, b) {
  *     url must match the open page — a mismatch means the channel belongs to the older
  *     page → skip;
  *   - when it carries no url (older content scripts), the receipt-time openSeq must
- *     still match — if a newer page opened since receipt, the message is stale → skip;
+ *     still match — MISSING (null/undefined: no state existed at receipt) or
+ *     mismatched means the message is stale → skip (E4: a message received before any
+ *     page was open must never stamp a page opened afterwards);
  *   - only YouTube /watch pages carry a channel here; a detail already attached wins
  *     (first clean value). Attaching also clears pendingDetail so the first event is
  *     no longer held — heartbeats resume and the release timer becomes a no-op. */
@@ -501,8 +540,10 @@ function attachChannelDetail(tabId, channel, msgUrl, seqAtReceipt) {
   if (!detail || !state || state.tabId !== tabId) return;
   if (msgUrl) {
     if (!samePageUrl(msgUrl, state.url)) return; // read from an older page — skip
-  } else if (seqAtReceipt != null && state.openSeq !== seqAtReceipt) {
-    return; // no url on the message — openSeq fallback: newer page opened since receipt
+  } else if (seqAtReceipt == null || state.openSeq !== seqAtReceipt) {
+    // E4: url-less message — receipt-time seq missing (no state at receipt) or
+    // mismatched (newer page opened since receipt) → stale, skip.
+    return;
   }
   if (state.detail) return; // already attached — keep the first clean value
   if (!isYouTubeWatch(state.url)) return; // only YouTube /watch pages carry a channel here
@@ -606,6 +647,7 @@ let openSeq = 0; // monotonic guard — stale async detail reads can't touch new
 
 function openPage(tab, now) {
   const seq = ++openSeq;
+  forceFirstEmit = false; // a fresh open emits its own first event — the restart flag is moot
   state = {
     tabId: tab.id, url: tab.url, title: tab.title || "", startMs: now, lastSentAt: now,
     detail: null, detailKind: null, pendingDetail: false, openSeq: seq,
@@ -643,20 +685,31 @@ function openPage(tab, now) {
   }, DETAIL_EXTRACT_TIMEOUT_MS);
 }
 
-function maybeHeartbeat(now) {
-  if (!state || state.startMs == null) return;
-  if (state.pendingDetail) return; // first event still held for the content-script detail
-  if (now - state.lastSentAt < HEARTBEAT_MIN_INTERVAL_MS) return; // at most every 30 s
+/** Heartbeat for the open page. force=true bypasses the 30 s gate (E5: the forced
+ *  first emit after a worker restart). Returns true when an event was enqueued.
+ *  E3: never emit a negative duration — skip when now < startMs, clamp to 0. */
+function maybeHeartbeat(now, force) {
+  if (!state || state.startMs == null) return false;
+  if (state.pendingDetail) return false; // first event still held for the content-script detail
+  if (!force && now - state.lastSentAt < HEARTBEAT_MIN_INTERVAL_MS) return false; // at most every 30 s
+  if (now < state.startMs) return false; // clock skew / stale state — skip, never a negative-duration 400 loop
   state.lastSentAt = now;
   saveState();
-  enqueueEvent({ timestamp_ms: state.startMs, duration_ms: now - state.startMs, data: eventData(state) });
+  enqueueEvent({ timestamp_ms: state.startMs, duration_ms: Math.max(0, now - state.startMs), data: eventData(state) });
+  return true;
 }
 
-/** Single source of truth for "what is the active tab right now". */
+/** Single source of truth for "what is the active tab right now".
+ *  E7: query by the last-known window id when we have one (deterministic across
+ *  Firefox/Gecko + Chromium background/service-worker contexts); `currentWindow`
+ *  is only the fallback for when no window id is known (no windows API). */
 async function handleActiveTab() {
   if (!focused) return; // browser unfocused (user away): no (re)opening until focus returns
   const now = Date.now();
-  const tabs = await api.tabs.query({ active: true, currentWindow: true });
+  const query = lastFocusedWindowId != null
+    ? { active: true, windowId: lastFocusedWindowId }
+    : { active: true, currentWindow: true };
+  const tabs = await api.tabs.query(query);
   const tab = tabs && tabs[0];
   if (!tab || !isTrackable(tab.url)) {
     closeCurrent(now); // internal page / no window -> stop tracking
@@ -669,7 +722,10 @@ async function handleActiveTab() {
       closeCurrent(now);
       openPage(tab, now);
     } else {
-      maybeHeartbeat(now); // same page: extend the growing event if due
+      // Same page: extend the growing event if due. E5 — the forced first emit
+      // after a worker restart bypasses the 30 s gate; the flag survives until an
+      // emit actually happens.
+      if (maybeHeartbeat(now, forceFirstEmit)) forceFirstEmit = false;
     }
   } else {
     closeCurrent(now);
@@ -690,12 +746,14 @@ async function handleActiveTab() {
 // dedupes any residual overlap — leave/return is precise end-to-end.
 
 /** Best-effort startup probe: if the browser starts unfocused (e.g. the extension was
- *  loaded while the user is away), don't open rows until focus arrives. Never blocks. */
+ *  loaded while the user is away), don't open rows until focus arrives. Also records
+ *  the window id for E7's windowId-driven queries. Never blocks. */
 function seedFocus() {
   if (!api.windows || typeof api.windows.getLastFocused !== "function") return Promise.resolve();
   return Promise.resolve(api.windows.getLastFocused({ populate: true }))
     .then((w) => {
       if (w && typeof w.focused === "boolean") focused = w.focused;
+      if (w && typeof w.id === "number") lastFocusedWindowId = w.id; // E7
     })
     .catch(() => {}); // unknown → keep assumed-focused
 }
@@ -710,6 +768,7 @@ function handleWindowFocusChanged(windowId) {
     // Focus REGAINED (or moved between browser windows): reopen for the active tab —
     // a fresh event (duration 0); reconciliation prevents duplicate opens.
     focused = true;
+    if (typeof windowId === "number" && windowId >= 0) lastFocusedWindowId = windowId; // E7
     schedule(handleActiveTab);
   }
 }
@@ -819,9 +878,12 @@ loaded = loadTarget()
   .then(() => {
     // A worker killed mid detail-hold leaves `pendingDetail` persisted: clear it so
     // handleActiveTab emits the page's first event right away (URL-only fallback; the
-    // content script may still attach detail later via attachChannelDetail).
+    // content script may still attach detail later via attachChannelDetail). E5: the
+    // emit is FORCED (bypasses the 30 s heartbeat gate) — a fast worker restart must
+    // not leave the held first event unemitted until the next gate opens.
     if (state && state.pendingDetail) {
       state.pendingDetail = false;
+      forceFirstEmit = true;
       saveState();
     }
     return seedFocus(); // best-effort: don't open rows if the browser starts unfocused

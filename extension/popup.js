@@ -92,22 +92,38 @@ async function getJson(path) {
   }
   try {
     const res = await fetch(apiBase + path, { signal: ctrl.signal, headers });
-    if (!res.ok) throw new Error("HTTP " + res.status);
+    if (!res.ok) {
+      // E10: carry the HTTP status so the offline note can tell an auth/permission
+      // rejection (401/403 — bad/revoked API key) apart from a network failure.
+      const err = new Error("HTTP " + res.status);
+      err.status = res.status;
+      throw err;
+    }
     return await res.json();
   } finally {
     clearTimeout(timer);
   }
 }
 
-function setStatus(online) {
+function setStatus(online, results) {
   $("status-dot").className = "dot " + (online ? "online" : "offline");
   const note = $("offline-note");
   note.classList.toggle("hidden", online);
   if (!online) {
-    // Name the actual target so server-mode users aren't told to start the agent.
-    note.textContent = target.mode === "server"
-      ? `Server offline — check server_host / server_port / api_key (${target.serverHost}:${target.serverPort}).`
-      : `Agent offline — start activity-timer-agent (127.0.0.1:${target.agentPort}) to see data.`;
+    // E10: differentiate an auth/permission rejection (401/403) from a plain
+    // network failure — the fix is different in each case.
+    const rejected = (results || []).filter((r) => r && r.status === "rejected");
+    const denied = rejected.find((r) => r.reason && (r.reason.status === 401 || r.reason.status === 403));
+    const where = target.mode === "server"
+      ? `${target.serverHost}:${target.serverPort}`
+      : `127.0.0.1:${target.agentPort}`;
+    if (denied) {
+      note.textContent = `Not authorized (HTTP ${denied.reason.status}) — check the API key / target credentials for ${where}.`;
+    } else {
+      note.textContent = target.mode === "server"
+        ? `Server offline — check server_host / server_port / api_key (${where}).`
+        : `Agent offline — start activity-timer-agent (127.0.0.1:${target.agentPort}) to see data.`;
+    }
   }
 }
 
@@ -175,21 +191,24 @@ function renderToday(summary) {
   }
   totalEl.textContent = "Total tracked: " + fmtDur(summary.total_ms);
 
-  const rows = [];
-  for (const item of summary.by_site || []) {
-    // Sites carry the optional detail (channel/subreddit/account) in both agent and
-    // server summaries — render "name — detail" (e.g. "YouTube — vlogbrothers").
-    const name = item.name || item.domain || "unknown";
-    const detail = typeof item.detail === "string" ? item.detail.trim() : "";
-    rows.push({ name: detail ? `${name} — ${detail}` : name, ms: Number(item.ms) || 0, kind: "site" });
-  }
-  for (const item of summary.by_app || []) {
-    rows.push({ name: item.name || "unknown", ms: Number(item.ms) || 0, kind: "app" });
-  }
-  if (rows.length === 0) return;
+  // E9: slice EACH kind independently — top 5 sites + top 5 apps — instead of one
+  // combined slice (which could show e.g. 10 sites and 0 apps).
+  const siteRows = (summary.by_site || [])
+    .map((item) => {
+      // Sites carry the optional detail (channel/subreddit/account) in both agent and
+      // server summaries — render "name — detail" (e.g. "YouTube — vlogbrothers").
+      const name = item.name || item.domain || "unknown";
+      const detail = typeof item.detail === "string" ? item.detail.trim() : "";
+      return { name: detail ? `${name} — ${detail}` : name, ms: Number(item.ms) || 0, kind: "site" };
+    })
+    .slice(0, MAX_ROWS_PER_KIND);
+  const appRows = (summary.by_app || [])
+    .map((item) => ({ name: item.name || "unknown", ms: Number(item.ms) || 0, kind: "app" }))
+    .slice(0, MAX_ROWS_PER_KIND);
+  const shown = siteRows.concat(appRows);
+  if (shown.length === 0) return;
 
-  const maxMs = Math.max(...rows.map((r) => r.ms));
-  const shown = rows.slice(0, MAX_ROWS_PER_KIND * 2);
+  const maxMs = Math.max(...shown.map((r) => r.ms));
   for (const row of shown) {
     addBar(barsEl, row.name, row.ms, maxMs, row.kind);
   }
@@ -203,7 +222,7 @@ async function refresh() {
   ]);
 
   const online = currentRes.status === "fulfilled" || summaryRes.status === "fulfilled";
-  setStatus(online);
+  setStatus(online, [currentRes, summaryRes]);
 
   if (currentRes.status === "fulfilled") {
     renderCurrent(currentRes.value);

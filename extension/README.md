@@ -39,11 +39,11 @@ unchanged. The temporary-add-on restart caveat applies identically (see the Zen 
 | File | Purpose |
 |---|---|
 | `background.js` | Shared tracking logic (WebExtension API; `browser ?? chrome`) — posts tab events to the configured target (agent or server); attaches YouTube `/watch` channel NAME supplied by the `yt-channel.js` content script (visible text only — never @handles/IDs); closes the web row when the browser window loses focus and reopens it on focus-regain |
-| `yt-channel.js` | **Content script** registered for `https://www.youtube.com/*` + `https://youtube.com/*` (run_at document_idle). Reads the channel NAME from the page DOM (robust selectors) and sends `{type:"yt-channel", channel, url}` to the background. SPA navigation is detected three ways — wrapped `history.pushState`/`replaceState`, a ~2 s `location.href` poll safety net, and a live MutationObserver — so EVERY video re-reports once per page URL (fixes the old bug where the channel was lost on the second+ video) |
+| `yt-channel.js` | **Content script** registered for `https://www.youtube.com/*` + `https://youtube.com/*` (run_at document_idle). Reads the channel NAME from the page DOM (robust selectors) and sends `{type:"yt-channel", channel, url}` to the background. SPA navigation is detected three ways — wrapped `history.pushState`/`replaceState`, a ~2 s `location.href` poll safety net, and a live MutationObserver — so EVERY video re-reports once per page URL (fixes the old bug where the channel was lost on the second+ video); the report is stamped only AFTER the background send resolves, so a failed send retries on a later re-check |
 | `popup.html` / `popup.js` / `popup.css` | Dark toolbar widget: current activity + today's top sites/apps, read from the configured target. The Current line shows the channel when present (`YouTube — <channel>`); Today bars also render `name — detail` when a `by_site` row carries detail — so you can verify extraction directly |
 | `manifest.firefox.json` | Librewolf **and Zen** manifest (MV3, `background.scripts`, gecko id `time-usage-tracker@local.dev`, `content_scripts` for yt-channel.js) |
 | `manifest.chrome.json` | Opera/Chromium manifest (MV3, `service_worker`, `content_scripts` for yt-channel.js) |
-| `build-extension.ps1` | Produces loadable `firefox\` and `chrome\` folders |
+| `build-extension.ps1` | Produces loadable `firefox\` and `chrome\` folders — manifest as `manifest.json` + shared `background.js`, `yt-channel.js`, `popup.html`, `popup.js`, `popup.css` |
 | `smoke-test.mjs` | Stubbed-runtime tests for the target modes + YouTube `/watch` channel-name extraction (content-script message attach + fake-DOM candidate tiers) + focus-based resume (`node extension\smoke-test.mjs`) — not shipped in the built folders |
 
 ## Target-mode configuration (storage.local)
@@ -70,7 +70,10 @@ browser.storage.local.set({
 - **server mode:** events are stamped with `bucket:"aw-watcher-web"` and POSTed straight to
   `/api/v2/ingest` with the Bearer key; the device block also ships the browser machine's clock
   (`tz_offset_min`/`tz_name`, positive = east of UTC — same convention as the agent) so the server's
-  day boundaries follow it. The popup reads `/api/v2/current` + `/summary` with the same key.
+  day boundaries follow it. The device block carries NO hostname (E11: browsers expose none
+  reliably and §5.4 makes it optional) — the server registers the device by id alone; agent mode
+  ships the real hostname via the agent. The popup reads `/api/v2/current` + `/summary` with the
+  same key.
 - **Pause awareness (§5.4):** while tracking is paused the server answers `200 {paused:true}` and
   inserts nothing — the extension HOLDS the batch in its buffer and retries via the 60 s alarm (the
   agent-mode equivalent is the agent's `503`-while-paused). Nothing is lost either way.
@@ -145,18 +148,17 @@ to put in `agent_port`.
 ```json
 "host_permissions": [
   "http://localhost:5600/*", "http://127.0.0.1:5600/*",
-  "https://www.youtube.com/*", "https://youtube.com/*",
-  "https://reddit.com/*",
-  "https://x.com/*", "https://twitter.com/*",
-  "https://www.twitch.tv/*", "https://twitch.tv/*"
+  "https://www.youtube.com/*", "https://youtube.com/*"
 ]
 ```
 
-The detail sites are **pre-granted — no manual permission change needed**: tracking them (and the
-`yt-channel.js` content script on YouTube `/watch` pages, registered via `content_scripts`) works out of
-the box. Firefox may show a single install-confirmation listing these sites when the add-on loads; accept
-it once and you never have to touch the permissions UI again (without them, Firefox reports *"can't read
-and change data on this site"* on YouTube). The **port 5600 entries are still the only loopback
+(E12: the former reddit/x/twitter/twitch entries were DROPPED — unused: tab `url`/`title` metadata
+comes from the `tabs` permission (no per-host permission needed), reddit/x/twitch detail is parsed
+SERVER-SIDE from the URL, and no content script or fetch touches those hosts. The YouTube entries stay:
+the `yt-channel.js` content script registers there and the one-shot `tabs.executeScript` fallback read
+needs YouTube host permission.) Firefox may show a single install-confirmation listing the YouTube sites
+when the add-on loads; accept it once and you never have to touch the permissions UI again (without them,
+Firefox reports *"can't read and change data on this site"* on YouTube). The **port 5600 entries are still the only loopback
 coverage** — any non-default target requires editing `host_permissions` in `manifest.firefox.json` AND
 `manifest.chrome.json`, then re-running `build-extension.ps1` — otherwise the browser blocks the
 requests:
@@ -166,15 +168,13 @@ requests:
 - a REMOTE server host → add `http://<server_host>:<port>/*` (and `https://…` if the server is behind
   TLS — note plain `http` to a remote host exposes the API key on the wire; prefer TLS/reverse proxy).
 
-Example — for a co-located setup keep ALL shipped entries (loopback + detail sites) and add the 5601
+Example — for a co-located setup keep ALL shipped entries (loopback + YouTube) and add the 5601
 pair:
 
 ```json
 "host_permissions": [
   "http://localhost:5600/*", "http://127.0.0.1:5600/*",
   "https://www.youtube.com/*", "https://youtube.com/*",
-  "https://reddit.com/*", "https://x.com/*", "https://twitter.com/*",
-  "https://www.twitch.tv/*", "https://twitch.tv/*",
   "http://localhost:5601/*", "http://127.0.0.1:5601/*"
 ]
 ```
@@ -187,8 +187,8 @@ powershell -ExecutionPolicy Bypass -File extension\build-extension.ps1
 ```
 
 This creates `extension\firefox\` and `extension\chrome\`, each containing the right manifest
-copied as `manifest.json` plus the shared files (`background.js`, `popup.html`, `popup.js`,
-`popup.css`) — ready to load or zip. The script validates both manifests as JSON before copying.
+copied as `manifest.json` plus the shared files (`background.js`, `yt-channel.js`, `popup.html`,
+`popup.js`, `popup.css`) — ready to load or zip. The script validates both manifests as JSON before copying.
 There is **no Zen-specific build** — Zen loads the same `firefox\` folder. The built folder IS the
 Librewolf release artifact (§19.5); permanent install later = zip it for AMO signing (out of scope).
 
@@ -245,12 +245,14 @@ node extension\smoke-test.mjs   # stubbed-runtime target-mode + channel-extracti
   events of the page carry identical data and merge-on-ingest folds them into ONE row — no
   duplicate/overlapping rows. Attach is GUARDED so a late message from an older video can't stamp the
   wrong channel onto a newer page: the message's `url` must match the open page (openSeq-at-receipt is
-  the fallback when the url is absent); a second message for the same page is ignored (first clean
-  value wins). At the deadline a one-shot `tabs.executeScript` fallback read re-reads the DOM, which
-  recovers detail on RE-OPENS (focus-regain / title-change / worker-restart) where the content script
-  won't re-report for an already-reported URL. Every failure (no message, empty read, failed fallback)
-  falls back to URL-only. reddit/x/twitch need no DOM read: their URLs already parse to
-  subreddit/account/channel (the mechanism is table-driven in `background.js` if another host ever needs it).
+  the fallback when the url is absent — and a message received with NO state at receipt, or whose
+  receipt-time seq no longer matches, is treated stale and skipped); a second message for the same page
+  is ignored (first clean value wins). At the deadline a one-shot `tabs.executeScript` fallback read
+  re-reads the DOM, which recovers detail on RE-OPENS (focus-regain / title-change / worker-restart)
+  where the content script won't re-report for an already-reported URL. Every failure (no message,
+  empty read, failed fallback) falls back to URL-only. reddit/x/twitch need no DOM read: their URLs
+  already parse to subreddit/account/channel (the mechanism is table-driven in `background.js` if
+  another host ever needs it).
 - **Focus-based resume (leave/return precision):** `tabs.onActivated` only fires for tab changes
   INSIDE browser windows — switching to a desktop app and back can fire nothing, which would leave the
   web row heartbeating across the excursion and never resuming. The background also listens on
@@ -271,11 +273,11 @@ node extension\smoke-test.mjs   # stubbed-runtime target-mode + channel-extracti
   of what the desktop exe (window watcher) reports. (When the extension goes quiet, the window entry
   takes over — expected.) **The Current line shows the channel when present** — `YouTube — <channel>`
   (e.g. "YouTube — vlogbrothers") — so you can verify the content-script extraction directly in the
-  popup. The server's `/api/v2/current` exposes `detail`; the agent's `/api/v1/current` does not yet, so
-  in agent mode the popup shows site-only "YouTube" and the channel shows once the event has reached the
-  server (top-sites) — the extension still stamps it on the event either way. **Today bars** render
-  `name — detail` (e.g. "YouTube — vlogbrothers") when a `by_site` row carries detail — both the agent's
-  and the server's summaries expose `detail` on by_site rows.
+  popup: BOTH targets expose `detail` on `/current` and on the `by_site` summary rows. **Today bars**
+  slice each kind independently — top 5 sites + top 5 apps (not one combined slice) — and render
+  `name — detail` when a row carries detail. If the popup reports "Not authorized (HTTP 401/403)",
+  the target rejected the API key/credentials — check `api_key` (server mode); a plain network
+  failure names the target to start/verify instead.
 
 ---
 
@@ -376,7 +378,7 @@ Channel name + focus-resume checks (run in EVERY browser):
 1. **Channel on `/watch`:** open a YouTube watch video → within seconds the server UI shows the row as
    **"YouTube — <channel>"** with the channel NAME (e.g. "vlogbrothers"), never "@handle" or a "UC…"
    ID. The extension popup's Current line also shows `YouTube — <channel>` once the event reaches the
-   target (server `/current` exposes `detail`; agent `/current` does not yet). Site-only "YouTube" means
+   target — both `/current` endpoints expose `detail`. Site-only "YouTube" means
    the content script found no usable name and fell back to URL-only (check that the page was fully
    loaded when opened; the background holds the first event for 2.5 s waiting for the channel message).
 2. **Leave/return resume:** with a video playing, switch to a desktop app → the web row STOPS at the
@@ -407,9 +409,8 @@ When a site (or a YouTube channel) doesn't show up, walk the chain in order:
    `/api/v1/current`, which is **web-preferred** — while the extension posts it reports the
    **extension's website entry**, not the agent's window-title entry (dispel the "the extension just
    reports what the exe reports" reading — the popup is the extension's own website entry). The channel
-   suffix appears when the target exposes `detail`: server (direct) mode instantly; the agent's
-   `/current` does not yet, so an agent-mode popup showing site-only "YouTube" is **expected** — verify
-   the channel at step 3.
+   suffix appears as soon as the event reaches the target — both `/current` endpoints expose `detail`
+   (server instantly; agent from its local cache).
 3. **Server top-sites / dashboard:** within ~10 s (relay flush) the row shows **"YouTube — <channel>"**
    with the channel NAME (e.g. "vlogbrothers"). If the dashboard shows only the video title or
    site-only "YouTube", one of two things happened:
@@ -427,8 +428,10 @@ When a site (or a YouTube channel) doesn't show up, walk the chain in order:
 - Manifests keep the v1 display name ("Time Usage Tracker") and extension id; §19 only adds the
   target-mode settings + port caveat documentation — manifests are otherwise unchanged (§19.5: build
   script output unchanged).
-- `host_permissions` pre-grant localhost/127.0.0.1 port 5600 **plus** the detail sites
-  (YouTube/reddit/X/Twitter/Twitch) — no manual permission change is needed for those; see
+- `host_permissions` pre-grant localhost/127.0.0.1 port 5600 **plus** YouTube (content script +
+  executeScript fallback; the reddit/x/twitch entries were dropped as unused — their detail is parsed
+  server-side and tab url metadata comes from the `tabs` permission) — no manual permission change is
+  needed; see
   **Port separation (§19.3)** above before changing ports or targeting a remote host.
 - Server-side dedupe is authoritative (§19.2): web (extension) events supersede desktop browser-app
   rows for the same device+interval in summary/timeline/top-apps/daily/trends/sunburst/export, and

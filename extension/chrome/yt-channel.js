@@ -36,6 +36,8 @@
  *   - popstate/hashchange listeners stay for back/forward + hash navigation;
  *   - reportedUrl is RESET on every URL change → the new page reports once, and the
  *     old page never re-sends (reportedUrl still blocks duplicates per exact URL);
+ *     reportedUrl is stamped ONLY AFTER sendMessage resolves — a send that fails or
+ *     rejects leaves it unset so a later re-check retries (E2);
  *   - the MutationObserver stays ALIVE for the page's whole lifetime (throttled) so
  *     late DOM fills on every SPA page still land — it no longer disconnects after
  *     reporting.
@@ -114,21 +116,36 @@
 
   const HREF_POLL_MS = 2000; // location.href safety-net poll cadence (finding 3)
 
-  let reportedUrl = null; // last URL successfully reported — report once per page URL
+  let reportedUrl = null; // last URL whose send RESOLVED — report once per page URL
+  let sendPending = false; // a send is in flight — don't duplicate while it's pending
 
   function report() {
     try {
       if (!/^https?:\/\/(www\.)?youtube\.com\//i.test(location.href)) return;
       if (reportedUrl === location.href) return; // already reported for this exact page
+      if (sendPending) return; // a send is in flight — its .then stamps reportedUrl
       const channel = extractChannel();
       if (!channel) return; // DOM not ready yet — a later re-check will catch it
-      reportedUrl = location.href;
+      sendPending = true;
+      const href = location.href;
       // `url` rides along so the background can reject late messages read from an
       // older video (openSeq/URL guard — finding 6).
-      api.runtime.sendMessage({ type: "yt-channel", channel, url: location.href });
+      Promise.resolve(api.runtime.sendMessage({ type: "yt-channel", channel, url: href }))
+        .then(() => {
+          sendPending = false;
+          // E2: stamp reportedUrl ONLY AFTER the send resolves — a send that never
+          // got through must stay retryable by a later re-check.
+          reportedUrl = href;
+        })
+        .catch(() => {
+          // background momentarily unavailable / rejected — reportedUrl stays unset
+          // so a later re-check retries this page.
+          sendPending = false;
+        });
     } catch (e) {
-      // sendMessage can throw when the background is momentarily unavailable —
+      // sendMessage can throw synchronously when the background is unavailable —
       // leave reportedUrl unset so a later re-check retries.
+      sendPending = false;
     }
   }
 

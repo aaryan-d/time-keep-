@@ -29,6 +29,17 @@
  *      still releases URL-only; non-detail sites never trigger it.
  *  12. device-id re-check (finding 10): generated ids re-align when the agent appears
  *      later — on pump failure and via the periodic alarm re-check; explicit ids untouched.
+ *  13. E1 — device_disabled:true HOLDS the queue (parity with the agent relay): the
+ *      batch is retained and retried after re-enable; the hold is NOT a pump failure
+ *      (no forced device-id re-align — E6).
+ *  14. E3 — heartbeat never emits a negative duration: state whose start is in the
+ *      future (clock skew) is skipped, not POSTed (no negative-duration 400 loop).
+ *  15. E4 — a url-less detail message received with a MISSING receipt-time seq
+ *      (null/undefined) is treated stale and never stamps.
+ *  16. E5 — worker restart with a persisted detail-hold FORCES the first emit
+ *      (not heartbeat-gated).
+ *  17. E7 — tab queries are windowId-driven once a window id is known; focus-regain
+ *      to another window retargets queries to that windowId.
  * No real network, no browser needed — pure Node.
  */
 
@@ -84,12 +95,14 @@ function check(name, cond, extra) {
 /** Fresh stub environment + load background.js once. Returns handles for driving.
  *  `executeScriptResult` — value the stubbed tabs.executeScript resolves with (finding 4
  *  fallback read): array = Chrome per-frame shape, string = Firefox bare shape;
- *  undefined → the call rejects (fallback failure). */
-function loadBackground({ health = null, dom = null, executeScriptResult = undefined } = {}) {
+ *  undefined → the call rejects (fallback failure).
+ *  `windowId` — id the stubbed windows.getLastFocused reports (E7 startup probe).
+ *  `initialTab` — the tab tabs.query reports (default: example.com/start, id 1). */
+function loadBackground({ health = null, dom = null, executeScriptResult = undefined, windowId = 1, initialTab = null } = {}) {
   const store = {}; // storage.local backing map
-  const st = { health, paused: false, dom, focused: true, ingestFail: false, executeScriptResult }; // mutable server behaviour; `dom` = what the stubbed page DOM yields (null → nothing found)
-  const calls = { fetch: [], alarms: [], executeScript: [] };
-  let currentTab = { id: 1, url: "https://example.com/start", title: "Start" };
+  const st = { health, paused: false, deviceDisabled: false, dom, focused: true, ingestFail: false, executeScriptResult, windowId }; // mutable server behaviour; `dom` = what the stubbed page DOM yields (null → nothing found)
+  const calls = { fetch: [], alarms: [], executeScript: [], query: [] };
+  let currentTab = initialTab || { id: 1, url: "https://example.com/start", title: "Start" };
   const listeners = { onChanged: [], onActivated: [], onUpdated: [], onAlarm: [], onFocusChanged: [], onMessage: [] };
 
   // health: null → /health rejects (agent down); string → device_id returned.
@@ -102,6 +115,11 @@ function loadBackground({ health = null, dom = null, executeScriptResult = undef
     if (st.paused) {
       // §5.4 pause: server answers 200 {paused:true} and inserts nothing.
       return Promise.resolve({ ok: true, status: 200, json: async () => ({ paused: true, inserted: 0, merged: 0, rejected: 0 }) });
+    }
+    if (st.deviceDisabled) {
+      // §5.4 disabled device: server answers 200 {device_disabled:true} and inserts
+      // nothing (the batch must be HELD, parity with the agent relay — E1).
+      return Promise.resolve({ ok: true, status: 200, json: async () => ({ paused: false, inserted: 0, merged: 0, rejected: 0, device_disabled: true }) });
     }
     return Promise.resolve({ ok: true, status: 200, json: async () => ({ ok: true, inserted: 1, merged: 0, rejected: 0 }) });
   };
@@ -125,7 +143,8 @@ function loadBackground({ health = null, dom = null, executeScriptResult = undef
       onChanged: { addListener: (fn) => listeners.onChanged.push(fn) },
     },
     tabs: {
-      query: () => Promise.resolve([currentTab]),
+      // E7: record the query shape so windowId-driven queries can be asserted.
+      query: (q) => { calls.query.push(q); return Promise.resolve([currentTab]); },
       onActivated: { addListener: (fn) => listeners.onActivated.push(fn) },
       onUpdated: { addListener: (fn) => listeners.onUpdated.push(fn) },
       // One-shot fallback DOM read (finding 4): resolves with executeScriptResult when
@@ -150,8 +169,9 @@ function loadBackground({ health = null, dom = null, executeScriptResult = undef
       // Focus-based resume: fireFocusChanged(-1) = browser lost focus (user away),
       // fireFocusChanged(windowId >= 0) = focus regained / moved between windows.
       onFocusChanged: { addListener: (fn) => listeners.onFocusChanged.push(fn) },
-      // Startup focus probe: the stubbed browser is focused unless st.focused says otherwise.
-      getLastFocused: () => Promise.resolve({ id: 1, focused: st.focused !== false }),
+      // Startup focus probe: the stubbed browser is focused unless st.focused says
+      // otherwise; st.windowId is the window id the probe reports (E7).
+      getLastFocused: () => Promise.resolve({ id: st.windowId, focused: st.focused !== false }),
     },
   };
 
@@ -545,22 +565,26 @@ console.log(`smoke: background.js target modes (brand=${EXPECTED_BRAND})`);
 
   check("nav: initial video reports its channel once (message carries url)",
     sent.length === 1 && sent[0].channel === "First" && sent[0].url === urlA, JSON.stringify(sent));
+  await sleep(0); // drain microtasks: the send's .then stamps reportedUrl (E2)
 
   // pushState navigation: URL changes → reportedUrl reset → the new video re-reports.
   ctx.location.href = urlB;
   ctx.window.history.pushState(null, "", urlB); // wrapped → checkHref detects the change
   observerCb();                                  // SPA DOM swap → report for the new URL
+  await sleep(0);
   check("nav: pushState navigation re-reports the new video's channel",
     sent.length === 2 && sent[1].channel === "Second" && sent[1].url === urlB, JSON.stringify(sent));
 
   // Same URL again → no duplicate report (reportedUrl blocks re-sends per exact URL).
   observerCb();
+  await sleep(0);
   check("nav: no duplicate report for the same page URL", sent.length === 2, JSON.stringify(sent));
 
   // Safety-net poll: a navigation that bypasses the wrapper is caught by the href poll.
   ctx.location.href = urlC;
   pollCb(); // ~2 s poll detects the href change → onNavigate resets reportedUrl
   observerCb();
+  await sleep(0);
   check("nav: href-poll safety net re-reports when pushState is bypassed",
     sent.length === 3 && sent[2].channel === "Third" && sent[2].url === urlC, JSON.stringify(sent));
 }
@@ -752,6 +776,107 @@ console.log(`smoke: background.js target modes (brand=${EXPECTED_BRAND})`);
   await sleep(250);
   check("recheck: explicit device_id untouched by re-checks",
     env3.store.device_id === "manual-device-9", String(env3.store.device_id));
+}
+
+// 13. E1 — device_disabled:true HOLDS the queue (parity with the agent relay) ----------
+{
+  const env = loadBackground({ health: null }); // generated-id path; /health rejects (agent down)
+  await sleep(150);
+  env.fireChanged({ target_mode: { newValue: "server" }, api_key: { newValue: "atk_testkey" } });
+  await sleep(200);
+  const healthReads = env.calls.fetch.filter((c) => String(c.url).endsWith("/health")).length;
+
+  env.st.deviceDisabled = true;
+  env.setTab({ id: 70, url: "https://disabled.example/page", title: "d" });
+  env.fireActivated();
+  await sleep(250);
+  const queued = JSON.parse(env.store.timeTrackerState || '{"queue":[]}').queue || [];
+  check("device_disabled(E1): batch HELD in the buffer (rows not dropped)",
+    queued.some((e) => e.data?.url === "https://disabled.example/page"),
+    JSON.stringify(queued.map((e) => e.data?.url)));
+  // E6: a disabled-device hold is NOT a pump failure — no forced device-id re-align.
+  const healthReadsAfter = env.calls.fetch.filter((c) => String(c.url).endsWith("/health")).length;
+  check("device_disabled(E1/E6): hold does not force a device-id re-align",
+    healthReadsAfter === healthReads, `health reads ${healthReadsAfter} vs ${healthReads}`);
+
+  // Re-enable → backoff expires → the 60 s alarm retry delivers the held batch.
+  env.st.deviceDisabled = false;
+  await sleep(1_200);
+  env.fireAlarm();
+  await sleep(250);
+  const delivered = env.calls.fetch.filter((c) => String(c.opts?.body ?? "").includes("disabled.example"));
+  check("device_disabled(E1): held batch delivered after re-enable", delivered.length >= 1);
+}
+
+// 14. E3 — heartbeat never emits a negative duration (now < startMs → skip) ------------
+{
+  const env = loadBackground();
+  // Clock-skew / stale persisted state: the open page's start is IN THE FUTURE and the
+  // heartbeat gate (lastSentAt 60 s ago) is due — the emit must be SKIPPED, not POSTed.
+  env.store.timeTrackerState = JSON.stringify({
+    state: { tabId: 1, url: "https://example.com/start", title: "Start", startMs: Date.now() + 60_000, lastSentAt: Date.now() - 60_000, detail: null, detailKind: null, pendingDetail: false, openSeq: 1 },
+    queue: [],
+  });
+  await sleep(200);
+  const posts = env.calls.fetch.filter((c) => (c.opts?.method ?? "GET") === "POST");
+  const negative = posts.filter((c) => {
+    try { return (JSON.parse(c.opts.body).events || []).some((e) => e.duration_ms < 0); } catch { return false; }
+  });
+  check("heartbeat(E3): no POST when now < startMs (skip, not a negative-duration 400 loop)",
+    posts.length === 0 && negative.length === 0, `posts=${posts.length} negative=${negative.length}`);
+}
+
+// 15. E4 — url-less message with a MISSING receipt-time seq is stale --------------------
+{
+  const allEvents = (env) => env.calls.fetch
+    .filter((c) => (c.opts?.method ?? "GET") === "POST")
+    .flatMap((c) => JSON.parse(c.opts.body).events || []);
+  const holeUrl = "https://www.youtube.com/watch?v=hole";
+  const env = loadBackground({ initialTab: { id: 1, url: holeUrl, title: "v" } });
+  // Persisted state WITHOUT openSeq (older-version state) → receipt-time seq is
+  // undefined → seqAtReceipt == null → E4 treats a url-less message as stale.
+  env.store.timeTrackerState = JSON.stringify({
+    state: { tabId: 1, url: holeUrl, title: "v", startMs: Date.now() - 60_000, lastSentAt: Date.now() - 60_000, detail: null, detailKind: null, pendingDetail: false },
+    queue: [],
+  });
+  await sleep(150); // startup: same page; the due heartbeat emits a URL-only row (baseline)
+  env.fireMessage("NoUrlStale", 1); // no url → openSeq guard path; seqAtReceipt = undefined
+  env.fireAlarm();
+  await sleep(300);
+  const evs = allEvents(env).filter((e) => e.data?.url === holeUrl);
+  check("guard(E4): url-less message with missing receipt seq (null/undefined) treated stale — no detail stamped",
+    evs.length > 0 && evs.every((e) => !e.data.detail), JSON.stringify(evs.map((e) => e.data)));
+}
+
+// 16. E5 — worker restart with a persisted detail-hold FORCES the first emit ------------
+{
+  const env = loadBackground(); // default tab example.com/start
+  // Persisted state mid detail-hold with a FRESH lastSentAt: without the forced emit
+  // the 30 s heartbeat gate would leave the first event unemitted after the restart.
+  env.store.timeTrackerState = JSON.stringify({
+    state: { tabId: 1, url: "https://example.com/start", title: "Start", startMs: Date.now() - 5_000, lastSentAt: Date.now() - 5_000, detail: null, detailKind: null, pendingDetail: true, openSeq: 1 },
+    queue: [],
+  });
+  await sleep(200);
+  const posts = env.calls.fetch.filter((c) => (c.opts?.method ?? "GET") === "POST");
+  const evs = posts.flatMap((c) => { try { return JSON.parse(c.opts.body).events || []; } catch { return []; } })
+    .filter((e) => e.data?.url === "https://example.com/start");
+  check("restart(E5): pendingDetail cleared + first event emitted immediately (force, not heartbeat-gated)",
+    evs.length >= 1 && evs.every((e) => e.duration_ms >= 0), JSON.stringify(evs.map((e) => [e.timestamp_ms, e.duration_ms])));
+}
+
+// 17. E7 — windowId-driven tab queries once a window id is known ------------------------
+{
+  const env = loadBackground({ windowId: 3 });
+  await sleep(150);
+  const q1 = env.calls.query[0];
+  check("query(E7): startup probe records the window id; first query is windowId-driven",
+    !!q1 && q1.windowId === 3 && q1.currentWindow === undefined, JSON.stringify(q1));
+  env.fireFocusChanged(7); // focus regained to another browser window
+  await sleep(150);
+  const q2 = env.calls.query[env.calls.query.length - 1];
+  check("query(E7): focus-regain retargets queries to the new windowId",
+    !!q2 && q2.windowId === 7, JSON.stringify(q2));
 }
 
 console.log(failures === 0 ? "\nsmoke: ALL PASS" : `\nsmoke: ${failures} FAILURE(S)`);

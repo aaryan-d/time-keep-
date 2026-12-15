@@ -11,12 +11,7 @@
     "http://localhost:5600/*",
     "http://127.0.0.1:5600/*",
     "https://www.youtube.com/*",
-    "https://youtube.com/*",
-    "https://reddit.com/*",
-    "https://x.com/*",
-    "https://twitter.com/*",
-    "https://www.twitch.tv/*",
-    "https://twitch.tv/*"
+    "https://youtube.com/*"
   ],
   "action": {
     "default_title": "Time Usage Tracker",
