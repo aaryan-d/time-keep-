@@ -56,6 +56,54 @@ is closed cleanly.
 
 Open the dashboard: **http://127.0.0.1:5600**
 
+## Deploy with Docker (server)
+
+The server ships as `doomboom/activitytimer:latest` (Docker Hub). It binds
+`0.0.0.0:5600` inside the container and keeps its SQLite DB in `/data`.
+
+> **Runtime identity — read this first.** The container runs as a **non-root
+> user with UID/GID 10001:10001** (`activitytimer`). The host directory you
+> mount at `/data` **must be owned by (or writable for) `10001:10001`**, or
+> SQLite cannot create `server.db` (+ the `-wal`/`-shm` sidecars) and the
+> container exits with `unable to open database file`. A `chmod` **inside**
+> the container cannot fix host-side ownership/ACLs — fix it on the host, once:
+
+```bash
+# TrueNAS / Linux — exact one-time fix (container UID/GID = 10001:10001):
+chown -R 10001:10001 /mnt/apps/apps/activitytimer
+# …or keep root ownership and grant the container user via ACL:
+setfacl -R -m u:10001:rwx /mnt/apps/apps/activitytimer
+```
+
+The image's entrypoint pre-flight check verifies `/data` is writable before
+starting and prints this exact hint when it isn't — you never see a raw
+SQLite error.
+
+### docker-compose.yml
+
+```yaml
+services:
+  activitytimer:
+    image: doomboom/activitytimer:latest
+    container_name: activitytimer
+    restart: unless-stopped
+    ports:
+      - "18445:5600"
+    volumes:
+      - /mnt/apps/apps/activitytimer:/data   # ONE volume; DB lives in /data/server.db
+```
+
+```bash
+chown -R 10001:10001 /mnt/apps/apps/activitytimer   # one-time, see above
+docker compose up -d
+curl http://localhost:18445/api/v2/health           # {"ok":true,…}
+```
+
+Open `http://<your-server>:18445` and log in with the bootstrapped `admin/admin`
+(change it immediately). No environment/API-key variables are needed — API keys
+are created inside the web UI per user. Restarting or recreating the container
+never resets `/data`: the DB (and WAL sidecars) persist across restarts.
+
 ## API (v1)
 
 All timestamps/durations are epoch **milliseconds**. Server binds to 127.0.0.1 only;

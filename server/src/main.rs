@@ -158,7 +158,10 @@ async fn main() {
     let db = match Db::open(&db_path) {
         Ok(db) => db,
         Err(e) => {
-            eprintln!("failed to open database {}: {e}", db_path.display());
+            // `e` is an actionable message from db.rs (path + dir exists +
+            // writable diagnostics), not a raw SQLite string.
+            eprintln!("failed to open database {}:", db_path.display());
+            eprintln!("{e}");
             std::process::exit(1);
         }
     };
@@ -166,6 +169,22 @@ async fn main() {
     if let Err(e) = bootstrap_admin(&db, &args).await {
         eprintln!("admin bootstrap failed: {e}");
         std::process::exit(1);
+    }
+
+    // Out-of-the-box categorization catch-up: users created before default
+    // presets existed get seeded once (gated per user — anyone who already has
+    // rules, or was seeded before, is left untouched; user edits never clobbered).
+    match db.list_users() {
+        Ok(users) => {
+            for u in &users {
+                match db.seed_default_categories(u.id).await {
+                    Ok(0) => {}
+                    Ok(n) => println!("[presets] seeded {n} default category rules for user {}", u.id),
+                    Err(e) => eprintln!("[presets] seeding failed for user {}: {e}", u.id),
+                }
+            }
+        }
+        Err(e) => eprintln!("[presets] could not list users for seeding: {e}"),
     }
 
     let state = AppState::new(db.clone(), args.port);

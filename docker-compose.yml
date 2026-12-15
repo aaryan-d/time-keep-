@@ -1,14 +1,21 @@
 # Activity Timer — server deployment (Docker Compose).
 #
-# On your server, keep this folder at /mnt/apps/apps/activitytimer and place this
-# file as /mnt/apps/apps/activitytimer/docker-compose.yml, then:
-#   mkdir -p /mnt/apps/apps/activitytimer/data
+# On your server, keep this file at /mnt/apps/apps/activitytimer/docker-compose.yml, then:
+#
+#   # ONE-TIME host-side fix — the container runs as NON-ROOT uid/gid 10001,
+#   # so the host data dir must be owned by that UID/GID or SQLite cannot
+#   # create server.db (raw error: "unable to open database file"):
+#   chown -R 10001:10001 /mnt/apps/apps/activitytimer
+#   # (or, keeping root ownership: setfacl -R -m u:10001:rwx /mnt/apps/apps/activitytimer)
+#
 #   docker compose up -d
 #
-# Then open  http://<your-server>:18445  (login admin/admin from bootstrap, change it).
+# Then open  http://<your-server>:18445  (bootstrap login admin/admin — change it).
 #
 # Notes:
-# - ONE data volume only (no second backup volume) — SQLite lives in /data.
+# - ONE data volume only: the host dir is mounted straight at /data; SQLite
+#   lives in /data/server.db (+ server.db-wal / server.db-shm sidecars).
+#   No second backup volume. Restarting/recreating the container never resets it.
 # - No environment / API-key vars: the server bootstraps its admin on first run and
 #   API keys are created inside the web UI per user.
 # - Image: doomboom/activitytimer:latest (Docker Hub). Port 18445 (host) -> 5600 (container).
@@ -21,4 +28,4 @@ services:
     ports:
       - "18445:5600"
     volumes:
-      - /mnt/apps/apps/activitytimer/data:/data
+      - /mnt/apps/apps/activitytimer:/data

@@ -43,12 +43,18 @@ pub struct RawEvent {
     pub data: String,
 }
 
-/// Device identity from an ingest batch (§5.4).
+/// Device identity from an ingest batch (§5.4). The tz fields carry the
+/// DEVICE's local clock (UTC offset in minutes + timezone name) so analytics
+/// day-bounds follow the machine that recorded the events — timestamps stay
+/// absolute epoch ms; the offset is what makes day-bounds correct.
 #[derive(Debug, Clone)]
 pub struct DeviceSpec {
     pub id: String,
     pub hostname: Option<String>,
     pub os: Option<String>,
+    /// Local UTC offset in minutes (positive = east of UTC), e.g. IST = 330.
+    pub tz_offset_min: Option<i32>,
+    pub tz_name: Option<String>,
 }
 
 /// One category rule as submitted via PUT /categories.
@@ -125,6 +131,13 @@ pub struct DeviceRow {
     pub hostname: Option<String>,
     pub os: Option<String>,
     pub last_seen_ms: i64,
+    /// Per-device tracking toggle: disabled devices are ignored at ingest and
+    /// excluded from analytics/summaries (rows stay in the DB).
+    pub enabled: bool,
+    /// Device's local UTC offset in minutes (shipped by the agent on ingest);
+    /// None when the device never reported its clock.
+    pub tz_offset_min: Option<i64>,
+    pub tz_name: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -166,6 +179,9 @@ pub struct UserSettings {
     pub paused: bool,
     /// 0 = paused indefinitely; >0 = pause expires at this epoch ms.
     pub pause_until_ms: i64,
+    /// User-chosen UTC offset in minutes for the MERGED multi-device default
+    /// view (nullable — NULL falls back to single-device tz / server-local).
+    pub tz_offset_min: Option<i64>,
 }
 
 impl UserSettings {
@@ -185,7 +201,9 @@ struct IngestJob {
     user_id: i64,
     device: DeviceSpec,
     events: Vec<RawEvent>,
-    reply: oneshot::Sender<Result<(usize, usize), String>>,
+    /// (inserted, merged, device_disabled) — the bool is true when the batch
+    /// was ignored entirely because the device is toggled off.
+    reply: oneshot::Sender<Result<(usize, usize, bool), String>>,
 }
 
 struct TouchJob {
@@ -211,6 +229,8 @@ enum ImmediateJob {
     DeleteGoal { user_id: i64, goal_id: i64 },
     UpsertSettings { user_id: i64, pairs: Vec<(String, String)>, retention_days: Option<i64> },
     PurgeUser { user_id: i64, before_ms: i64 },
+    SetDeviceEnabled { user_id: i64, device_id: String, enabled: bool },
+    SeedDefaultCategories { user_id: i64 },
 }
 
 enum WriteOp {
@@ -222,6 +242,8 @@ enum WriteOp {
 /// Prepared statements owned by the writer thread (prepared once, reused).
 struct WriteStmts<'c> {
     device_upsert: rusqlite::Statement<'c>,
+    device_enabled: rusqlite::Statement<'c>,
+    device_enabled_update: rusqlite::Statement<'c>,
     bucket_insert: rusqlite::Statement<'c>,
     last_event: rusqlite::Statement<'c>,
     event_insert: rusqlite::Statement<'c>,
@@ -259,12 +281,21 @@ impl Db {
     pub fn open(path: &Path) -> Result<Db, AppError> {
         if let Some(parent) = path.parent() {
             if !parent.as_os_str().is_empty() {
-                fs::create_dir_all(parent).map_err(|e| AppError::internal(format!("create data dir: {e}")))?;
+                fs::create_dir_all(parent).map_err(|e| {
+                    AppError::internal(format!("cannot create data directory {}: {e}", parent.display()))
+                })?;
             }
         }
 
-        // Reader connection (queries only).
-        let reader = Connection::open(path).map_err(AppError::from_sqlite)?;
+        // Reader connection (queries only). On failure, translate the raw
+        // SQLite error into an actionable message (path + dir exists + dir
+        // writable) — the classic deployment failure is a root-owned host
+        // bind mount vs the container's non-root runtime UID, which SQLite
+        // otherwise reports only as "unable to open database file".
+        let reader = match Connection::open(path) {
+            Ok(conn) => conn,
+            Err(e) => return Err(open_error(path, e)),
+        };
         apply_pragmas(&reader).map_err(AppError::from_sqlite)?;
         init_schema(&reader).map_err(AppError::from_sqlite)?;
         reader.busy_timeout(Duration::from_secs(5)).map_err(AppError::from_sqlite)?;
@@ -287,11 +318,14 @@ impl Db {
     // Write path (through the writer thread)
     // ------------------------------------------------------------------
 
-    /// Batched ingest for one user+device. Returns (inserted, merged). Awaits
-    /// the flush, so counts are exact (worst case ~5 s latency by design).
-    pub async fn ingest(&self, user_id: i64, device: DeviceSpec, events: Vec<RawEvent>) -> Result<(usize, usize), AppError> {
+    /// Batched ingest for one user+device. Returns (inserted, merged,
+    /// device_disabled). Awaits the flush, so counts are exact (worst case ~5 s
+    /// latency by design). When the device is toggled off (`enabled = 0`), the
+    /// batch is ignored entirely: nothing is inserted/merged/extended and the
+    /// device row is left untouched — `device_disabled` comes back true.
+    pub async fn ingest(&self, user_id: i64, device: DeviceSpec, events: Vec<RawEvent>) -> Result<(usize, usize, bool), AppError> {
         if events.is_empty() {
-            return Ok((0, 0));
+            return Ok((0, 0, false));
         }
         let (reply_tx, reply_rx) = oneshot::channel();
         self.writer_tx
@@ -428,6 +462,29 @@ impl Db {
         Ok(v["purged"].as_i64().unwrap_or(0) as usize)
     }
 
+    /// Per-device tracking toggle. Returns false when the device isn the
+    /// caller's (404 upstream). Disabled devices are ignored at ingest and
+    /// excluded from analytics; their rows stay in the DB.
+    pub async fn set_device_enabled(&self, user_id: i64, device_id: &str, enabled: bool) -> Result<bool, AppError> {
+        let v = self
+            .immediate(ImmediateJob::SetDeviceEnabled {
+                user_id,
+                device_id: device_id.to_string(),
+                enabled,
+            })
+            .await?;
+        Ok(v["existed"].as_bool().unwrap_or(false))
+    }
+
+    /// Seed the default category presets for one user — ONLY when they have no
+    /// category rules and were never seeded before (settings marker), so user
+    /// edits/deletions are never overwritten. Idempotent; returns how many
+    /// preset rows were inserted (0 = untouched).
+    pub async fn seed_default_categories(&self, user_id: i64) -> Result<usize, AppError> {
+        let v = self.immediate(ImmediateJob::SeedDefaultCategories { user_id }).await?;
+        Ok(v["seeded"].as_i64().unwrap_or(0) as usize)
+    }
+
     // ------------------------------------------------------------------
     // Read path (separate connection — never blocks writes)
     // ------------------------------------------------------------------
@@ -551,7 +608,8 @@ impl Db {
     pub fn list_devices(&self, user_id: i64) -> Result<Vec<DeviceRow>, AppError> {
         self.with_reader(|conn| {
             let mut stmt = conn.prepare(
-                "SELECT id, hostname, os, last_seen_ms FROM devices WHERE user_id = ?1 ORDER BY last_seen_ms DESC",
+                "SELECT id, hostname, os, last_seen_ms, COALESCE(enabled, 1), timezone_offset_min, tz_name \
+                 FROM devices WHERE user_id = ?1 ORDER BY last_seen_ms DESC",
             )?;
             let rows = stmt
                 .query_map(params![user_id], |r| {
@@ -560,11 +618,61 @@ impl Db {
                         hostname: r.get(1)?,
                         os: r.get(2)?,
                         last_seen_ms: r.get(3)?,
+                        enabled: r.get::<_, i64>(4)? != 0,
+                        tz_offset_min: r.get(5)?,
+                        tz_name: r.get(6)?,
                     })
                 })?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             Ok(rows)
         })
+    }
+
+    /// Resolve the UTC offset (ms) that day boundaries should follow for a read:
+    /// - `device` filter set → THAT device's shipped `timezone_offset_min`
+    ///   (server-local when the device never reported its clock).
+    /// - merged view → user setting `timezone_offset_min`, else the single-device
+    ///   tz when exactly one device has data, else server-local.
+    pub fn resolve_offset_ms(&self, user_id: i64, device: Option<&str>, settings: &UserSettings) -> i64 {
+        let local = timeutil::local_offset_ms();
+
+        if let Some(dev_id) = device {
+            // No row or NULL column → None (server-local fallback upstream).
+            let tz: Option<i64> = self
+                .with_reader(|conn| {
+                    conn.query_row(
+                        "SELECT timezone_offset_min FROM devices WHERE user_id = ?1 AND id = ?2",
+                        params![user_id, dev_id],
+                        |r| r.get::<_, Option<i64>>(0),
+                    )
+                    .optional()
+                    .map(|row| row.flatten())
+                })
+                .unwrap_or(None);
+            return tz.map(|m| m * 60_000).unwrap_or(local);
+        }
+
+        if let Some(m) = settings.tz_offset_min {
+            return m * 60_000;
+        }
+
+        // Exactly one device with data → follow that device's clock.
+        let row: Option<(i64, Option<i64>)> = self
+            .with_reader(|conn| {
+                conn.query_row(
+                    "SELECT COUNT(*), MIN(d.timezone_offset_min) FROM \
+                     (SELECT DISTINCT device_id FROM events WHERE user_id = ?1) x \
+                     JOIN devices d ON d.user_id = ?1 AND d.id = x.device_id",
+                    params![user_id],
+                    |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Option<i64>>(1)?)),
+                )
+                .optional()
+            })
+            .unwrap_or(None);
+        match row {
+            Some((1, Some(m))) => m * 60_000,
+            _ => local,
+        }
     }
 
     pub fn get_settings(&self, user_id: i64) -> Result<UserSettings, AppError> {
@@ -593,8 +701,14 @@ impl Db {
                 .clamp(0, 23);
             let paused = map.get("paused").map(|v| v == "true").unwrap_or(false);
             let pause_until_ms = map.get("pause_until_ms").and_then(|v| v.parse().ok()).unwrap_or(0);
+            // Nullable user-chosen offset for the merged default view; empty or
+            // out-of-range values count as unset (NULL → single-device/server-local).
+            let tz_offset_min = map
+                .get("timezone_offset_min")
+                .and_then(|v| v.parse::<i64>().ok())
+                .filter(|m| (-720..=840).contains(m));
 
-            Ok(UserSettings { retention_days, idle_threshold_secs, day_start_hour, paused, pause_until_ms })
+            Ok(UserSettings { retention_days, idle_threshold_secs, day_start_hour, paused, pause_until_ms, tz_offset_min })
         })
     }
 
@@ -685,12 +799,14 @@ impl Db {
 
     /// Most recent events (any bucket), newest first — for /current.
     /// Single statement; `?2 IS NULL OR device_id = ?2` makes the device
-    /// filter optional without branching.
+    /// filter optional without branching. Events from disabled devices are
+    /// excluded (they don't count toward anything while toggled off).
     pub fn recent_events(&self, user_id: i64, device: Option<&str>, limit: i64) -> Result<Vec<EventRow>, AppError> {
         self.with_reader(|conn| {
             let mut stmt = conn.prepare(
                 "SELECT id, bucket_id, device_id, starttime_ms, endtime_ms, data FROM events \
                  WHERE user_id = ?1 AND (?2 IS NULL OR device_id = ?2) \
+                   AND device_id IN (SELECT id FROM devices WHERE user_id = ?1 AND COALESCE(enabled, 1) = 1) \
                  ORDER BY starttime_ms DESC, id DESC LIMIT ?3",
             )?;
             let rows = stmt
@@ -703,12 +819,16 @@ impl Db {
     /// All events overlapping [start_ms, end_ms] for one user, clipped to the
     /// range, oldest first. Optional device filter. The backbone of the
     /// row-level analytics paths (timeline, category-filtered summaries).
+    /// Events from DISABLED devices are excluded — a toggled-off device's
+    /// existing rows stop counting toward summaries/analytics until re-enabled
+    /// (rows are never deleted; disabling only gates ingest + reads).
     pub fn events_in_range(&self, user_id: i64, start_ms: i64, end_ms: i64, device: Option<&str>) -> Result<Vec<EventRow>, AppError> {
         self.with_reader(|conn| {
             let mut stmt = conn.prepare(
                 "SELECT id, bucket_id, device_id, starttime_ms, endtime_ms, data FROM events \
                  WHERE user_id = ?1 AND starttime_ms <= ?2 AND endtime_ms >= ?3 \
                    AND (?4 IS NULL OR device_id = ?4) \
+                   AND device_id IN (SELECT id FROM devices WHERE user_id = ?1 AND COALESCE(enabled, 1) = 1) \
                  ORDER BY starttime_ms ASC, id ASC",
             )?;
             let rows = stmt
@@ -821,6 +941,7 @@ impl Db {
     }
 
     /// Active (tracked) ms per device with hostname — for summary.devices.
+    /// Disabled devices are excluded (consistent with events_in_range).
     pub fn group_by_device(&self, user_id: i64, start_ms: i64, end_ms: i64) -> Result<Vec<(String, String, i64)>, AppError> {
         self.with_reader(|conn| {
             let sql = "SELECT e.device_id AS id, COALESCE(d.hostname, e.device_id) AS hostname, \
@@ -828,6 +949,7 @@ impl Db {
                        FROM events e LEFT JOIN devices d ON d.user_id = e.user_id AND d.id = e.device_id \
                        WHERE e.user_id = ?1 AND e.starttime_ms <= ?3 AND e.endtime_ms >= ?2 \
                          AND e.bucket_id IN ('aw-watcher-window', 'aw-watcher-web') \
+                         AND COALESCE(d.enabled, 1) = 1 \
                        GROUP BY e.device_id ORDER BY ms DESC LIMIT 50";
             let mut stmt = conn.prepare(sql)?;
             // No device filter here (groups BY device): bind exactly ?1..?3.
@@ -899,6 +1021,65 @@ fn row_to_event(r: &rusqlite::Row) -> rusqlite::Result<EventRow> {
     })
 }
 
+/// Translate a SQLite open failure into an ACTIONABLE error: names the exact
+/// path, whether its directory exists, and whether this process can write to
+/// it (plus, when the DB file itself exists but isn't openable read/write).
+/// The classic container/TrueNAS failure is a host bind mount owned by root
+/// while the process runs as a non-root UID — raw SQLite only says "unable to
+/// open database file", hiding the ACL problem. Pure diagnostics: never
+/// resets, truncates, or overwrites anything.
+fn open_error(path: &Path, err: rusqlite::Error) -> AppError {
+    let mut msg = format!("cannot open database {}: {err}", path.display());
+
+    if let Some(dir) = path.parent() {
+        if !dir.as_os_str().is_empty() {
+            match fs::metadata(dir) {
+                Ok(md) if md.is_dir() => match probe_writable(dir) {
+                    Ok(()) => msg.push_str(&format!(
+                        " — directory {} exists and IS writable by this process; \
+                         check file-level ownership of the DB itself (and its -wal/-shm sidecars)",
+                        dir.display()
+                    )),
+                    Err(io) => msg.push_str(&format!(
+                        " — directory {} exists but is NOT writable by this process ({io}). \
+                         Fix ownership/permissions on the HOST side (a chmod inside the container \
+                         cannot change host ACLs), e.g. chown -R <uid>:<gid> {}",
+                        dir.display(),
+                        dir.display()
+                    )),
+                },
+                Ok(_) => msg.push_str(&format!(" — {} is not a directory", dir.display())),
+                Err(io) => msg.push_str(&format!(
+                    " — data directory {} does not exist and could not be created ({io})",
+                    dir.display()
+                )),
+            }
+        }
+    }
+
+    // The DB file may exist but be owned by another user (or read-only):
+    // opening it read/write here proves nothing is modified.
+    if path.exists() {
+        if let Err(io) = fs::OpenOptions::new().read(true).write(true).open(path) {
+            msg.push_str(&format!(" — the DB file exists but cannot be opened read/write ({io})"));
+        }
+    }
+
+    AppError::internal(msg)
+}
+
+/// Write-probe: create + remove a temp file in `dir` to test REAL writability
+/// (metadata bits can lie on network/ACL mounts). Cleans up after itself.
+fn probe_writable(dir: &Path) -> std::io::Result<()> {
+    use std::io::Write;
+    let probe = dir.join(format!(".write-probe-{}.tmp", std::process::id()));
+    let mut f = fs::OpenOptions::new().write(true).create_new(true).open(&probe)?;
+    f.write_all(b"probe")?;
+    drop(f);
+    let _ = fs::remove_file(&probe);
+    Ok(())
+}
+
 fn apply_pragmas(conn: &Connection) -> rusqlite::Result<()> {
     conn.execute_batch(
         "PRAGMA journal_mode = WAL; \
@@ -942,6 +1123,9 @@ fn init_schema(conn: &Connection) -> rusqlite::Result<()> {
              os TEXT, \
              last_seen_ms INTEGER NOT NULL, \
              created_ms INTEGER NOT NULL, \
+             enabled INTEGER NOT NULL DEFAULT 1, \
+             timezone_offset_min INTEGER, \
+             tz_name TEXT, \
              PRIMARY KEY (user_id, id) \
          ); \
          CREATE TABLE IF NOT EXISTS buckets ( \
@@ -1004,6 +1188,27 @@ fn init_schema(conn: &Connection) -> rusqlite::Result<()> {
              PRIMARY KEY (user_id, key) \
          );",
     )?;
+    migrate_device_columns(conn)?;
+    Ok(())
+}
+
+/// Migration-safe device columns: older DBs predate `devices.enabled` (toggle)
+/// and `devices.timezone_offset_min`/`tz_name` (local-clock shipping). SQLite
+/// has no `ADD COLUMN IF NOT EXISTS`, so each missing column is added via
+/// PRAGMA table_info. Idempotent — fresh DBs already have all three.
+fn migrate_device_columns(conn: &Connection) -> rusqlite::Result<()> {
+    let mut stmt = conn.prepare("PRAGMA table_info(devices)")?;
+    let cols: Vec<String> = stmt.query_map([], |r| r.get::<_, String>(1))?.flatten().collect();
+
+    if !cols.iter().any(|c| c == "enabled") {
+        conn.execute("ALTER TABLE devices ADD COLUMN enabled INTEGER NOT NULL DEFAULT 1", [])?;
+    }
+    if !cols.iter().any(|c| c == "timezone_offset_min") {
+        conn.execute("ALTER TABLE devices ADD COLUMN timezone_offset_min INTEGER", [])?;
+    }
+    if !cols.iter().any(|c| c == "tz_name") {
+        conn.execute("ALTER TABLE devices ADD COLUMN tz_name TEXT", [])?;
+    }
     Ok(())
 }
 
@@ -1022,12 +1227,17 @@ fn open_writer(path: &Path) -> rusqlite::Result<Connection> {
 fn prepare_writer_stmts<'c>(conn: &'c Connection) -> rusqlite::Result<WriteStmts<'c>> {
     Ok(WriteStmts {
         device_upsert: conn.prepare(
-            "INSERT INTO devices(user_id, id, hostname, os, last_seen_ms, created_ms) VALUES(?1, ?2, ?3, ?4, ?5, ?6) \
+            "INSERT INTO devices(user_id, id, hostname, os, last_seen_ms, created_ms, timezone_offset_min, tz_name) \
+             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8) \
              ON CONFLICT(user_id, id) DO UPDATE SET \
                hostname = COALESCE(excluded.hostname, devices.hostname), \
                os = COALESCE(excluded.os, devices.os), \
-               last_seen_ms = excluded.last_seen_ms",
+               last_seen_ms = excluded.last_seen_ms, \
+               timezone_offset_min = COALESCE(excluded.timezone_offset_min, devices.timezone_offset_min), \
+               tz_name = COALESCE(excluded.tz_name, devices.tz_name)",
         )?,
+        device_enabled: conn.prepare("SELECT enabled FROM devices WHERE user_id = ?1 AND id = ?2")?,
+        device_enabled_update: conn.prepare("UPDATE devices SET enabled = ?3 WHERE user_id = ?1 AND id = ?2")?,
         bucket_insert: conn.prepare(
             "INSERT OR IGNORE INTO buckets(user_id, device_id, id, type, created_ms) VALUES(?1, ?2, ?3, ?4, ?5)",
         )?,
@@ -1170,7 +1380,7 @@ fn flush_batch(stmts: &mut WriteStmts<'_>, conn: &Connection, buf: Vec<WriteOp>)
         return;
     }
 
-    let mut deferred: Vec<(oneshot::Sender<Result<(usize, usize), String>>, Result<(usize, usize), String>)> = Vec::new();
+    let mut deferred: Vec<(oneshot::Sender<Result<(usize, usize, bool), String>>, Result<(usize, usize, bool), String>)> = Vec::new();
     let mut tx_failed: Option<String> = None;
 
     for op in buf {
@@ -1224,15 +1434,39 @@ fn flush_batch(stmts: &mut WriteStmts<'_>, conn: &Connection, buf: Vec<WriteOp>)
     let _ = conn.execute("PRAGMA wal_checkpoint(PASSIVE)", []);
 }
 
-/// Heartbeat-merge ingest for one user+device batch. Returns (inserted, merged).
+/// Heartbeat-merge ingest for one user+device batch. Returns (inserted, merged,
+/// device_disabled). A DISABLED device is ignored entirely: no device upsert
+/// (last_seen not extended), no bucket insert, no event insert/merge — the row
+/// stays as-is and `device_disabled` comes back true so the handler can reply
+/// `{inserted:0, merged:0, device_disabled:true}`. Unknown devices are treated
+/// as enabled (first sight registers them).
 fn ingest_batch(
     stmts: &mut WriteStmts<'_>,
     user_id: i64,
     device: &DeviceSpec,
     events: &[RawEvent],
-) -> rusqlite::Result<(usize, usize)> {
+) -> rusqlite::Result<(usize, usize, bool)> {
+    let enabled: Option<i64> = stmts
+        .device_enabled
+        .query_row(params![user_id, device.id], |r| r.get(0))
+        .optional()?;
+    if enabled == Some(0) {
+        return Ok((0, 0, true));
+    }
+
     let now = timeutil::now_ms();
-    stmts.device_upsert.execute(params![user_id, device.id, device.hostname, device.os, now, now])?;
+    // Local-clock info ships with every batch; COALESCE keeps previously-known
+    // values when an older agent omits them (None → NULL → existing retained).
+    stmts.device_upsert.execute(params![
+        user_id,
+        device.id,
+        device.hostname,
+        device.os,
+        now,
+        now,
+        device.tz_offset_min,
+        device.tz_name,
+    ])?;
 
     let mut inserted = 0usize;
     let mut merged = 0usize;
@@ -1268,7 +1502,7 @@ fn ingest_batch(
         }
     }
 
-    Ok((inserted, merged))
+    Ok((inserted, merged, false))
 }
 
 /// Run one immediate op in its own transaction; reply lands after commit.
@@ -1308,7 +1542,11 @@ fn exec_immediate(stmts: &mut WriteStmts<'_>, conn: &Connection, job: ImmediateJ
         }
         ImmediateJob::CreateUser { username, password_hash, role, created_ms } => {
             stmts.user_insert.execute(params![username, password_hash, role, created_ms])?;
-            Ok(json!({ "id": conn.last_insert_rowid() }))
+            let id = conn.last_insert_rowid();
+            // Out-of-the-box categorization: every new user gets the default
+            // category presets (gated — a fresh user always qualifies).
+            seed_presets_for_user(conn, stmts, id)?;
+            Ok(json!({ "id": id }))
         }
         ImmediateJob::SetUserPassword { user_id, password_hash } => {
             let n = stmts.user_password_update.execute(params![user_id, password_hash])?;
@@ -1443,7 +1681,57 @@ fn exec_immediate(stmts: &mut WriteStmts<'_>, conn: &Connection, job: ImmediateJ
             let n = stmts.purge_events.execute(params![user_id, before_ms])?;
             Ok(json!({ "purged": n }))
         }
+        ImmediateJob::SetDeviceEnabled { user_id, device_id, enabled } => {
+            let n = stmts.device_enabled_update.execute(params![user_id, device_id, enabled as i64])?;
+            Ok(json!({ "existed": n > 0 }))
+        }
+        ImmediateJob::SeedDefaultCategories { user_id } => {
+            let seeded = seed_presets_for_user(conn, stmts, user_id)?;
+            Ok(json!({ "seeded": seeded }))
+        }
     }
+}
+
+/// Settings marker that records "default presets were seeded for this user" —
+/// keeps seeding idempotent across restarts and prevents re-seeding after a
+/// user intentionally deletes their rule set (never overwrite user edits).
+const PRESETS_MARKER_KEY: &str = "categories_seeded";
+
+/// Insert the default category presets for `user_id` ONLY when they have zero
+/// categories AND no seed marker yet. Returns the number of rows inserted
+/// (0 = untouched). Runs inside the caller's transaction.
+fn seed_presets_for_user(conn: &Connection, stmts: &mut WriteStmts<'_>, user_id: i64) -> rusqlite::Result<usize> {
+    let existing: i64 = conn.query_row("SELECT COUNT(*) FROM categories WHERE user_id = ?1", params![user_id], |r| r.get(0))?;
+    if existing > 0 {
+        return Ok(0); // user has rules — never touch them.
+    }
+    let marked: Option<String> = conn
+        .query_row(
+            "SELECT value FROM settings WHERE user_id = ?1 AND key = ?2",
+            params![user_id, PRESETS_MARKER_KEY],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if marked.is_some() {
+        return Ok(0); // already seeded once (user may have deleted the rules on purpose).
+    }
+
+    let mut seeded = 0usize;
+    for p in crate::categories::default_presets() {
+        stmts.category_insert.execute(params![
+            user_id,
+            p.name,
+            p.color,
+            p.priority,
+            p.match_field.as_str(),
+            p.match_type.as_str(),
+            p.pattern,
+            p.productivity,
+        ])?;
+        seeded += 1;
+    }
+    stmts.setting_upsert.execute(params![user_id, PRESETS_MARKER_KEY, "1"])?;
+    Ok(seeded)
 }
 
 // ---------------------------------------------------------------------------
@@ -1481,7 +1769,23 @@ mod tests {
     }
 
     fn dev(id: &str) -> DeviceSpec {
-        DeviceSpec { id: id.to_string(), hostname: Some("testpc".into()), os: Some("windows".into()) }
+        DeviceSpec {
+            id: id.to_string(),
+            hostname: Some("testpc".into()),
+            os: Some("windows".into()),
+            tz_offset_min: None,
+            tz_name: None,
+        }
+    }
+
+    fn dev_tz(id: &str, tz_offset_min: i32, tz_name: &str) -> DeviceSpec {
+        DeviceSpec {
+            id: id.to_string(),
+            hostname: Some("testpc".into()),
+            os: Some("windows".into()),
+            tz_offset_min: Some(tz_offset_min),
+            tz_name: Some(tz_name.into()),
+        }
     }
 
     #[tokio::test]
@@ -1491,25 +1795,25 @@ mod tests {
         assert_eq!(u1, 1);
 
         // First event: inserted.
-        let (ins, mer) = db
+        let (ins, mer, dis) = db
             .ingest(1, dev("d1"), vec![ev("aw-watcher-window", 1000, 500, r#"{"app":"Chrome","title":"t"}"#)])
             .await
             .unwrap();
-        assert_eq!((ins, mer), (1, 0));
+        assert_eq!((ins, mer, dis), (1, 0, false));
 
         // Same ts + same data, longer duration → merged, endtime extended.
-        let (ins, mer) = db
+        let (ins, mer, dis) = db
             .ingest(1, dev("d1"), vec![ev("aw-watcher-window", 1000, 2500, r#"{"app":"Chrome","title":"t"}"#)])
             .await
             .unwrap();
-        assert_eq!((ins, mer), (0, 1));
+        assert_eq!((ins, mer, dis), (0, 1, false));
 
         // Same ts + same data, SHORTER duration → merged but keeps max.
-        let (ins, mer) = db
+        let (ins, mer, dis) = db
             .ingest(1, dev("d1"), vec![ev("aw-watcher-window", 1000, 100, r#"{"app":"Chrome","title":"t"}"#)])
             .await
             .unwrap();
-        assert_eq!((ins, mer), (0, 1));
+        assert_eq!((ins, mer, dis), (0, 1, false));
 
         let recent = db.recent_events(1, None, 10).unwrap();
         assert_eq!(recent.len(), 1);
@@ -1517,18 +1821,18 @@ mod tests {
         assert_eq!(recent[0].endtime_ms, 3500); // max(500, 2500, 100) + start
 
         // Different data at same ts → new row inserted.
-        let (ins, mer) = db
+        let (ins, mer, dis) = db
             .ingest(1, dev("d1"), vec![ev("aw-watcher-window", 1000, 300, r#"{"app":"Firefox","title":"t"}"#)])
             .await
             .unwrap();
-        assert_eq!((ins, mer), (1, 0));
+        assert_eq!((ins, mer, dis), (1, 0, false));
 
         // Different ts, same data → new row inserted.
-        let (ins, mer) = db
+        let (ins, mer, dis) = db
             .ingest(1, dev("d1"), vec![ev("aw-watcher-window", 2000, 300, r#"{"app":"Firefox","title":"t"}"#)])
             .await
             .unwrap();
-        assert_eq!((ins, mer), (1, 0));
+        assert_eq!((ins, mer, dis), (1, 0, false));
 
         // Buckets auto-created with pinned types.
         let buckets = db.list_buckets(1).unwrap();
@@ -1549,24 +1853,24 @@ mod tests {
         // User 1 inserts an event at ts=1000.
         db.ingest(1, dev("d1"), vec![ev("aw-watcher-window", 1000, 500, r#"{"app":"A"}"#)]).await.unwrap();
         // User 2 with the SAME device id and same event → must NOT merge into user 1's row.
-        let (ins2, mer2) = db
+        let (ins2, mer2, dis2) = db
             .ingest(2, dev("d1"), vec![ev("aw-watcher-window", 1000, 500, r#"{"app":"A"}"#)])
             .await
             .unwrap();
-        assert_eq!((ins2, mer2), (1, 0));
+        assert_eq!((ins2, mer2, dis2), (1, 0, false));
         // User 1's own repeat still merges.
-        let (ins1, mer1) = db
+        let (ins1, mer1, dis1) = db
             .ingest(1, dev("d1"), vec![ev("aw-watcher-window", 1000, 900, r#"{"app":"A"}"#)])
             .await
             .unwrap();
-        assert_eq!((ins1, mer1), (0, 1));
+        assert_eq!((ins1, mer1, dis1), (0, 1, false));
 
         // Same user, DIFFERENT device → separate stream, no merge.
-        let (ins3, mer3) = db
+        let (ins3, mer3, dis3) = db
             .ingest(1, dev("d2"), vec![ev("aw-watcher-window", 1000, 500, r#"{"app":"A"}"#)])
             .await
             .unwrap();
-        assert_eq!((ins3, mer3), (1, 0));
+        assert_eq!((ins3, mer3, dis3), (1, 0, false));
 
         // Scoping isolation: each user's reads only see their own rows.
         let u1 = db.events_in_range(1, 0, 100_000, None).unwrap();
@@ -1592,15 +1896,15 @@ mod tests {
             ev("aw-watcher-web", 200, 50, r#"{"url":"https://b.com/"}"#),
             ev("aw-watcher-web", 300, 50, r#"{"url":"https://a.com/"}"#),
         ];
-        let (ins, mer) = db.ingest(1, dev("d1"), events).await.unwrap();
-        assert_eq!((ins, mer), (3, 0));
+        let (ins, mer, dis) = db.ingest(1, dev("d1"), events).await.unwrap();
+        assert_eq!((ins, mer, dis), (3, 0, false));
 
         // Last event ts=300 same data → merge.
-        let (ins, mer) = db
+        let (ins, mer, dis) = db
             .ingest(1, dev("d1"), vec![ev("aw-watcher-web", 300, 90, r#"{"url":"https://a.com/"}"#)])
             .await
             .unwrap();
-        assert_eq!((ins, mer), (0, 1));
+        assert_eq!((ins, mer, dis), (0, 1, false));
 
         let all = db.events_in_range(1, 0, 10_000, None).unwrap();
         assert_eq!(all.len(), 3);
@@ -1682,6 +1986,226 @@ mod tests {
         // Retention lives on the users row.
         db.upsert_settings(alice, vec![], Some(30)).await.unwrap();
         assert_eq!(db.get_settings(alice).unwrap().retention_days, 30);
+
+        remove_db_files(&path);
+    }
+
+    #[tokio::test]
+    async fn disabled_device_ingest_is_ignored_and_row_kept() {
+        let (db, path) = test_db("device-toggle");
+        db.create_user("u1", "hash", "user").await.unwrap();
+
+        // Enabled device ingests normally.
+        let (ins, mer, dis) = db
+            .ingest(1, dev("d1"), vec![ev("aw-watcher-window", 1000, 500, r#"{"app":"Chrome"}"#)])
+            .await
+            .unwrap();
+        assert_eq!((ins, mer, dis), (1, 0, false));
+
+        // Disable it.
+        assert!(db.set_device_enabled(1, "d1", false).await.unwrap());
+        let devs = db.list_devices(1).unwrap();
+        assert_eq!(devs.len(), 1);
+        assert!(!devs[0].enabled);
+
+        // Re-ingest → IGNORED: nothing inserted, nothing merged, flag set.
+        let (ins, mer, dis) = db
+            .ingest(1, dev("d1"), vec![ev("aw-watcher-window", 2000, 700, r#"{"app":"Chrome"}"#)])
+            .await
+            .unwrap();
+        assert_eq!((ins, mer, dis), (0, 0, true));
+
+        // Device row kept and NOT extended by the ignored batch.
+        let devs = db.list_devices(1).unwrap();
+        assert_eq!(devs.len(), 1);
+        assert!(!devs[0].enabled);
+
+        // No new event rows: raw (unfiltered) active total stays at the original
+        // 500 ms. Analytics reads (events_in_range/recent_events) hide the
+        // disabled device's existing rows too.
+        assert_eq!(db.sum_active(1, 0, 100_000, None).unwrap(), 500);
+        assert!(db.events_in_range(1, 0, 100_000, None).unwrap().is_empty());
+
+        // Re-enable → rows visible again + ingest works.
+        assert!(db.set_device_enabled(1, "d1", true).await.unwrap());
+        assert_eq!(db.events_in_range(1, 0, 100_000, None).unwrap().len(), 1);
+        let (ins, mer, dis) = db
+            .ingest(1, dev("d1"), vec![ev("aw-watcher-window", 3000, 100, r#"{"app":"Firefox"}"#)])
+            .await
+            .unwrap();
+        assert_eq!((ins, mer, dis), (1, 0, false));
+
+        // Unknown device → existed=false (404 upstream).
+        assert!(!db.set_device_enabled(1, "nope", false).await.unwrap());
+
+        remove_db_files(&path);
+    }
+
+    #[tokio::test]
+    async fn ingest_stores_device_timezone_and_resolves_offsets() {
+        let (db, path) = test_db("device-tz");
+        db.create_user("u1", "hash", "user").await.unwrap();
+
+        // First batch ships the device's local clock (IST = UTC+05:30).
+        db.ingest(1, dev_tz("d-ist", 330, "India Standard Time"), vec![ev("aw-watcher-window", 1000, 500, r#"{"app":"A"}"#)])
+            .await
+            .unwrap();
+
+        let devs = db.list_devices(1).unwrap();
+        assert_eq!(devs.len(), 1);
+        assert_eq!(devs[0].tz_offset_min, Some(330));
+        assert_eq!(devs[0].tz_name.as_deref(), Some("India Standard Time"));
+
+        // A batch WITHOUT tz (older agent) keeps the previously-known values.
+        db.ingest(1, dev("d-ist"), vec![ev("aw-watcher-window", 2000, 500, r#"{"app":"A"}"#)]).await.unwrap();
+        let devs = db.list_devices(1).unwrap();
+        assert_eq!(devs[0].tz_offset_min, Some(330));
+        assert_eq!(devs[0].tz_name.as_deref(), Some("India Standard Time"));
+
+        // A batch WITH a changed tz updates the row.
+        db.ingest(1, dev_tz("d-ist", -330, "America/New_York"), vec![ev("aw-watcher-window", 3000, 500, r#"{"app":"A"}"#)])
+            .await
+            .unwrap();
+        let devs = db.list_devices(1).unwrap();
+        assert_eq!(devs[0].tz_offset_min, Some(-330));
+        assert_eq!(devs[0].tz_name.as_deref(), Some("America/New_York"));
+
+        // --- resolve_offset_ms -------------------------------------------------
+        let s = db.get_settings(1).unwrap();
+
+        // Device filter → that device's tz.
+        assert_eq!(db.resolve_offset_ms(1, Some("d-ist"), &s), -330 * 60_000);
+        // Unknown device → server-local fallback.
+        assert_eq!(db.resolve_offset_ms(1, Some("nope"), &s), timeutil::local_offset_ms());
+
+        // Merged: no setting yet, exactly one device has data → that device's tz.
+        assert_eq!(db.resolve_offset_ms(1, None, &s), -330 * 60_000);
+
+        // User setting wins over the single-device fallback.
+        db.upsert_settings(1, vec![("timezone_offset_min".into(), "60".into())], None).await.unwrap();
+        let s = db.get_settings(1).unwrap();
+        assert_eq!(s.tz_offset_min, Some(60));
+        assert_eq!(db.resolve_offset_ms(1, None, &s), 60 * 60_000);
+        // …but the device filter still follows the device's own clock.
+        assert_eq!(db.resolve_offset_ms(1, Some("d-ist"), &s), -330 * 60_000);
+
+        // Clearing the setting (empty value) → back to single-device fallback.
+        db.upsert_settings(1, vec![("timezone_offset_min".into(), String::new())], None).await.unwrap();
+        let s = db.get_settings(1).unwrap();
+        assert_eq!(s.tz_offset_min, None);
+        assert_eq!(db.resolve_offset_ms(1, None, &s), -330 * 60_000);
+
+        remove_db_files(&path);
+    }
+
+    #[tokio::test]
+    async fn migration_adds_enabled_column_to_legacy_devices_table() {
+        let path = std::env::temp_dir().join(format!(
+            "activity-timer-server-test-migration-{}-{}.db",
+            std::process::id(),
+            COUNTER.fetch_add(1, AtomicOrdering::Relaxed)
+        ));
+        remove_db_files(&path);
+
+        // Simulate a pre-toggle DB: devices table WITHOUT the enabled column.
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE devices ( \
+                    user_id INTEGER NOT NULL, \
+                    id TEXT NOT NULL, \
+                    hostname TEXT, \
+                    os TEXT, \
+                    last_seen_ms INTEGER NOT NULL, \
+                    created_ms INTEGER NOT NULL, \
+                    PRIMARY KEY (user_id, id) \
+                );",
+            )
+            .unwrap();
+        }
+
+        // Db::open runs the migration (ALTER TABLE ... ADD COLUMN enabled).
+        let db = Db::open(&path).expect("open legacy db");
+        db.create_user("u1", "hash", "user").await.unwrap();
+
+        // Legacy device registers as enabled by default and ingests normally.
+        let (ins, mer, dis) = db
+            .ingest(1, dev("legacy-dev"), vec![ev("aw-watcher-window", 1000, 500, r#"{"app":"Chrome"}"#)])
+            .await
+            .unwrap();
+        assert_eq!((ins, mer, dis), (1, 0, false));
+        let devs = db.list_devices(1).unwrap();
+        assert_eq!(devs.len(), 1);
+        assert!(devs[0].enabled);
+        // The tz columns were added by the same migration and accept values.
+        assert_eq!(devs[0].tz_offset_min, None);
+        db.ingest(1, dev_tz("legacy-dev", 330, "India Standard Time"), vec![ev("aw-watcher-window", 2500, 500, r#"{"app":"Chrome"}"#)])
+            .await
+            .unwrap();
+        let devs = db.list_devices(1).unwrap();
+        assert_eq!(devs[0].tz_offset_min, Some(330));
+        assert_eq!(devs[0].tz_name.as_deref(), Some("India Standard Time"));
+
+        // The toggle works on the migrated table.
+        assert!(db.set_device_enabled(1, "legacy-dev", false).await.unwrap());
+        let (ins, mer, dis) = db
+            .ingest(1, dev("legacy-dev"), vec![ev("aw-watcher-window", 2000, 500, r#"{"app":"Chrome"}"#)])
+            .await
+            .unwrap();
+        assert_eq!((ins, mer, dis), (0, 0, true));
+
+        remove_db_files(&path);
+    }
+
+    #[tokio::test]
+    async fn default_presets_seed_only_when_user_has_no_rules() {
+        let (db, path) = test_db("presets");
+
+        // Fresh DB → a new user gets the 5 default presets at creation.
+        db.create_user("u1", "hash", "user").await.unwrap();
+        let cats = db.list_categories(1).unwrap();
+        assert_eq!(cats.len(), 5);
+        let mut names: Vec<&str> = cats.iter().map(|c| c.name.as_str()).collect();
+        names.sort();
+        assert_eq!(names, vec!["Communication", "Dev", "Media", "Social", "Work"]);
+        // Distinct vivid colors.
+        let mut colors: Vec<&str> = cats.iter().map(|c| c.color.as_str()).collect();
+        colors.sort();
+        colors.dedup();
+        assert_eq!(colors.len(), 5);
+
+        // Explicit re-seed is a no-op while rules exist.
+        assert_eq!(db.seed_default_categories(1).await.unwrap(), 0);
+        assert_eq!(db.list_categories(1).unwrap().len(), 5);
+
+        // User edits the rule set → seeding never overwrites.
+        db.replace_categories(
+            1,
+            vec![CategoryInsert {
+                name: "Custom".into(),
+                color: "#22d3ee".into(),
+                priority: 0,
+                match_field: MatchField::Domain,
+                match_type: MatchType::Contains,
+                pattern: "example.com".into(),
+                productivity: None,
+            }],
+        )
+        .await
+        .unwrap();
+        assert_eq!(db.seed_default_categories(1).await.unwrap(), 0);
+        let cats = db.list_categories(1).unwrap();
+        assert_eq!(cats.len(), 1);
+        assert_eq!(cats[0].name, "Custom");
+
+        // Even an intentionally EMPTIED rule set is respected (seed marker).
+        db.replace_categories(1, vec![]).await.unwrap();
+        assert_eq!(db.seed_default_categories(1).await.unwrap(), 0);
+        assert!(db.list_categories(1).unwrap().is_empty());
+
+        // A second fresh user still gets the presets.
+        db.create_user("u2", "hash", "user").await.unwrap();
+        assert_eq!(db.list_categories(2).unwrap().len(), 5);
 
         remove_db_files(&path);
     }
