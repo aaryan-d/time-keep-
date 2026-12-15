@@ -19,15 +19,20 @@
  *   - DETAIL EXTRACTION (content script): youtube.com/watch URLs carry no channel
  *     handle, so server-side URL enrichment yields site-only there. A CONTENT SCRIPT
  *     (yt-channel.js, registered in both manifests for youtube.com/*) reads the channel
- *     NAME from the page DOM and sends {type:"yt-channel", channel} here; the background
- *     stamps data.detail + data.detail_kind on the CURRENT open event for that tab —
- *     server enrichment passes supplied detail through. Candidates prefer the VISIBLE
- *     name text over href handles; "YouTube"/"@handle"/"UC…"-ID forms are rejected, so
- *     the stamped value is a clean name. The content script re-checks on SPA navigation
- *     + a couple of delays, so it lands on real YouTube (the old one-shot executeScript
- *     read could miss the owner-area markup). Every failure falls back to URL-only; no
- *     polling. reddit/x/twitch need no DOM read — their URLs already parse to
- *     channel/subreddit/account. See the extraction section.
+ *     NAME from the page DOM and sends {type:"yt-channel", channel, url} here; the
+ *     background stamps data.detail + data.detail_kind on the CURRENT open event for
+ *     that tab — server enrichment passes supplied detail through. Candidates prefer
+ *     the VISIBLE name text over href handles; "YouTube"/"@handle"/"UC…"-ID forms are
+ *     rejected, so the stamped value is a clean name. The content script detects SPA
+ *     navigation via wrapped history.pushState/replaceState + a ~2 s href poll + a
+ *     live MutationObserver, so EVERY video re-reports (finding 3). Attach is guarded
+ *     (finding 6): the message's url must match the open page, else a late message
+ *     from an older video is skipped (openSeq fallback when the url is absent). At
+ *     the hold deadline a one-shot tabs.executeScript fallback read recovers detail on
+ *     re-opens (focus-regain / title-change / worker-restart) where the content script
+ *     won't re-report for an already-reported URL (finding 4). Every failure falls
+ *     back to URL-only. reddit/x/twitch need no DOM read — their URLs already parse
+ *     to channel/subreddit/account. See the extraction section.
  *   - FOCUS-BASED RESUME (leave/return precision): tabs.onActivated only fires for tab
  *     changes INSIDE browser windows — switching to a desktop app and back can fire
  *     nothing, so the row would keep heartbeating across the excursion and never resume.
@@ -47,8 +52,10 @@
  *     (5600; co-located agent+server → server on 5601), `api_key`, `device_id`.
  *   - DEVICE-ID ALIGNMENT (§19.1/§19.2 trap): direct mode has NO agent-side cancel-out,
  *     so the device_id MUST match the agent's reported id or browser time double-counts.
- *     Explicit id wins → else the agent's /health is read ONCE and its id reused → else a
- *     stable `ext-<brand>-<hex>` id is generated (re-checked on later startups). README
+ *     Explicit id wins → else the agent's /health id is reused → else a stable
+ *     `ext-<brand>-<hex>` id is generated. GENERATED ids are re-checked periodically
+ *     (every few minutes via the 60 s alarm, and on any pump failure — finding 10) so
+ *     alignment happens even if the agent wasn't up at startup / mode-switch. README
  *     covers the host_permissions caveat for non-default ports/hosts.
  *   - Unsent events are buffered in storage.local (agent-down resilience) with
  *     backoff; a serialized promise chain preserves delivery order.
@@ -95,6 +102,7 @@ const STALE_TAIL_MS = 60_000;             // ...then don't claim time beyond las
 const MAX_QUEUE_LEN = 500;                // buffer cap (agent-down resilience)
 const BATCH_SIZE = 50;                    // events per POST
 const DETAIL_EXTRACT_TIMEOUT_MS = 2_500;  // hard deadline for the content-script detail hold
+const DEVICE_ALIGN_INTERVAL_MS = 300_000; // generated device-id re-check cadence: every few minutes
 
 // --- persistent state (survives MV3 service-worker termination) -------------
 let state = null;      // { tabId, url, title, startMs, lastSentAt, detail?, detailKind?, pendingDetail?, openSeq? } | null
@@ -158,6 +166,7 @@ function loadTarget() {
       target.serverPort = normalizePort(s.server_port, DEFAULT_SERVER_PORT);
       target.apiKey = typeof s.api_key === "string" ? s.api_key.trim() : "";
       target.deviceId = typeof s.device_id === "string" && s.device_id.trim().length > 0 ? s.device_id.trim() : "";
+      lastPersistedDeviceId = target.deviceId || null;
     })
     .catch(() => { /* keep defaults — agent mode on 127.0.0.1:5600 */ });
 }
@@ -185,7 +194,13 @@ function makeDeviceId() {
   return `ext-${brand}-${hex}`;
 }
 
+let lastPersistedDeviceId = null; // last value written to storage.local — an unchanged
+                                 // write is skipped so our own persist never re-triggers
+                                 // the onChanged re-resolve loop (agent-down churn)
+
 function persistDeviceId() {
+  if (target.deviceId === lastPersistedDeviceId) return; // no change → no storage write
+  lastPersistedDeviceId = target.deviceId;
   try {
     api.storage.local.set({ device_id: target.deviceId });
   } catch (err) {
@@ -222,9 +237,9 @@ function fetchAgentDeviceId() {
  *  running on this machine its browser-app rows and the extension's web rows must
  *  land under ONE device id or browser time double-counts (server dedupe is
  *  per-device). Order: explicit non-generated id wins → read the agent's /health
- *  ONCE and reuse its id → else keep/generate a stable ext-<brand>-<hex> id.
- *  A previously GENERATED id is re-checked on later startups so alignment happens
- *  as soon as an agent appears (the old id keeps working meanwhile). */
+ *  and reuse its id → else keep/generate a stable ext-<brand>-<hex> id.
+ *  A previously GENERATED id is re-checked later (see maybeRealignDeviceId) so
+ *  alignment happens as soon as an agent appears (the old id keeps working meanwhile). */
 function resolveDeviceId() {
   if (target.deviceId && !isGeneratedDeviceId(target.deviceId)) {
     return Promise.resolve(target.deviceId); // user/agent-set: never touched
@@ -238,6 +253,27 @@ function resolveDeviceId() {
     persistDeviceId();
     return target.deviceId;
   });
+}
+
+// --- periodic device-id re-check (finding 10) ----------------------------------
+// The startup / mode-switch read of /health happens ONCE. If the agent wasn't up then
+// (or was reinstalled with a new id), the generated ext-… id stays misaligned and
+// browser time double-counts. So GENERATED (or empty) ids are re-checked against
+// /health every few minutes (60 s alarm, rate-limited) and on any pump failure —
+// alignment happens as soon as the agent appears, with no user action. User-set ids
+// are never touched (resolveDeviceId guards that); agent mode never reads /health.
+
+let lastDeviceAlignAt = 0;
+
+/** Rate-limited re-check hook. force=true bypasses the interval (pump failure /
+ *  explicit mode-switch); force=false is the periodic alarm cadence. */
+function maybeRealignDeviceId(force) {
+  if (target.mode !== "server") return Promise.resolve();
+  if (target.deviceId && !isGeneratedDeviceId(target.deviceId)) return Promise.resolve();
+  const now = Date.now();
+  if (!force && now - lastDeviceAlignAt < DEVICE_ALIGN_INTERVAL_MS) return Promise.resolve();
+  lastDeviceAlignAt = now;
+  return resolveDeviceId().catch(() => {});
 }
 
 /** Device block for the server-mode ingest body (§5.4): stable id + this machine's
@@ -363,6 +399,10 @@ function flushQueue() {
       backoffUntil = Date.now() + backoffMs;
       backoffMs = Math.min(backoffMs * 2, 60_000);
       saveState();
+      // Pump failure (finding 10): re-check the agent's device id — if the agent came
+      // up after startup/mode-switch, the generated id aligns here (forced; the
+      // backoff bounds how often failures — and thus reads — can happen).
+      maybeRealignDeviceId(true);
     });
 }
 
@@ -382,7 +422,9 @@ function flushQueue() {
 // The FIRST event of such a page is held until the detail arrives or times out, so all
 // events of the page carry identical data and merge-on-ingest folds them into ONE row
 // (merge compares timestamp AND data — a mid-page data change would insert an overlapping
-// duplicate).
+// duplicate). At the deadline a one-shot tabs.executeScript fallback read recovers detail
+// on re-opens (finding 4); attach is guarded against late messages from older pages
+// (finding 6 — url match, openSeq fallback).
 
 // Table-driven: an entry fires only when its host matches AND needsDetail(pathname).
 // reddit.com (/r/<sub>), x.com / twitter.com (/<handle>) and twitch.tv (/<channel>)
@@ -426,20 +468,47 @@ function isYouTubeWatch(url) {
   }
 }
 
+/** Same page? host + path + query compared (fragment dropped), case-insensitive host.
+ *  Used to reject detail messages read from an OLDER page (finding 6). */
+function samePageUrl(a, b) {
+  try {
+    const ua = new URL(a);
+    const ub = new URL(b);
+    return ua.hostname.toLowerCase() === ub.hostname.toLowerCase() &&
+      ua.pathname === ub.pathname && ua.search === ub.search;
+  } catch (err) {
+    return false;
+  }
+}
+
 /** Attach a channel detail supplied by the yt-channel.js content script to the CURRENT
  *  open web event for that tab — merge-safe. The hold-first-event logic in openPage()
  *  keeps the page's FIRST event pending until detail arrives (or times out), so every
  *  event of the page carries identical data and merge-on-ingest folds them into ONE row.
- *  Guarded: only acts when a trackable state exists for this tab, the URL is a YouTube
- *  /watch page, and no detail has been attached yet (a later content-script re-send for
- *  the same page is ignored — the first clean value wins). */
-function attachChannelDetail(tabId, channel) {
+ *  Guarded (finding 6) so a LATE message from an older video can't stamp the wrong
+ *  channel onto a newer page:
+ *   - only acts when a trackable state exists for this tab;
+ *   - when the message carries the url it was read from (current content scripts), that
+ *     url must match the open page — a mismatch means the channel belongs to the older
+ *     page → skip;
+ *   - when it carries no url (older content scripts), the receipt-time openSeq must
+ *     still match — if a newer page opened since receipt, the message is stale → skip;
+ *   - only YouTube /watch pages carry a channel here; a detail already attached wins
+ *     (first clean value). Attaching also clears pendingDetail so the first event is
+ *     no longer held — heartbeats resume and the release timer becomes a no-op. */
+function attachChannelDetail(tabId, channel, msgUrl, seqAtReceipt) {
   const detail = typeof channel === "string" ? channel.trim() : "";
   if (!detail || !state || state.tabId !== tabId) return;
+  if (msgUrl) {
+    if (!samePageUrl(msgUrl, state.url)) return; // read from an older page — skip
+  } else if (seqAtReceipt != null && state.openSeq !== seqAtReceipt) {
+    return; // no url on the message — openSeq fallback: newer page opened since receipt
+  }
   if (state.detail) return; // already attached — keep the first clean value
   if (!isYouTubeWatch(state.url)) return; // only YouTube /watch pages carry a channel here
   state.detail = detail;
   state.detailKind = "channel";
+  state.pendingDetail = false; // first event no longer held — heartbeats resume
   saveState();
   // Re-emit the open event WITH detail so the row ends up carrying it. Same timestamp +
   // now-complete data: heartbeats/enqueues for this page coalesce on identical data, and
@@ -480,6 +549,59 @@ function closeCurrent(now) {
   enqueueEvent({ timestamp_ms: startMs, duration_ms: Math.max(0, end - startMs), data });
 }
 
+// One-shot fallback DOM read used at the detail-hold RELEASE time (finding 4): when no
+// content-script message arrived, tabs.executeScript re-reads the channel from the page
+// DOM. This recovers detail on RE-OPENS (focus-regain / title-change / worker-restart)
+// where the content script won't re-report for an already-reported URL, and on first
+// opens whose DOM wasn't ready by the deadline. Mirrors yt-channel.js's candidate tiers
+// + cleaning (visible name text wins; "YouTube"/UC…-ID rejected). Only used for YouTube
+// /watch pages; every failure falls back to URL-only.
+const YT_FALLBACK_READ_CODE = `(() => {
+  const clean = (raw) => {
+    if (!raw) return "";
+    const t = String(raw).replace(/\\s+/g, " ").trim().replace(/^@+/, "").trim();
+    if (!t || t.toLowerCase() === "youtube") return "";
+    if (/^UC[0-9A-Za-z_-]{20,}$/.test(t)) return "";
+    return t;
+  };
+  const q = (sel) => { try { return document.querySelector(sel); } catch (e) { return null; } };
+  const txt = (el) => (el ? (el.textContent || "").trim() : "");
+  const ownerSels = ['ytd-watch-metadata a[href*="/@"]', '#owner a[href*="/@"]'];
+  for (const sel of ownerSels) { const t = clean(txt(q(sel))); if (t) return t; }
+  const c = q('a[href*="/channel/"]');
+  if (c) { const ct = clean(txt(c)); if (ct) return ct; }
+  const at = clean(txt(q('a[href*="/@"]')));
+  if (at) return at;
+  for (const sel of ["#channel-name", "ytd-channel-name", ".channel-name"]) {
+    const nt = clean(txt(q(sel)));
+    if (nt) return nt;
+  }
+  const ot = clean(txt(q("#owner-channel-name")));
+  if (ot) return ot;
+  for (const sel of ownerSels.concat(['a[href*="/@"]'])) {
+    const a = q(sel);
+    const m = a ? /\\/@([^/?#]+)/.exec(a.getAttribute("href") || "") : null;
+    if (m) { const h = clean(m[1]); if (h) return h; }
+  }
+  return "";
+})()`;
+
+/** One-shot tabs.executeScript fallback read (finding 4). Returns a clean channel name
+ *  or null — never throws. Chrome answers an array (one result per frame); Firefox may
+ *  answer a bare value — both shapes are handled. */
+async function readDetailFallback(tabId) {
+  if (!api.tabs || typeof api.tabs.executeScript !== "function") return null;
+  try {
+    const res = await api.tabs.executeScript(tabId, { code: YT_FALLBACK_READ_CODE });
+    const r = Array.isArray(res)
+      ? res.find((x) => typeof x === "string" && x.trim().length > 0)
+      : res;
+    return typeof r === "string" && r.trim().length > 0 ? r.trim() : null;
+  } catch (err) {
+    return null; // agent/permission/engine failure → URL-only release
+  }
+}
+
 let openSeq = 0; // monotonic guard — stale async detail reads can't touch newer state
 
 function openPage(tab, now) {
@@ -495,18 +617,26 @@ function openPage(tab, now) {
     return;
   }
   // Detail comes from the yt-channel.js CONTENT SCRIPT (it reads the page DOM and sends
-  // {type:"yt-channel", channel}). Hold the FIRST event until detail arrives or times out
-  // so every event of this page carries identical data and merge-on-ingest folds them into
-  // one row. Heartbeats are suppressed while held; if the worker dies mid-hold, startup
-  // clears pendingDetail and handleActiveTab emits the first event URL-only. The content
-  // script re-checks on SPA navigation + a couple of delays, so detail lands quickly on
-  // real YouTube (the old one-shot executeScript read could miss the owner-area markup).
+  // {type:"yt-channel", channel, url}). Hold the FIRST event until detail arrives or times
+  // out so every event of this page carries identical data and merge-on-ingest folds them
+  // into one row. Heartbeats are suppressed while held; if the worker dies mid-hold,
+  // startup clears pendingDetail and handleActiveTab emits the first event URL-only.
   state.pendingDetail = true;
   saveState();
-  setTimeout(() => {
+  setTimeout(async () => {
     if (!state || state.tabId !== tab.id || state.url !== tab.url || state.openSeq !== seq || !state.pendingDetail) return;
-    // Deadline reached with no detail yet (content script never reported): release the
-    // first event URL-only so the row still lands.
+    // Deadline reached with no content-script message yet. Before releasing URL-only,
+    // one-shot fallback DOM read (finding 4) — recovers detail on re-opens (focus-regain
+    // / title-change / worker-restart) where the content script won't re-report for an
+    // already-reported URL, and on slow first renders.
+    const detail = isYouTubeWatch(tab.url) ? await readDetailFallback(tab.id) : null;
+    if (!state || state.tabId !== tab.id || state.url !== tab.url || state.openSeq !== seq || !state.pendingDetail) return;
+    if (detail) {
+      state.detail = detail;
+      state.detailKind = "channel";
+    }
+    // Release the first event (with detail when the fallback found one, else URL-only)
+    // so the row still lands.
     state.pendingDetail = false;
     saveState();
     enqueueEvent({ timestamp_ms: now, duration_ms: Math.max(0, Date.now() - now), data: eventData(state) });
@@ -623,6 +753,7 @@ function onAlarm() {
   schedule(async () => {
     await handleActiveTab(); // re-check active tab + heartbeat if due
     pump();                  // retry buffered events (backoff may have expired)
+    await maybeRealignDeviceId(false); // periodic device-id re-check (finding 10, rate-limited)
   });
 }
 
@@ -638,15 +769,18 @@ api.tabs.onUpdated.addListener((tabId, changeInfo) => {
 });
 
 // YouTube channel detail: the yt-channel.js content script reads the page DOM and sends
-// {type:"yt-channel", channel}. Attach it to the CURRENT open web event for that tab
-// (merge-safe — see attachChannelDetail). Registered synchronously at top level so a
-// message still wakes a killed Chromium service worker.
+// {type:"yt-channel", channel, url}. Attach it to the CURRENT open web event for that tab
+// (merge-safe + guarded — see attachChannelDetail). Registered synchronously at top level
+// so a message still wakes a killed Chromium service worker.
 if (api.runtime && api.runtime.onMessage && typeof api.runtime.onMessage.addListener === "function") {
   api.runtime.onMessage.addListener((msg, sender) => {
     if (!msg || msg.type !== "yt-channel") return;
     const tabId = sender && sender.tab ? sender.tab.id : null;
     if (tabId == null) return; // only page-originated messages carry a tab
-    schedule(() => attachChannelDetail(tabId, msg.channel));
+    // Capture the receipt-time openSeq: attachChannelDetail uses it to reject messages
+    // that were read against an older page (finding 6).
+    const seqAtReceipt = state ? state.openSeq : null;
+    schedule(() => attachChannelDetail(tabId, msg.channel, msg.url, seqAtReceipt));
   });
 }
 

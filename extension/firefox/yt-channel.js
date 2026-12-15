@@ -3,7 +3,7 @@
  *
  * Registered via `content_scripts` in BOTH manifests for https://www.youtube.com/*
  * and https://youtube.com/* (run_at document_idle). It reads the channel NAME from
- * the page DOM and sends {type:"yt-channel", channel} to background.js, which
+ * the page DOM and sends {type:"yt-channel", channel, url} to background.js, which
  * stamps data.detail + data.detail_kind="channel" on the open web event.
  *
  * WHY A CONTENT SCRIPT (not tabs.executeScript):
@@ -18,16 +18,29 @@
  *   2) legacy /channel/ link text  (a[href*="/channel/"])
  *   3) any @handle anchor text     (a[href*="/@"], leading "@" stripped)
  *   4) dedicated name elements     (#channel-name, ytd-channel-name, .channel-name,
- *                                   #owner-channel-name)
+ *                                  #owner-channel-name)
  *   5) last resort: the @handle from an anchor's href (no visible text anywhere)
  *
  * CLEANING: candidates that are empty, "YouTube", or a legacy UC… channel ID are
  * rejected; whitespace is collapsed; a leading "@" is stripped — so the sent value is
  * always a clean NAME (e.g. "vlogbrothers", never "@vlogbrothers" or "UCh…").
  *
- * NAVIGATION: YouTube uses the History API, so popstate/hashchange alone miss most
- * navigations. A short-lived MutationObserver plus two delayed re-checks catch SPA
- * transitions; once a channel is found for a URL it is reported once per page.
+ * NAVIGATION (the big fix — finding 3): YouTube switches videos via the History API
+ * (history.pushState/replaceState), which fires NO popstate/hashchange. The old
+ * MutationObserver disconnected after the first report and reportedUrl then blocked
+ * re-sends, so every video AFTER the first never re-reported — the channel was lost
+ * for the rest of the session. Now:
+ *   - history.pushState/replaceState are WRAPPED → navigation detected immediately;
+ *   - a ~2 s location.href poll is the safety net for navigations that bypass the
+ *     wrapper (e.g. a page that captured the native function before we wrapped it);
+ *   - popstate/hashchange listeners stay for back/forward + hash navigation;
+ *   - reportedUrl is RESET on every URL change → the new page reports once, and the
+ *     old page never re-sends (reportedUrl still blocks duplicates per exact URL);
+ *   - the MutationObserver stays ALIVE for the page's whole lifetime (throttled) so
+ *     late DOM fills on every SPA page still land — it no longer disconnects after
+ *     reporting.
+ * Each message carries the url it was read from, so the background can reject late
+ * messages from an older video (openSeq/URL guard — finding 6).
  */
 
 "use strict";
@@ -99,7 +112,9 @@
 
   // --- reporting --------------------------------------------------------------
 
-  let reportedUrl = null; // last URL we successfully reported — avoids re-sending per page
+  const HREF_POLL_MS = 2000; // location.href safety-net poll cadence (finding 3)
+
+  let reportedUrl = null; // last URL successfully reported — report once per page URL
 
   function report() {
     try {
@@ -108,14 +123,58 @@
       const channel = extractChannel();
       if (!channel) return; // DOM not ready yet — a later re-check will catch it
       reportedUrl = location.href;
-      api.runtime.sendMessage({ type: "yt-channel", channel });
+      // `url` rides along so the background can reject late messages read from an
+      // older video (openSeq/URL guard — finding 6).
+      api.runtime.sendMessage({ type: "yt-channel", channel, url: location.href });
     } catch (e) {
       // sendMessage can throw when the background is momentarily unavailable —
       // leave reportedUrl unset so a later re-check retries.
     }
   }
 
-  // --- navigation + DOM-readiness listeners -----------------------------------
+  // --- navigation detection (finding 3) ---------------------------------------
+  // YouTube switches videos via History-API pushState/replaceState — NO popstate or
+  // hashchange fires. Wrapping those methods detects navigation immediately; the href
+  // poll is the safety net for navigations that bypass the wrapper.
+
+  let lastSeenHref = location.href;
+
+  function checkHref() {
+    if (location.href !== lastSeenHref) {
+      lastSeenHref = location.href;
+      onNavigate();
+    }
+  }
+
+  function wrapHistory() {
+    try {
+      const h = window.history;
+      if (!h || typeof h.pushState !== "function") return;
+      const origPush = h.pushState.bind(h);
+      h.pushState = function () {
+        const r = origPush.apply(h, arguments);
+        checkHref(); // pushState changes location.href synchronously
+        return r;
+      };
+      if (typeof h.replaceState === "function") {
+        const origReplace = h.replaceState.bind(h);
+        h.replaceState = function () {
+          const r = origReplace.apply(h, arguments);
+          checkHref();
+          return r;
+        };
+      }
+    } catch (e) {
+      // wrapping unavailable → the href poll still catches navigations
+    }
+  }
+
+  function onNavigate() {
+    // A new URL: allow a fresh report for the next page, then re-check. The observer
+    // stays alive (it no longer disconnects after reporting).
+    reportedUrl = null;
+    scheduleRechecks();
+  }
 
   function scheduleRechecks() {
     // YouTube fills the owner area asynchronously; retry a couple of times so a
@@ -124,33 +183,31 @@
     setTimeout(report, 1200);
   }
 
-  function onNavigate() {
-    // A new URL: allow a fresh report for the next page, then re-check.
-    reportedUrl = null;
-    scheduleRechecks();
-    startObserver(); // restart the observer for the new page (it disconnects after reporting)
-  }
-
   window.addEventListener("popstate", onNavigate);
   window.addEventListener("hashchange", onNavigate);
 
-  // MutationObserver: catch History-API navigations + late DOM fills. Short-lived —
-  // disconnected once a channel is reported for the current URL; restarted on navigation.
+  // MutationObserver: stays ALIVE for the page's whole lifetime (throttled) so late
+  // DOM fills on every SPA page still land — it no longer disconnects after a report.
   let observer = null;
+  let observerPending = false;
+  function scheduleReportFromDom() {
+    if (observerPending) return;
+    observerPending = true;
+    setTimeout(() => {
+      observerPending = false;
+      report();
+    }, 250);
+  }
   function startObserver() {
     if (observer) return;
-    observer = new MutationObserver(() => {
-      report();
-      if (reportedUrl === location.href && observer) {
-        observer.disconnect();
-        observer = null;
-      }
-    });
+    observer = new MutationObserver(scheduleReportFromDom);
     observer.observe(document.documentElement, { childList: true, subtree: true, characterData: true });
   }
 
-  // Initial pass + delayed re-checks (document_idle: the SPA shell is usually up).
+  // Initial pass + listeners.
   report();
   scheduleRechecks();
+  wrapHistory();
   startObserver();
+  setInterval(checkHref, HREF_POLL_MS); // safety-net href poll (finding 3)
 })();

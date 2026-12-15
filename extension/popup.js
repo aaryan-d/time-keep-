@@ -4,9 +4,10 @@
  *   agent  (default) → the LOCAL AGENT (activity-timer-agent), plan.md §6:
  *     GET http://127.0.0.1:<agent_port>/api/v1/current + /api/v1/summary
  *     -> {type, app, title, exe, url, domain, site, detail?, since_ms, duration_ms} /
- *        {start_ms, end_ms, total_ms, idle_ms, by_app[], by_site[], timeline[]}
+ *        {start_ms, end_ms, total_ms, idle_ms, by_app[], by_site[] (name/domain/detail?/ms), timeline[]}
  *   server           → the MAIN SERVER directly (plan.md §5.5), Bearer api_key:
  *     GET http://<server_host>:<server_port>/api/v2/current + /api/v2/summary
+ *     (by_site rows carry the same optional detail — Today bars render "name — detail")
  * Keys: target_mode ("agent"|"server"), agent_port (5600), server_host
  * (127.0.0.1), server_port (5600 — co-located agent+server: run the server on
  * 5601 and set this), api_key (required in server mode; never echoed into the
@@ -176,7 +177,11 @@ function renderToday(summary) {
 
   const rows = [];
   for (const item of summary.by_site || []) {
-    rows.push({ name: item.name || item.domain || "unknown", ms: Number(item.ms) || 0, kind: "site" });
+    // Sites carry the optional detail (channel/subreddit/account) in both agent and
+    // server summaries — render "name — detail" (e.g. "YouTube — vlogbrothers").
+    const name = item.name || item.domain || "unknown";
+    const detail = typeof item.detail === "string" ? item.detail.trim() : "";
+    rows.push({ name: detail ? `${name} — ${detail}` : name, ms: Number(item.ms) || 0, kind: "site" });
   }
   for (const item of summary.by_app || []) {
     rows.push({ name: item.name || "unknown", ms: Number(item.ms) || 0, kind: "app" });

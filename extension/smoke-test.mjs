@@ -19,6 +19,16 @@
  *   8. focus-based resume → blur (windowId -1) closes the row with its exact duration;
  *      the alarm must NOT reopen while unfocused; focus-regain reopens exactly once;
  *      no duplicate rows across the excursion.
+ *   9. yt-channel.js SPA-navigation re-report (finding 3): wrapped history.pushState +
+ *      ~2 s href poll + live MutationObserver → every video re-reports once per page
+ *      URL, no duplicates for the same URL.
+ *  10. detail-message guards (finding 6): a late message from an older video (url match
+ *      or receipt-time openSeq fallback) can't stamp the wrong channel onto a newer page.
+ *  11. re-open detail recovery (finding 4): one-shot tabs.executeScript fallback read at
+ *      the hold deadline stamps detail when no content-script message arrived; failure
+ *      still releases URL-only; non-detail sites never trigger it.
+ *  12. device-id re-check (finding 10): generated ids re-align when the agent appears
+ *      later — on pump failure and via the periodic alarm re-check; explicit ids untouched.
  * No real network, no browser needed — pure Node.
  */
 
@@ -29,6 +39,10 @@ import { fileURLToPath } from "node:url";
 
 const SCRIPT = path.join(path.dirname(fileURLToPath(import.meta.url)), "background.js");
 const CODE = fs.readFileSync(SCRIPT, "utf8");
+const CS_CODE = fs.readFileSync(path.join(path.dirname(fileURLToPath(import.meta.url)), "yt-channel.js"), "utf8");
+
+/** Fake DOM element stub for the content-script / fallback-read tests. */
+const el = (href, text) => ({ getAttribute: () => href, textContent: text });
 
 // Deterministic brand detection mirror (same order as background.js) so the test
 // doesn't depend on whether the navigator override below succeeded.
@@ -67,11 +81,14 @@ function check(name, cond, extra) {
   }
 }
 
-/** Fresh stub environment + load background.js once. Returns handles for driving. */
-function loadBackground({ health = null, dom = null } = {}) {
+/** Fresh stub environment + load background.js once. Returns handles for driving.
+ *  `executeScriptResult` — value the stubbed tabs.executeScript resolves with (finding 4
+ *  fallback read): array = Chrome per-frame shape, string = Firefox bare shape;
+ *  undefined → the call rejects (fallback failure). */
+function loadBackground({ health = null, dom = null, executeScriptResult = undefined } = {}) {
   const store = {}; // storage.local backing map
-  const st = { health, paused: false, dom, focused: true }; // mutable server behaviour; `dom` = what the stubbed page DOM yields (null → nothing found)
-  const calls = { fetch: [], alarms: [] };
+  const st = { health, paused: false, dom, focused: true, ingestFail: false, executeScriptResult }; // mutable server behaviour; `dom` = what the stubbed page DOM yields (null → nothing found)
+  const calls = { fetch: [], alarms: [], executeScript: [] };
   let currentTab = { id: 1, url: "https://example.com/start", title: "Start" };
   const listeners = { onChanged: [], onActivated: [], onUpdated: [], onAlarm: [], onFocusChanged: [], onMessage: [] };
 
@@ -81,6 +98,7 @@ function loadBackground({ health = null, dom = null } = {}) {
       if (st.health === null) return Promise.reject(new Error("ECONNREFUSED"));
       return Promise.resolve({ ok: true, status: 200, json: async () => ({ ok: true, device_id: st.health }) });
     }
+    if (st.ingestFail) return Promise.reject(new Error("ECONNREFUSED (ingest)")); // pump-failure hook (finding 10)
     if (st.paused) {
       // §5.4 pause: server answers 200 {paused:true} and inserts nothing.
       return Promise.resolve({ ok: true, status: 200, json: async () => ({ paused: true, inserted: 0, merged: 0, rejected: 0 }) });
@@ -110,9 +128,17 @@ function loadBackground({ health = null, dom = null } = {}) {
       query: () => Promise.resolve([currentTab]),
       onActivated: { addListener: (fn) => listeners.onActivated.push(fn) },
       onUpdated: { addListener: (fn) => listeners.onUpdated.push(fn) },
+      // One-shot fallback DOM read (finding 4): resolves with executeScriptResult when
+      // set, rejects otherwise. Recorded so tests can assert it fired exactly once.
+      executeScript: (tabId, opts) => {
+        calls.executeScript.push({ tabId, opts });
+        if (executeScriptResult === undefined) return Promise.reject(new Error("executeScript unavailable"));
+        return Promise.resolve(executeScriptResult);
+      },
     },
-    // Content-script channel messages: fireMessage(channel, tabId) delivers a
-    // {type:"yt-channel", channel} message from the page (sender.tab.id = tabId).
+    // Content-script channel messages: fireMessage(channel, tabId, url) delivers a
+    // {type:"yt-channel", channel, url} message from the page (sender.tab.id = tabId).
+    // Omit `url` to exercise the openSeq fallback guard path (finding 6).
     runtime: {
       onMessage: { addListener: (fn) => listeners.onMessage.push(fn) },
     },
@@ -147,7 +173,11 @@ function loadBackground({ health = null, dom = null } = {}) {
     setTab: (t) => { currentTab = t; },
     fireActivated: () => listeners.onActivated.forEach((fn) => fn()),
     // Deliver a content-script channel message from the given tab (sender.tab.id).
-    fireMessage: (channel, tabId) => listeners.onMessage.forEach((fn) => fn({ type: "yt-channel", channel }, { tab: { id: tabId } })),
+    // `url` (optional) rides in the message — the background matches it against the
+    // open page (finding 6 guard); omit it to test the openSeq fallback path.
+    fireMessage: (channel, tabId, url) => listeners.onMessage.forEach((fn) => fn(
+      url == null ? { type: "yt-channel", channel } : { type: "yt-channel", channel, url },
+      { tab: { id: tabId } })),
     fireAlarm: () => listeners.onAlarm.forEach((fn) => fn({ name: "time-tracker-recheck" })),
     // windowId -1 = browser lost focus; >= 0 = focus regained / window switch.
     fireFocusChanged: (windowId) => listeners.onFocusChanged.forEach((fn) => fn(windowId)),
@@ -368,8 +398,6 @@ console.log(`smoke: background.js target modes (brand=${EXPECTED_BRAND})`);
   // f) The REAL content script vs fake DOM variants — exercises the candidate tier order
   //    and the name-cleaning (no "@", no site name, no UC… ID leakage). extractChannel is
   //    driven through a stubbed document; it returns "" when nothing usable is found.
-  const el = (href, text) => ({ getAttribute: () => href, textContent: text });
-  const CS_CODE = fs.readFileSync(path.join(path.dirname(fileURLToPath(import.meta.url)), "yt-channel.js"), "utf8");
 
   // Run the content script against a fake DOM + fake location; return extractChannel's
   // result by reading the message the script would send (cleaned channel name).
@@ -379,9 +407,13 @@ console.log(`smoke: background.js target modes (brand=${EXPECTED_BRAND})`);
       globalThis: {},
       location: { href },
       document: { documentElement: {}, querySelector: (sel) => selectors[sel] || null },
-      window: { addEventListener: () => {} },
-      MutationObserver: class { observe() {} disconnect() {} },
+      window: {
+        addEventListener: () => {},
+        history: { pushState: () => {}, replaceState: () => {} },
+      },
+      MutationObserver: class { constructor(cb) { this.cb = cb; } observe() {} disconnect() {} },
       setTimeout: () => 0, // suppress the delayed re-checks
+      setInterval: () => 0, // suppress the href poll
       clearTimeout: () => {},
       console,
     };
@@ -476,6 +508,250 @@ console.log(`smoke: background.js target modes (brand=${EXPECTED_BRAND})`);
   env.fireActivated();
   await sleep(2_900);
   check("focus: no duplicate rows across the excursion", evs().length === 3, `got ${evs().length}`);
+}
+
+// 9. yt-channel.js SPA-NAVIGATION RE-REPORT (finding 3) — YouTube navigates videos via
+//    History-API pushState (no popstate/hashchange): the script must re-report the NEW
+//    video's channel after navigation, once per page URL, and must NOT duplicate.
+{
+  const urlA = "https://www.youtube.com/watch?v=AAA";
+  const urlB = "https://www.youtube.com/watch?v=BBB";
+  const urlC = "https://www.youtube.com/watch?v=CCC";
+  const domFor = (name) => ({ "ytd-watch-metadata a[href*=\"/@\"]": el("https://www.youtube.com/@x", name) });
+  const doms = { [urlA]: domFor("First"), [urlB]: domFor("Second"), [urlC]: domFor("Third") };
+
+  const sent = [];
+  let observerCb = null;
+  let pollCb = null;
+  const ctx = {
+    globalThis: {},
+    location: { href: urlA },
+    document: {
+      documentElement: {},
+      querySelector: (sel) => (doms[ctx.location.href] || {})[sel] || null,
+    },
+    window: {
+      addEventListener: () => {},
+      history: { pushState: () => {}, replaceState: () => {} },
+    },
+    MutationObserver: class { constructor(cb) { observerCb = cb; } observe() {} disconnect() {} },
+    setTimeout: (cb) => { cb(); return 0; }, // run re-checks / observer throttle immediately
+    setInterval: (cb) => { pollCb = cb; return 0; }, // capture the ~2 s href poll
+    clearTimeout: () => {},
+    console,
+  };
+  ctx.globalThis.browser = { runtime: { sendMessage: (msg) => sent.push(msg) } };
+  vm.runInNewContext(CS_CODE, ctx);
+
+  check("nav: initial video reports its channel once (message carries url)",
+    sent.length === 1 && sent[0].channel === "First" && sent[0].url === urlA, JSON.stringify(sent));
+
+  // pushState navigation: URL changes → reportedUrl reset → the new video re-reports.
+  ctx.location.href = urlB;
+  ctx.window.history.pushState(null, "", urlB); // wrapped → checkHref detects the change
+  observerCb();                                  // SPA DOM swap → report for the new URL
+  check("nav: pushState navigation re-reports the new video's channel",
+    sent.length === 2 && sent[1].channel === "Second" && sent[1].url === urlB, JSON.stringify(sent));
+
+  // Same URL again → no duplicate report (reportedUrl blocks re-sends per exact URL).
+  observerCb();
+  check("nav: no duplicate report for the same page URL", sent.length === 2, JSON.stringify(sent));
+
+  // Safety-net poll: a navigation that bypasses the wrapper is caught by the href poll.
+  ctx.location.href = urlC;
+  pollCb(); // ~2 s poll detects the href change → onNavigate resets reportedUrl
+  observerCb();
+  check("nav: href-poll safety net re-reports when pushState is bypassed",
+    sent.length === 3 && sent[2].channel === "Third" && sent[2].url === urlC, JSON.stringify(sent));
+}
+
+// 10. DETAIL-MESSAGE GUARDS (finding 6) — a late message from an older video must not
+//     stamp the wrong channel onto a newer page.
+{
+  const allEvents = (env) => env.calls.fetch
+    .filter((c) => (c.opts?.method ?? "GET") === "POST")
+    .flatMap((c) => JSON.parse(c.opts.body).events || []);
+
+  // a) URL guard: a message carrying an OLDER video's url is ignored on the newer page.
+  const env = loadBackground();
+  await sleep(150);
+  const urlA = "https://www.youtube.com/watch?v=staleA";
+  const urlB = "https://www.youtube.com/watch?v=newB";
+  env.setTab({ id: 40, url: urlA, title: "a" });
+  env.fireActivated();
+  await sleep(250);
+  env.fireMessage("ChannelA", 40, urlA);
+  await sleep(200);
+  const evA = allEvents(env).filter((e) => e.data?.url === urlA);
+  check("guard: matching-url message stamps detail on its own page",
+    evA.length >= 1 && evA.some((e) => e.data.detail === "ChannelA"), JSON.stringify(evA.map((e) => e.data)));
+
+  // Navigate to video B, then a LATE message from video A arrives → ignored (url mismatch).
+  env.setTab({ id: 40, url: urlB, title: "b" });
+  env.fireActivated();
+  await sleep(250);
+  env.fireMessage("LateFromOldPage", 40, urlA);
+  await sleep(200);
+  check("guard: late older-url message ignored (new page stays held, unstamped)",
+    allEvents(env).filter((e) => e.data?.url === urlB).length === 0,
+    JSON.stringify(allEvents(env).map((e) => e.data)));
+  await sleep(2_900); // hold deadline: fallback read fails (no stub) → URL-only release
+  const evB = allEvents(env).filter((e) => e.data?.url === urlB);
+  check("guard: new page stays URL-only (no wrong channel stamped)",
+    evB.length === 1 && !evB[0].data.detail, JSON.stringify(evB.map((e) => e.data)));
+
+  // b) openSeq guard: a URL-LESS message received against the older open is skipped once
+  //    a newer page opens (receipt-time seq no longer matches at attach time).
+  const env2 = loadBackground();
+  await sleep(150);
+  const urlC = "https://www.youtube.com/watch?v=seqC";
+  const urlD = "https://www.youtube.com/watch?v=seqD";
+  env2.setTab({ id: 41, url: urlC, title: "c" });
+  env2.fireActivated();
+  await sleep(250);
+  env2.setTab({ id: 41, url: urlD, title: "d" });
+  env2.fireActivated();              // queues handleActiveTab (C -> D) — runs as a microtask
+  env2.fireMessage("NoUrlLate", 41);  // state is STILL C: receipt-time seq = C's openSeq
+  await sleep(400);
+  check("guard: url-less late message skipped (openSeq mismatch)",
+    allEvents(env2).filter((e) => e.data?.url === urlD).length === 0,
+    JSON.stringify(allEvents(env2).map((e) => e.data)));
+  await sleep(2_900);
+  const evD = allEvents(env2).filter((e) => e.data?.url === urlD);
+  check("guard: newer page URL-only (stale url-less message didn't stamp)",
+    evD.length === 1 && !evD[0].data.detail, JSON.stringify(evD.map((e) => e.data)));
+}
+
+// 11. RE-OPEN DETAIL RECOVERY (finding 4) — one-shot tabs.executeScript fallback read at
+//     the hold deadline recovers detail when no content-script message arrived.
+{
+  const allEvents = (env) => env.calls.fetch
+    .filter((c) => (c.opts?.method ?? "GET") === "POST")
+    .flatMap((c) => JSON.parse(c.opts.body).events || []);
+
+  // a) No message arrives; at release the fallback read stamps detail (array shape —
+  //    Chrome answers one result per frame).
+  const env = loadBackground({ executeScriptResult: ["FallbackChannel"] });
+  await sleep(150);
+  env.setTab({ id: 50, url: "https://www.youtube.com/watch?v=fb", title: "fb" });
+  env.fireActivated();
+  await sleep(250);
+  check("fallback: detail still held while pending (no message yet)",
+    allEvents(env).filter((e) => String(e.data?.url || "").includes("watch?v=fb")).length === 0,
+    JSON.stringify(allEvents(env).map((e) => e.data)));
+  await sleep(2_900); // release deadline: fallback read runs, then the event lands
+  const ev = allEvents(env).filter((e) => String(e.data?.url || "").includes("watch?v=fb"));
+  check("fallback: release-time executeScript read stamps detail",
+    ev.length === 1 && ev[0].data.detail === "FallbackChannel" && ev[0].data.detail_kind === "channel",
+    JSON.stringify(ev.map((e) => e.data)));
+  check("fallback: executeScript called exactly once (one-shot)", env.calls.executeScript.length === 1);
+
+  // b) Bare-value shape (Firefox may answer a bare value) — handled.
+  const env2 = loadBackground({ executeScriptResult: "BareFallback" });
+  await sleep(150);
+  env2.setTab({ id: 51, url: "https://www.youtube.com/watch?v=fb2", title: "fb2" });
+  env2.fireActivated();
+  await sleep(2_900);
+  const ev2 = allEvents(env2).filter((e) => String(e.data?.url || "").includes("watch?v=fb2"));
+  check("fallback: bare-value result shape handled",
+    ev2.length === 1 && ev2[0].data.detail === "BareFallback", JSON.stringify(ev2.map((e) => e.data)));
+
+  // c) Non-detail sites never trigger the fallback read.
+  const env3 = loadBackground({ executeScriptResult: ["X"] });
+  await sleep(150);
+  env3.setTab({ id: 52, url: "https://example.com/page", title: "e" });
+  env3.fireActivated();
+  await sleep(300);
+  check("fallback: no executeScript for non-detail sites", env3.calls.executeScript.length === 0);
+
+  // d) Fallback failure (rejects) → still releases URL-only (the row lands regardless).
+  const env4 = loadBackground({ executeScriptResult: undefined });
+  await sleep(150);
+  env4.setTab({ id: 53, url: "https://www.youtube.com/watch?v=fb3", title: "fb3" });
+  env4.fireActivated();
+  await sleep(2_900);
+  const ev4 = allEvents(env4).filter((e) => String(e.data?.url || "").includes("watch?v=fb3"));
+  check("fallback: failed read still releases URL-only",
+    ev4.length === 1 && !ev4[0].data.detail, JSON.stringify(ev4.map((e) => e.data)));
+
+  // e) The embedded fallback-read code itself: candidate tiers + cleaning, exercised
+  //    against fake DOMs. The template literal is extracted from background.js source
+  //    and EVALUATED (its escapes resolve), then the emitted code is run per fake DOM.
+  const m = /const YT_FALLBACK_READ_CODE = (`[\s\S]*?`);/.exec(CODE);
+  check("fallback: YT_FALLBACK_READ_CODE constant present in source", !!m);
+  let fallbackCode = null;
+  if (m) {
+    try {
+      fallbackCode = vm.runInNewContext("(" + m[1] + ")");
+    } catch (err) {
+      fallbackCode = null;
+    }
+  }
+  check("fallback: template literal evaluates to code", typeof fallbackCode === "string" && fallbackCode.length > 0);
+  if (typeof fallbackCode === "string") {
+    const runFallback = (selectors) => {
+      const ctx = { document: { querySelector: (sel) => selectors[sel] || null } };
+      try {
+        return vm.runInNewContext(fallbackCode, ctx);
+      } catch (err) {
+        return null;
+      }
+    };
+    check("fallback code: owner-anchor TEXT → name",
+      runFallback({ "ytd-watch-metadata a[href*=\"/@\"]": el("https://www.youtube.com/@LTT", "LTT") }) === "LTT");
+    check("fallback code: 'YouTube' rejected → ''",
+      runFallback({ "ytd-channel-name": el(null, " YouTube ") }) === "");
+    check("fallback code: UC… ID rejected → ''",
+      runFallback({ "ytd-channel-name": el(null, "UCX6OQ3DkcsbYNE6H8uQVVA") }) === "");
+    check("fallback code: empty DOM → ''", runFallback({}) === "");
+  }
+}
+
+// 12. DEVICE-ID RE-CHECK (finding 10) — generated ids re-align when the agent appears
+//     later (pump-failure hook + periodic alarm re-check); explicit ids untouched.
+{
+  // a) Pump-failure hook: agent down at switch (generated id persisted); agent comes up;
+  //    a failed ingest POST triggers the re-check → id aligns + persists.
+  const env = loadBackground({ health: null });
+  await sleep(150);
+  env.fireChanged({ target_mode: { newValue: "server" }, api_key: { newValue: "atk_testkey" } });
+  await sleep(200);
+  const id1 = env.store.device_id || "";
+  check("recheck: generated id while the agent is down",
+    new RegExp(`^ext-${EXPECTED_BRAND.toLowerCase()}-`).test(id1), id1);
+
+  env.st.health = "dev-agent-later"; // agent comes up
+  env.st.ingestFail = true;          // ingest POST fails → pump-failure hook
+  env.setTab({ id: 60, url: "https://example.com/x", title: "x" });
+  env.fireActivated();
+  await sleep(250);
+  check("recheck: pump-failure re-check aligns id to the agent's /health",
+    env.store.device_id === "dev-agent-later", String(env.store.device_id));
+
+  // b) Periodic alarm hook: fresh env, agent down at switch, agent appears; the 60 s
+  //    alarm's rate-limited re-check aligns it (the first alarm passes — the startup
+  //    resolve isn't a rate-limited check).
+  const env2 = loadBackground({ health: null });
+  await sleep(150);
+  env2.fireChanged({ target_mode: { newValue: "server" }, api_key: { newValue: "atk_testkey" } });
+  await sleep(200);
+  env2.st.health = "dev-agent-periodic";
+  env2.fireAlarm();
+  await sleep(250);
+  check("recheck: periodic alarm re-check aligns id when the agent appears",
+    env2.store.device_id === "dev-agent-periodic", String(env2.store.device_id));
+
+  // c) Explicit device_id is never re-checked / overwritten.
+  const env3 = loadBackground({ health: null });
+  await sleep(150);
+  env3.store.device_id = "manual-device-9";
+  env3.fireChanged({ target_mode: { newValue: "server" }, api_key: { newValue: "atk_testkey" } });
+  await sleep(150);
+  env3.st.health = "dev-agent-x";
+  env3.fireAlarm();
+  await sleep(250);
+  check("recheck: explicit device_id untouched by re-checks",
+    env3.store.device_id === "manual-device-9", String(env3.store.device_id));
 }
 
 console.log(failures === 0 ? "\nsmoke: ALL PASS" : `\nsmoke: ${failures} FAILURE(S)`);

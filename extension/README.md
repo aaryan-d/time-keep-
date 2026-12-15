@@ -39,8 +39,8 @@ unchanged. The temporary-add-on restart caveat applies identically (see the Zen 
 | File | Purpose |
 |---|---|
 | `background.js` | Shared tracking logic (WebExtension API; `browser ?? chrome`) — posts tab events to the configured target (agent or server); attaches YouTube `/watch` channel NAME supplied by the `yt-channel.js` content script (visible text only — never @handles/IDs); closes the web row when the browser window loses focus and reopens it on focus-regain |
-| `yt-channel.js` | **Content script** registered for `https://www.youtube.com/*` + `https://youtube.com/*` (run_at document_idle). Reads the channel NAME from the page DOM (robust selectors, SPA-navigation re-checks) and sends `{type:"yt-channel", channel}` to the background — replaces the old one-shot `tabs.executeScript` read that could miss the owner-area markup |
-| `popup.html` / `popup.js` / `popup.css` | Dark toolbar widget: current activity + today's top sites/apps, read from the configured target. The Current line shows the channel when present (`YouTube — <channel>`) so you can verify extraction directly |
+| `yt-channel.js` | **Content script** registered for `https://www.youtube.com/*` + `https://youtube.com/*` (run_at document_idle). Reads the channel NAME from the page DOM (robust selectors) and sends `{type:"yt-channel", channel, url}` to the background. SPA navigation is detected three ways — wrapped `history.pushState`/`replaceState`, a ~2 s `location.href` poll safety net, and a live MutationObserver — so EVERY video re-reports once per page URL (fixes the old bug where the channel was lost on the second+ video) |
+| `popup.html` / `popup.js` / `popup.css` | Dark toolbar widget: current activity + today's top sites/apps, read from the configured target. The Current line shows the channel when present (`YouTube — <channel>`); Today bars also render `name — detail` when a `by_site` row carries detail — so you can verify extraction directly |
 | `manifest.firefox.json` | Librewolf **and Zen** manifest (MV3, `background.scripts`, gecko id `time-usage-tracker@local.dev`, `content_scripts` for yt-channel.js) |
 | `manifest.chrome.json` | Opera/Chromium manifest (MV3, `service_worker`, `content_scripts` for yt-channel.js) |
 | `build-extension.ps1` | Produces loadable `firefox\` and `chrome\` folders |
@@ -87,16 +87,20 @@ agent's browser-app rows (device A) and the extension's web rows (device B) sit 
 neither cancels the other, and **browser time double-counts** for the overlap.
 
 **How alignment is achieved (automatic):** when the extension switches into server mode it reads the
-local agent's `GET http://127.0.0.1:<agent_port>/health` **once** (3 s timeout, best-effort) and reuses
-the agent's `device_id` — so both sources land under ONE device id and the server's cancel-out dedupes
-them. Resolution order:
+local agent's `GET http://127.0.0.1:<agent_port>/health` (3 s timeout, best-effort) and reuses the
+agent's `device_id` — so both sources land under ONE device id and the server's cancel-out dedupes
+them. Generated ids are then re-checked periodically (every few minutes via the 60 s alarm, and on
+any ingest pump failure), so alignment also happens when the agent wasn't up at startup/mode-switch.
+Resolution order:
 
-1. An explicit `device_id` in `storage.local` always wins (never overwritten). Copy the agent's id from
-   its `/health`, the §17 status page, or the server's `/api/v2/devices` if you prefer setting it by hand.
-2. Otherwise the agent's `/health` is read once at startup / mode-switch; its id is reused + persisted.
+1. An explicit `device_id` in `storage.local` always wins (never overwritten, never re-checked). Copy
+   the agent's id from its `/health`, the §17 status page, or the server's `/api/v2/devices` if you
+   prefer setting it by hand.
+2. Otherwise the agent's `/health` is read at startup / mode-switch; its id is reused + persisted.
 3. With no agent reachable, a stable generated id `ext-<brand>-<random hex>` (e.g.
    `ext-librewolf-1a2b3c4d5e6f7a8b`) is persisted. A previously GENERATED id is re-checked against
-   `/health` on later startups, so alignment happens automatically as soon as an agent appears.
+   `/health` every few minutes and on pump failure, so alignment happens automatically as soon as an
+   agent appears — no restart or reload needed.
 
 If the ids ever mismatch (agent down at switch time, agent reinstalled with a new id), browser time
 double-counts for the overlap until you align: set `device_id` to the agent's current id (step 1) or
@@ -221,24 +225,32 @@ node extension\smoke-test.mjs   # stubbed-runtime target-mode + channel-extracti
 - **Channel on `/watch` pages via a CONTENT SCRIPT:** a `youtube.com/watch?v=…` URL carries no channel
   handle, so URL enrichment yields site-only there. The `yt-channel.js` content script (registered in
   BOTH manifests for `https://www.youtube.com/*` + `https://youtube.com/*`, run_at document_idle) closes
-  that gap: it reads the channel NAME from the page DOM and sends `{type:"yt-channel", channel}` to the
-  background, which stamps `data.detail` + `data.detail_kind:"channel"` on the CURRENT open event for
+  that gap: it reads the channel NAME from the page DOM and sends `{type:"yt-channel", channel, url}` to
+  the background, which stamps `data.detail` + `data.detail_kind:"channel"` on the CURRENT open event for
   that tab — server enrichment passes supplied detail through untouched. **Why a content script:** YouTube
   is an SPA, so the old one-shot `tabs.executeScript` read could run before the owner-area markup existed
-  and return nothing (the row stayed site-only "YouTube"). The content script lives in the page, listens
-  for SPA navigation (`popstate`/`hashchange` + a short-lived `MutationObserver`) and re-checks on a couple
-  of delays, so it lands on real YouTube reliably. Candidates are collected in priority order and prefer
-  the VISIBLE channel NAME text over href handles: owner-area anchor text (`ytd-watch-metadata` / `#owner`)
-  → `a[href*="/channel/"]` text → any `a[href*="/@"]` text (leading "@" stripped) → `#channel-name` /
-  `ytd-channel-name` / `.channel-name` → `#owner-channel-name`; the @handle from an anchor's href is only a
-  last resort when no visible text exists. Candidates that are empty, `"YouTube"`, or a legacy `UC…`
-  channel ID are rejected, so the stamped value is always a clean NAME (e.g. `"vlogbrothers"` — never
-  `"@vlogbrothers"` or `"UCh…"`). The background holds the page's FIRST event until detail arrives or a
-  2.5 s deadline passes, so all events of the page carry identical data and merge-on-ingest folds them
-  into ONE row — no duplicate/overlapping rows; every failure (no message, empty read) falls back to
-  URL-only. A second channel message for the same page is ignored (the first clean value wins).
-  reddit/x/twitch need no DOM read: their URLs already parse to subreddit/account/channel (the mechanism
-  is table-driven in `background.js` if another host ever needs it).
+  and return nothing (the row stayed site-only "YouTube"). **SPA navigation (the big fix):** YouTube
+  switches videos via History-API `pushState`/`replaceState` — no `popstate`/`hashchange` fires — so the
+  script detects navigation three ways: the history methods are WRAPPED (immediate detection), a ~2 s
+  `location.href` poll is a safety net for navigations that bypass the wrapper, and a LIVE MutationObserver
+  (no longer disconnects after reporting; throttled) catches late DOM fills. `reportedUrl` resets on every
+  URL change, so EVERY video re-reports once per page URL — previously the channel was lost on the second+
+  video. Candidates are collected in priority order and prefer the VISIBLE channel NAME text over href
+  handles: owner-area anchor text (`ytd-watch-metadata` / `#owner`) → `a[href*="/channel/"]` text → any
+  `a[href*="/@"]` text (leading "@" stripped) → `#channel-name` / `ytd-channel-name` / `.channel-name` →
+  `#owner-channel-name`; the @handle from an anchor's href is only a last resort when no visible text
+  exists. Candidates that are empty, `"YouTube"`, or a legacy `UC…` channel ID are rejected, so the
+  stamped value is always a clean NAME (e.g. `"vlogbrothers"` — never `"@vlogbrothers"` or `"UCh…"`).
+  The background holds the page's FIRST event until detail arrives or a 2.5 s deadline passes, so all
+  events of the page carry identical data and merge-on-ingest folds them into ONE row — no
+  duplicate/overlapping rows. Attach is GUARDED so a late message from an older video can't stamp the
+  wrong channel onto a newer page: the message's `url` must match the open page (openSeq-at-receipt is
+  the fallback when the url is absent); a second message for the same page is ignored (first clean
+  value wins). At the deadline a one-shot `tabs.executeScript` fallback read re-reads the DOM, which
+  recovers detail on RE-OPENS (focus-regain / title-change / worker-restart) where the content script
+  won't re-report for an already-reported URL. Every failure (no message, empty read, failed fallback)
+  falls back to URL-only. reddit/x/twitch need no DOM read: their URLs already parse to
+  subreddit/account/channel (the mechanism is table-driven in `background.js` if another host ever needs it).
 - **Focus-based resume (leave/return precision):** `tabs.onActivated` only fires for tab changes
   INSIDE browser windows — switching to a desktop app and back can fire nothing, which would leave the
   web row heartbeating across the excursion and never resuming. The background also listens on
@@ -261,7 +273,9 @@ node extension\smoke-test.mjs   # stubbed-runtime target-mode + channel-extracti
   (e.g. "YouTube — vlogbrothers") — so you can verify the content-script extraction directly in the
   popup. The server's `/api/v2/current` exposes `detail`; the agent's `/api/v1/current` does not yet, so
   in agent mode the popup shows site-only "YouTube" and the channel shows once the event has reached the
-  server (top-sites) — the extension still stamps it on the event either way.
+  server (top-sites) — the extension still stamps it on the event either way. **Today bars** render
+  `name — detail` (e.g. "YouTube — vlogbrothers") when a `by_site` row carries detail — both the agent's
+  and the server's summaries expose `detail` on by_site rows.
 
 ---
 
@@ -369,6 +383,11 @@ Channel name + focus-resume checks (run in EVERY browser):
    moment of leaving (exact duration) and the agent's app row takes over; return to the browser → the
    video row RESTARTS as a fresh row. No time is counted for the excursion on either side, and no
    duplicate/overlapping rows appear across the excursion.
+3. **SPA-navigation re-report:** play one video, then click ANOTHER video in the same tab (YouTube navigates
+   via the History API — no page reload) → the second video's row ALSO shows **"YouTube — <channel>"** within
+   seconds (the content script re-reports on every navigation). The first video's channel must NOT be stamped
+   onto the second video, and neither row should be duplicated. The popup's Today bars show the channel
+   suffix (`YouTube — <channel>`) once the rows reach the target.
 
 If step 4 fails in agent mode while steps 1–3 pass, the agent→server relay is the suspect (check
 `agent.toml` host/port/key and `server_reachable`), not the extension. If steps 2–3 fail, check the
