@@ -30,14 +30,19 @@ getrandom = "0.2"
 windows-sys = { version = "0.59", features = [
     "Win32_Foundation",                 # BOOL, CloseHandle, HWND, HANDLE, FILETIME, WPARAM/LPARAM/LRESULT
     "Win32_UI_Accessibility",           # SetWinEventHook / UnhookWinEvent (E1 event-driven capture)
-    "Win32_UI_WindowsAndMessaging",     # GetMessage pump, WinEvent constants, WM_POWERBROADCAST, hidden window
+    "Win32_UI_WindowsAndMessaging",     # GetMessage pump, WinEvent constants, WM_POWERBROADCAST, hidden window, tray menu
+    "Win32_UI_Shell",                   # Shell_NotifyIconW / NOTIFYICONDATAW (system tray icon)
     "Win32_UI_Input_KeyboardAndMouse",  # GetLastInputInfo / LASTINPUTINFO
-    "Win32_System_Threading",           # OpenProcess, QueryFullProcessImageNameW, GetProcessTimes, CreateEventW/SetEvent
+    "Win32_System_Threading",           # OpenProcess, QueryFullProcessImageNameW, GetProcessTimes, CreateEventW/SetEvent, GetCurrentThreadId/PostThreadMessageW
     "Win32_System_SystemInformation",   # GetTickCount64, GetLocalTime (local-tz offset)
     "Win32_System_Time",                # GetDynamicTimeZoneInformation → timezone key name
     "Win32_System_WindowsProgramming",  # GetComputerNameW (hostname)
     "Win32_System_ProcessStatus",       # GetProcessMemoryInfo → /health rss_kb (E4)
     "Win32_System_RemoteDesktop",       # WTS session lock/unlock notifications (E2)
+    "Win32_System_Console",             # GetConsoleWindow/SetStdHandle — headless stdio silencing (§17.5)
+    "Win32_System_LibraryLoader",       # GetModuleHandleW (tray window class instance)
+    "Win32_Storage_FileSystem",         # CreateFileW("NUL") for the headless stdio silencer
+    "Win32_System_Registry",            # HKCU Run autostart registration/removal (§17.5)
     "Win32_Security",                   # CreateEventW's SECURITY_ATTRIBUTES parameter (shutdown event)
     "Win32_Graphics_Gdi",               # WNDCLASSW's HBRUSH field type (hidden window class)
 ] }

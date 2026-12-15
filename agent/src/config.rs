@@ -171,6 +171,10 @@ pub struct Args {
     pub local_port: Option<u16>,
     pub data_dir: Option<PathBuf>,
     pub idle_threshold: Option<u64>,
+    /// Register HKCU Run autostart and exit (§17.5).
+    pub register_autostart: bool,
+    /// Remove the HKCU Run autostart entry and exit (§17.5).
+    pub remove_autostart: bool,
 }
 
 pub fn usage() -> &'static str {
@@ -181,6 +185,8 @@ pub fn usage() -> &'static str {
      --local-port <port>        local agent HTTP port (default 5600)\n\
      --data-dir <dir>           SQLite data directory (default <config dir>/db → agent.db)\n\
      --idle-threshold <secs>    idle threshold in seconds, 60-600 (default 180)\n\
+     --register-autostart       register this exe to start at login (HKCU Run), then exit\n\
+     --remove-autostart         remove the login autostart entry, then exit\n\
      -h, --help                 show this help\n\
      \n\
      Config file: agent.toml is searched in the CWD, next to the executable,\n\
@@ -208,6 +214,8 @@ pub fn parse_args() -> Result<Args, String> {
                 let v = next_value(&raw, &mut i, "--idle-threshold")?;
                 args.idle_threshold = Some(v.parse::<u64>().map_err(|_| format!("--idle-threshold must be a number, got '{v}'"))?);
             }
+            "--register-autostart" => args.register_autostart = true,
+            "--remove-autostart" => args.remove_autostart = true,
             "-h" | "--help" => {
                 println!("{}", usage());
                 std::process::exit(0);
@@ -333,6 +341,10 @@ pub struct RuntimeFlags {
     /// thread on WM_POWERBROADCAST / WTS lock). Watchers suspend their timers
     /// and emit nothing while set, so lock/sleep time is never misattributed.
     session_suspended: AtomicBool,
+    /// Sticky LOCAL pause toggled from the system tray (§17): survives the
+    /// server pause poller until the user resumes here. A server-side pause
+    /// still wins over a local resume (the poller re-asserts it).
+    user_paused: AtomicBool,
 }
 
 impl RuntimeFlags {
@@ -340,12 +352,23 @@ impl RuntimeFlags {
         Self::default()
     }
 
+    /// Effective pause = server-driven pause OR the sticky local tray pause.
     pub fn paused(&self) -> bool {
-        self.paused.load(Ordering::Relaxed)
+        self.paused.load(Ordering::Relaxed) || self.user_paused.load(Ordering::Relaxed)
     }
 
+    /// Server-driven pause flag (written by the relay + pause poller).
     pub fn set_paused(&self, paused: bool) {
         self.paused.store(paused, Ordering::Relaxed);
+    }
+
+    /// Local tray pause toggle (sticky across server polls until resumed here).
+    pub fn user_paused(&self) -> bool {
+        self.user_paused.load(Ordering::Relaxed)
+    }
+
+    pub fn set_user_paused(&self, paused: bool) {
+        self.user_paused.store(paused, Ordering::Relaxed);
     }
 
     pub fn server_reachable(&self) -> bool {
@@ -446,6 +469,23 @@ mod tests {
         assert!(rt.paused());
         assert!(rt.server_reachable());
         assert!(rt.session_suspended());
+    }
+
+    #[test]
+    fn user_pause_is_sticky_and_or_combined() {
+        let rt = RuntimeFlags::new();
+        // Local tray pause alone pauses capture.
+        rt.set_user_paused(true);
+        assert!(rt.user_paused());
+        assert!(rt.paused());
+        // Server says resumed — the local pause still holds (poller won't clear it).
+        rt.set_paused(false);
+        assert!(rt.paused());
+        // Resuming locally hands control back to the server flag.
+        rt.set_user_paused(false);
+        assert!(!rt.paused());
+        rt.set_paused(true);
+        assert!(rt.paused());
     }
 
     #[test]

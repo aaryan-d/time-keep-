@@ -51,6 +51,9 @@ pub struct SetupState {
     /// Pings the relay once so a freshly saved key flushes immediately
     /// ("Setup saved — tracking started", §17.2). None in unit tests.
     pub notify: Option<mpsc::Sender<()>>,
+    /// Register HKCU Run autostart on save (§17.5). False in unit tests so they
+    /// never touch the real registry; true in the running agent.
+    pub autostart: bool,
 }
 
 impl SetupState {
@@ -62,6 +65,7 @@ impl SetupState {
             limiter: RateLimiter::new(SETUP_RATE_LIMIT, SETUP_RATE_WINDOW),
             config_path,
             notify: None,
+            autostart: false,
         }
     }
 }

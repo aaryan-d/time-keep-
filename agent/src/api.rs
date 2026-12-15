@@ -26,6 +26,7 @@ use tower_http::cors::CorsLayer;
 
 use crate::config::{Config, RuntimeFlags};
 use crate::db::{Db, EventRow, RawEvent};
+use crate::extension;
 use crate::idle_clip::{build_idle_intervals, clip_to_active};
 use crate::metrics;
 use crate::names;
@@ -210,6 +211,16 @@ async fn setup_submit(State(state): State<AppState>, Form(form): Form<HashMap<St
             }
             let _ = state.db.set_meta("setup_ts_ms", &win32::now_ms().to_string()).await;
 
+            // Autostart at boot (§17.5): idempotent HKCU Run-key registration
+            // pointing at this exe (hidden start — windows subsystem). Non-fatal;
+            // disabled in unit tests so they never touch the real registry.
+            if state.setup.autostart {
+                match crate::autostart::register() {
+                    Ok(()) => println!("[setup] autostart registered (HKCU Run: {})", crate::autostart::VALUE_NAME),
+                    Err(e) => eprintln!("[setup] autostart registration failed (non-fatal): {e}"),
+                }
+            }
+
             // In-process apply (§17.2 "Arc swap") + wake the relay so the saved
             // key starts forwarding immediately ("tracking started").
             state.setup.shared_cfg.swap(new_cfg);
@@ -271,6 +282,9 @@ async fn health(State(state): State<AppState>) -> Json<Value> {
         "rss_kb": win32::working_set_kb(),
         "cpu_ms_last_min": metrics::last_cpu_ms(),
         "wakeups_last_min": metrics::last_wakeups(),
+        // §18: browser extension currently posting web events (drives the
+        // window-watcher cancel-out; also useful for live verification).
+        "extension_active": extension::extension_active(),
     }))
 }
 
@@ -334,7 +348,15 @@ async fn ingest_events(State(state): State<AppState>, Path(id): Path<String>, Js
     }
 
     match state.sink.emit_batch(&id, raw_events).await {
-        Ok((inserted, merged)) => Json(json!({ "inserted": inserted, "merged": merged })).into_response(),
+        Ok((inserted, merged)) => {
+            // Extension cancel-out (§18): a successful web-bucket ingest stamps
+            // the extension as ACTIVE — the window watcher then skips generic
+            // browser app rows while it stays fresh (see watchers/window.rs).
+            if id == BUCKET_WEB {
+                extension::note_web_event();
+            }
+            Json(json!({ "inserted": inserted, "merged": merged })).into_response()
+        }
         Err(e) => err500(&e),
     }
 }
@@ -866,6 +888,34 @@ mod tests {
         assert_eq!(cur["site"].as_str(), Some("GitHub"));
 
         drop(app); // router holds a Db clone — drop before joining the writer
+        drop(state);
+        let _ = handle.join();
+        cleanup(&path);
+    }
+
+    #[tokio::test]
+    async fn web_ingest_marks_extension_active_and_health_reports_it() {
+        let (state, handle, path) = test_state("extactive");
+        // NOTE: LAST_WEB_EVENT_MS is process-global and other tests may ingest
+        // web events concurrently — we only assert the POSITIVE outcome here
+        // (our own POST stamps "now", which no concurrent test can undo).
+        let app = router(state.clone());
+        let now = win32::now_ms();
+        let req = post_events_req(
+            BUCKET_WEB,
+            json!({ "events": [{ "timestamp_ms": now, "duration_ms": 0, "data": { "url": "https://example.com/", "title": "x" } }] }),
+        );
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), 200);
+
+        // The successful web ingest stamped the extension ACTIVE (§18 cancel-out).
+        assert!(crate::extension::extension_active());
+
+        // /health exposes it (status page + live verification hook).
+        let h = body_json(app.clone().oneshot(get_req("/health")).await.unwrap()).await;
+        assert_eq!(h["extension_active"].as_bool(), Some(true));
+
+        drop(app);
         drop(state);
         let _ = handle.join();
         cleanup(&path);

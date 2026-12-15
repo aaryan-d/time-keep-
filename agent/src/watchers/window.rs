@@ -31,6 +31,7 @@ use tokio::time::{interval, MissedTickBehavior};
 
 use crate::config::{Config, RuntimeFlags};
 use crate::db::RawEvent;
+use crate::extension;
 use crate::metrics;
 use crate::names;
 use crate::relay::Sink;
@@ -194,7 +195,7 @@ async fn polling_loop(sink: Sink, runtime: Arc<RuntimeFlags>, shutdown: Arc<Atom
         }
         // The fallback path keeps v1's inline reads (degraded mode only).
         let read = read_foreground(&mut cache);
-        apply_read(&sink, read, &mut current);
+        apply_read(&sink, read, &mut current, extension::extension_active());
     }
 
     if let Some(state) = current.take() {
@@ -259,7 +260,7 @@ async fn evaluate(
     .await;
 
     match read {
-        Ok(read) => apply_read(sink, read, current),
+        Ok(read) => apply_read(sink, read, current, extension::extension_active()),
         Err(_) => {} // runtime shutting down — nothing to do
     }
 }
@@ -267,7 +268,14 @@ async fn evaluate(
 /// Emit decision for one foreground read: unchanged → emit nothing (the open
 /// segment's elapsed time is derived read-side); changed → close the old segment
 /// with its exact duration and open the new one.
-fn apply_read(sink: &Sink, read: ForegroundRead, current: &mut Option<CurrentState>) {
+///
+/// `ext_active` = the browser extension posted web events recently (§18). When
+/// true and the foreground app is a known browser, the window app event is
+/// SKIPPED (cancel-out): browser time belongs to the extension's website
+/// entries, not a generic "Chrome"/"Firefox" app row. The open segment is still
+/// closed so prior app time ends precisely; when the extension goes quiet, the
+/// next safety poll re-emits the browser normally.
+fn apply_read(sink: &Sink, read: ForegroundRead, current: &mut Option<CurrentState>, ext_active: bool) {
     let snapshot = match read {
         ForegroundRead::NoActivity => {
             if let Some(state) = current.take() {
@@ -277,6 +285,13 @@ fn apply_read(sink: &Sink, read: ForegroundRead, current: &mut Option<CurrentSta
         }
         ForegroundRead::State(s) => s,
     };
+
+    if should_cancel_out(&snapshot.exe, ext_active) {
+        if let Some(prev) = current.take() {
+            close_segment(sink, &prev);
+        }
+        return; // browser time is attributed to the extension's web events
+    }
 
     let now = win32::now_ms();
     match current.as_ref() {
@@ -344,6 +359,13 @@ fn read_foreground(cache: &mut ExeCache) -> ForegroundRead {
         title,
         exe: exe_base,
     })
+}
+
+/// Cancel-out decision (§18): skip the window app event only when the browser
+/// extension is ACTIVE and the foreground exe is a known browser. Pure function
+/// (testable without Win32 or the global stamp).
+fn should_cancel_out(exe: &str, ext_active: bool) -> bool {
+    ext_active && names::is_browser_exe(exe)
 }
 
 /// Open a new segment (duration 0 — the read side derives elapsed time).
@@ -498,7 +520,7 @@ mod tests {
         let sink = Sink::new(db.clone(), notify_tx);
 
         let mut current: Option<CurrentState> = None;
-        apply_read(&sink, snapshot("Chrome", "t1", "chrome.exe"), &mut current);
+        apply_read(&sink, snapshot("Chrome", "t1", "chrome.exe"), &mut current, false);
         db.sync().await.unwrap();
         let last = db.last_event(BUCKET_ID).unwrap().expect("open segment emitted");
         assert_eq!(last.duration_ms, 0); // open segment starts at duration 0
@@ -506,13 +528,13 @@ mod tests {
 
         // Same state → nothing new emitted (state-change-only).
         tokio::time::sleep(Duration::from_millis(20)).await;
-        apply_read(&sink, snapshot("Chrome", "t1", "chrome.exe"), &mut current);
+        apply_read(&sink, snapshot("Chrome", "t1", "chrome.exe"), &mut current, false);
         db.sync().await.unwrap();
         assert_eq!(db.all_events_in_range(0, i64::MAX).unwrap().len(), 1);
 
         // Different state → old segment closed with exact duration, new one open.
         tokio::time::sleep(Duration::from_millis(30)).await;
-        apply_read(&sink, snapshot("Firefox", "t2", "firefox.exe"), &mut current);
+        apply_read(&sink, snapshot("Firefox", "t2", "firefox.exe"), &mut current, false);
         db.sync().await.unwrap();
 
         let rows = db.all_events_in_range(0, i64::MAX).unwrap();
@@ -538,5 +560,121 @@ mod tests {
             title: title.to_string(),
             exe: exe.to_string(),
         })
+    }
+
+    // -----------------------------------------------------------------------
+    // §18 browser cancel-out (extension directs browser time)
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn cancel_out_only_when_browser_and_extension_active() {
+        // Browser + extension active → cancel out.
+        assert!(should_cancel_out("chrome.exe", true));
+        assert!(should_cancel_out("msedge.exe", true));
+        assert!(should_cancel_out(r"C:\Program Files\Mozilla Firefox\firefox.exe", true));
+        assert!(should_cancel_out("zen.exe", true));
+        // Browser + extension NOT active → emit the browser app normally.
+        assert!(!should_cancel_out("chrome.exe", false));
+        assert!(!should_cancel_out("firefox.exe", false));
+        // Non-browser apps are never cancelled out, even with the extension live.
+        assert!(!should_cancel_out("code.exe", true));
+        assert!(!should_cancel_out("taskmgr.exe", true));
+    }
+
+    #[tokio::test]
+    async fn browser_foreground_is_skipped_when_extension_active() {
+        // Extension ACTIVE + Chrome foreground → NO window app event is emitted.
+        let path = std::env::temp_dir().join(format!(
+            "activity-timer-agent-window-cancel-{}-{}.db",
+            std::process::id(),
+            COUNTER.fetch_add(1, AtomicOrdering::Relaxed)
+        ));
+        let _ = std::fs::remove_file(&path);
+        let (db, handle) = Db::open(&path).expect("open test db");
+        let (notify_tx, notify_rx) = tokio::sync::mpsc::channel(1);
+        drop(notify_rx);
+        let sink = Sink::new(db.clone(), notify_tx);
+
+        let mut current: Option<CurrentState> = None;
+        apply_read(&sink, snapshot("Chrome", "GitHub", "chrome.exe"), &mut current, true);
+        db.sync().await.unwrap();
+        assert!(db.last_event(BUCKET_ID).unwrap().is_none(), "cancelled-out browser must not emit");
+        assert!(current.is_none());
+
+        drop(sink);
+        drop(db);
+        let _ = handle.join();
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(format!("{}-wal", path.display()));
+        let _ = std::fs::remove_file(format!("{}-shm", path.display()));
+    }
+
+    #[tokio::test]
+    async fn browser_foreground_is_tracked_when_extension_inactive() {
+        // Extension NOT active + Chrome foreground → the browser app row IS emitted.
+        let path = std::env::temp_dir().join(format!(
+            "activity-timer-agent-window-nocancel-{}-{}.db",
+            std::process::id(),
+            COUNTER.fetch_add(1, AtomicOrdering::Relaxed)
+        ));
+        let _ = std::fs::remove_file(&path);
+        let (db, handle) = Db::open(&path).expect("open test db");
+        let (notify_tx, notify_rx) = tokio::sync::mpsc::channel(1);
+        drop(notify_rx);
+        let sink = Sink::new(db.clone(), notify_tx);
+
+        let mut current: Option<CurrentState> = None;
+        apply_read(&sink, snapshot("Chrome", "GitHub", "chrome.exe"), &mut current, false);
+        db.sync().await.unwrap();
+        let last = db.last_event(BUCKET_ID).unwrap().expect("browser app event emitted");
+        assert_eq!(last.data.get("app").and_then(Value::as_str), Some("Chrome"));
+
+        drop(sink);
+        drop(db);
+        let _ = handle.join();
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(format!("{}-wal", path.display()));
+        let _ = std::fs::remove_file(format!("{}-shm", path.display()));
+    }
+
+    #[tokio::test]
+    async fn cancel_out_closes_the_previous_app_segment() {
+        // App → browser (extension active): the app segment closes precisely and
+        // no browser row opens; switching back to another app reopens normally.
+        let path = std::env::temp_dir().join(format!(
+            "activity-timer-agent-window-cancelclose-{}-{}.db",
+            std::process::id(),
+            COUNTER.fetch_add(1, AtomicOrdering::Relaxed)
+        ));
+        let _ = std::fs::remove_file(&path);
+        let (db, handle) = Db::open(&path).expect("open test db");
+        let (notify_tx, notify_rx) = tokio::sync::mpsc::channel(1);
+        drop(notify_rx);
+        let sink = Sink::new(db.clone(), notify_tx);
+
+        let mut current: Option<CurrentState> = None;
+        apply_read(&sink, snapshot("Word", "doc", "winword.exe"), &mut current, false);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        apply_read(&sink, snapshot("Chrome", "GitHub", "chrome.exe"), &mut current, true); // cancelled out
+        db.sync().await.unwrap();
+
+        let rows = db.all_events_in_range(0, i64::MAX).unwrap();
+        assert_eq!(rows.len(), 1, "only the Word segment exists — no browser row");
+        let word = &rows[0];
+        assert_eq!(word.data.get("app").and_then(Value::as_str), Some("Word"));
+        assert!(word.duration_ms >= 20, "Word segment closed with its exact duration");
+
+        // Back to a non-browser app → new segment opens.
+        apply_read(&sink, snapshot("Excel", "sheet", "excel.exe"), &mut current, true);
+        db.sync().await.unwrap();
+        let rows = db.all_events_in_range(0, i64::MAX).unwrap();
+        assert_eq!(rows.len(), 2);
+
+        drop(sink);
+        drop(db);
+        let _ = handle.join();
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(format!("{}-wal", path.display()));
+        let _ = std::fs::remove_file(format!("{}-shm", path.display()));
     }
 }

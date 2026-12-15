@@ -39,8 +39,29 @@ fn exe_map() -> &'static HashMap<&'static str, &'static str> {
             ("devenv.exe", "Visual Studio"),
             ("acrord32.exe", "Adobe Acrobat"),
             ("chromeproxy.exe", "Chrome"),
+            ("taskmgr.exe", "Task Manager"),
         ])
     })
+}
+
+/// Exes treated as BROWSERS for the extension cancel-out (plan §18): when the
+/// browser extension is actively posting web events, foreground time in these
+/// apps is attributed to the extension's website entries instead of a generic
+/// browser app row (`watchers/window.rs`). Case-insensitive basename match.
+const BROWSER_EXES: &[&str] = &[
+    "chrome.exe",
+    "msedge.exe",
+    "firefox.exe",
+    "librewolf.exe",
+    "opera.exe",
+    "brave.exe",
+    "zen.exe", // Zen browser (Gecko-based, §16.7)
+];
+
+/// True when the exe basename is one of the known browsers.
+pub fn is_browser_exe(exe: &str) -> bool {
+    let base = exe_rsplit_basename(exe).to_ascii_lowercase();
+    BROWSER_EXES.contains(&base.as_str())
 }
 
 fn domain_map() -> &'static HashMap<&'static str, &'static str> {
@@ -171,6 +192,26 @@ mod tests {
         assert_eq!(app_from_exe("foobar.exe"), "Foobar");
         assert_eq!(app_from_exe(r"C:\Games\Some Game\somegame.exe"), "Somegame");
         assert_eq!(app_from_exe("noext"), "Noext");
+    }
+
+    #[test]
+    fn task_manager_maps_to_friendly_name() {
+        assert_eq!(app_from_exe("taskmgr.exe"), "Task Manager");
+        assert_eq!(app_from_exe("TASKMGR.EXE"), "Task Manager");
+        assert_eq!(app_from_exe(r"C:\Windows\System32\TaskMgr.exe"), "Task Manager");
+    }
+
+    #[test]
+    fn browser_exes_are_recognized_case_insensitively() {
+        for exe in ["chrome.exe", "msedge.exe", "firefox.exe", "librewolf.exe", "opera.exe", "brave.exe", "zen.exe"] {
+            assert!(is_browser_exe(exe), "{exe} should be a known browser");
+        }
+        assert!(is_browser_exe("CHROME.EXE"));
+        assert!(is_browser_exe(r"C:\Program Files\Mozilla Firefox\firefox.exe"));
+        // Non-browsers stay false (taskmgr is a system tool, not a browser).
+        assert!(!is_browser_exe("taskmgr.exe"));
+        assert!(!is_browser_exe("code.exe"));
+        assert!(!is_browser_exe("chrome_proxy.exe"));
     }
 
     #[test]

@@ -7,8 +7,12 @@
 //! extensions already speak on 127.0.0.1, and honors server-side pause.
 
 pub mod api;
+/// HKCU Run-key autostart registration (§17.5) — idempotent, per-user.
+pub mod autostart;
 pub mod config;
 pub mod db;
+/// Browser-extension activity stamp — drives the window-watcher cancel-out (§18).
+pub mod extension;
 pub mod http_client;
 /// Idle-aware active-time accounting (mirrored in `server/src/idle_clip.rs`).
 pub mod idle_clip;
@@ -18,6 +22,8 @@ pub mod names;
 pub mod relay;
 /// First-run setup website + status page (plan §17).
 pub mod setup;
+/// System-tray icon via raw Shell_NotifyIcon FFI (§17).
+pub mod tray;
 pub mod watchers;
 pub mod win32;
 

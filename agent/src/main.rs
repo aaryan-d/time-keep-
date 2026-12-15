@@ -5,6 +5,10 @@
 //! the main server (offline-safe, exponential backoff), serves the v1-shaped
 //! endpoints extensions already speak on 127.0.0.1, and honors server-side pause.
 
+// §17.5: GUI subsystem — double-clicking / autostarting the exe must NOT open a
+// console window; it runs hidden in the background (tray icon is the UI).
+#![windows_subsystem = "windows"]
+
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -14,11 +18,13 @@ use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
 use activity_timer_agent::api;
+use activity_timer_agent::autostart;
 use activity_timer_agent::config::{self, RuntimeFlags, SharedConfig};
 use activity_timer_agent::db::Db;
 use activity_timer_agent::metrics;
 use activity_timer_agent::relay::{self, Sink};
 use activity_timer_agent::setup;
+use activity_timer_agent::tray;
 use activity_timer_agent::watchers;
 use activity_timer_agent::win32;
 
@@ -26,8 +32,35 @@ use activity_timer_agent::win32;
 const CACHE_RING_DAYS: i64 = 7;
 const DAY_MS: i64 = 86_400_000;
 
+/// GUI subsystem (§17.5): when launched WITHOUT a console (double-click /
+/// autostart), the stdio handles are invalid and `println!`/`eprintln!` would
+/// panic on write failure. Point both at NUL so logging becomes a silent no-op.
+/// When launched from a terminal, the console is inherited — output stays visible.
+fn silence_stdio_without_console() {
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Storage::FileSystem::{CreateFileW, FILE_ATTRIBUTE_NORMAL, OPEN_EXISTING};
+    use windows_sys::Win32::System::Console::{GetConsoleWindow, SetStdHandle, STD_ERROR_HANDLE, STD_OUTPUT_HANDLE};
+
+    unsafe {
+        if GetConsoleWindow() != std::ptr::null_mut() {
+            return; // console attached (terminal launch) — keep normal output
+        }
+        let name: Vec<u16> = "NUL\0".encode_utf16().collect();
+        const GENERIC_WRITE: u32 = 0x4000_0000;
+        let nul = CreateFileW(name.as_ptr(), GENERIC_WRITE, 0, std::ptr::null(), OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, std::ptr::null_mut());
+        if nul == INVALID_HANDLE_VALUE {
+            return; // best-effort: headless logging stays broken but the agent runs
+        }
+        SetStdHandle(STD_OUTPUT_HANDLE, nul);
+        SetStdHandle(STD_ERROR_HANDLE, nul);
+        CloseHandle(nul); // the std-handle table keeps its own reference
+    }
+}
+
 #[tokio::main(worker_threads = 2)]
 async fn main() {
+    silence_stdio_without_console();
+
     let args = match config::parse_args() {
         Ok(a) => a,
         Err(e) => {
@@ -35,6 +68,33 @@ async fn main() {
             std::process::exit(2);
         }
     };
+
+    // §17.5 autostart management: idempotent HKCU Run registration / removal,
+    // then exit (no agent run). Also invoked automatically on a successful
+    // setup-page save (api.rs → SetupState.autostart).
+    if args.register_autostart {
+        match autostart::register() {
+            Ok(()) => {
+                println!("autostart registered: HKCU\\{} → {}", autostart::RUN_SUBKEY, autostart::VALUE_NAME);
+                std::process::exit(0);
+            }
+            Err(e) => {
+                eprintln!("autostart registration failed: {e}");
+                std::process::exit(1);
+            }
+        }
+    }
+    if args.remove_autostart {
+        match autostart::remove() {
+            Ok(true) => println!("autostart removed (HKCU\\{} → {})", autostart::RUN_SUBKEY, autostart::VALUE_NAME),
+            Ok(false) => println!("autostart was not registered — nothing to remove"),
+            Err(e) => {
+                eprintln!("autostart removal failed: {e}");
+                std::process::exit(1);
+            }
+        }
+        std::process::exit(0);
+    }
 
     let (cfg, config_dir) = config::resolve(&args);
 
@@ -131,7 +191,14 @@ async fn main() {
         limiter: setup::RateLimiter::new(setup::SETUP_RATE_LIMIT, setup::SETUP_RATE_WINDOW),
         config_path: setup::agent_toml_path(),
         notify: Some(setup_notify_tx),
+        autostart: true, // real agent: register HKCU Run on a successful save (§17.5)
     };
+
+    // System tray (§17): hidden message window on its own thread (zero idle
+    // cost — it blocks in GetMessageW). Quit feeds the same graceful-shutdown
+    // path as Ctrl+C; Pause/Resume toggles the sticky local pause flag.
+    let (quit_tx, mut quit_rx) = mpsc::channel(1);
+    let tray_handle = tray::spawn(cfg.local_port, runtime.clone(), quit_tx);
 
     // Local HTTP server for extensions + health (loopback only).
     let state = api::AppState {
@@ -178,8 +245,12 @@ async fn main() {
     println!("  device    : {device_id} ({hostname}, {os}, {} — {tz_name})", win32::tz_offset_label(tz_offset_min));
 
     if let Err(e) = axum::serve(listener, app)
-        .with_graceful_shutdown(async {
-            let _ = tokio::signal::ctrl_c().await;
+        .with_graceful_shutdown(async move {
+            // Ctrl+C (terminal launch) OR the tray's Quit item (hidden launch).
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => {}
+                _ = quit_rx.recv() => {}
+            }
         })
         .await
     {
@@ -190,6 +261,10 @@ async fn main() {
     // Graceful shutdown: stop watchers, one final best-effort relay flush, then
     // close the DB (writer thread drains its buffer and exits).
     println!("shutting down…");
+    // Remove the tray icon (no-op if Quit already ended the tray thread).
+    if let Some(handle) = &tray_handle {
+        handle.stop();
+    }
     shutdown_flag.store(true, Ordering::Relaxed);
     // Wake the hook thread so it unhooks + exits; that drops the channel sender
     // and the window task finishes promptly (event-driven mode has no tick to check).
