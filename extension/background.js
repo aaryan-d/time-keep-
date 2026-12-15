@@ -16,13 +16,16 @@
  *     data:{url,title,browser}} with the SAME timestamp+data, so the agent's
  *     merge-on-ingest folds them into ONE growing event instead of spamming rows. Sent on
  *     state change, on the 60 s alarm, and at most every 30 s while active.
- *   - DETAIL EXTRACTION (light): youtube.com/watch URLs carry no channel handle, so
- *     server-side URL enrichment yields site-only there. On tab change for those pages
- *     the background reads the channel NAME once via tabs.executeScript (host_permissions
- *     pre-granted in both manifests) and stamps data.detail + data.detail_kind on the
- *     event — server enrichment passes supplied detail through. Candidates prefer the
- *     VISIBLE name text over href handles; "YouTube"/"@handle"/"UC…"-ID forms are rejected,
- *     so the stamped value is a clean name. Every failure falls back to URL-only; no
+ *   - DETAIL EXTRACTION (content script): youtube.com/watch URLs carry no channel
+ *     handle, so server-side URL enrichment yields site-only there. A CONTENT SCRIPT
+ *     (yt-channel.js, registered in both manifests for youtube.com/*) reads the channel
+ *     NAME from the page DOM and sends {type:"yt-channel", channel} here; the background
+ *     stamps data.detail + data.detail_kind on the CURRENT open event for that tab —
+ *     server enrichment passes supplied detail through. Candidates prefer the VISIBLE
+ *     name text over href handles; "YouTube"/"@handle"/"UC…"-ID forms are rejected, so
+ *     the stamped value is a clean name. The content script re-checks on SPA navigation
+ *     + a couple of delays, so it lands on real YouTube (the old one-shot executeScript
+ *     read could miss the owner-area markup). Every failure falls back to URL-only; no
  *     polling. reddit/x/twitch need no DOM read — their URLs already parse to
  *     channel/subreddit/account. See the extraction section.
  *   - FOCUS-BASED RESUME (leave/return precision): tabs.onActivated only fires for tab
@@ -91,7 +94,7 @@ const STALE_GAP_MS = 120_000;             // no heartbeat for >2 min => worker/b
 const STALE_TAIL_MS = 60_000;             // ...then don't claim time beyond last-alive + 60 s
 const MAX_QUEUE_LEN = 500;                // buffer cap (agent-down resilience)
 const BATCH_SIZE = 50;                    // events per POST
-const DETAIL_EXTRACT_TIMEOUT_MS = 2_500;  // hard deadline for the one-shot DOM detail read
+const DETAIL_EXTRACT_TIMEOUT_MS = 2_500;  // hard deadline for the content-script detail hold
 
 // --- persistent state (survives MV3 service-worker termination) -------------
 let state = null;      // { tabId, url, title, startMs, lastSentAt, detail?, detailKind?, pendingDetail?, openSeq? } | null
@@ -363,93 +366,38 @@ function flushQueue() {
     });
 }
 
-// --- light DOM detail extraction (YouTube /watch has no channel in the URL) -------
+// --- detail extraction via the YouTube content script ---------------------------
 // Server-side URL enrichment yields channel/subreddit/account for known sites, EXCEPT
-// youtube.com/watch… — a /watch URL carries no handle, so it enriches to site-only. For
-// those pages the background reads the channel NAME from the page DOM ONCE per tab
-// change (tabs.executeScript; host_permissions pre-granted in both manifests) and stamps
-// data.detail + data.detail_kind on the event — server enrichment passes supplied detail
-// through untouched (it only fills detail when absent). Candidates are collected in
-// priority order and prefer the VISIBLE name text over href handles; empty / "YouTube" /
-// "@handle" / legacy "UC…"-ID forms are rejected, so the stamped value is always a clean
-// NAME (e.g. "vlogbrothers"). LIGHT: fires only on page open for listed hosts, no polling,
-// every failure falls back to URL-only. The FIRST event of such a page is held until the
-// read resolves or times out, so all events of the page carry identical data and
-// merge-on-ingest folds them into ONE row (merge compares timestamp AND data — a mid-page
-// data change would insert an overlapping duplicate).
+// youtube.com/watch… — a /watch URL carries no handle, so it enriches to site-only. The
+// yt-channel.js CONTENT SCRIPT (registered in both manifests for youtube.com/*) reads the
+// channel NAME from the page DOM and sends {type:"yt-channel", channel} here; the
+// background stamps data.detail + data.detail_kind on the CURRENT open event for that tab
+// — server enrichment passes supplied detail through untouched (it only fills detail when
+// absent). The content script re-checks on SPA navigation + a couple of delays, so it
+// lands on real YouTube (the old one-shot executeScript read could miss the owner-area
+// markup at document_idle). Candidates prefer the VISIBLE name text over href handles;
+// empty / "YouTube" / "@handle" / legacy "UC…"-ID forms are rejected in the content
+// script, so the stamped value is always a clean NAME (e.g. "vlogbrothers"). LIGHT: fires
+// only on page open for listed hosts, no polling, every failure falls back to URL-only.
+// The FIRST event of such a page is held until the detail arrives or times out, so all
+// events of the page carry identical data and merge-on-ingest folds them into ONE row
+// (merge compares timestamp AND data — a mid-page data change would insert an overlapping
+// duplicate).
 
-const YT_WATCH_DETAIL_SCRIPT = `(function () {
-  try {
-    var text = function (el) { return el ? (el.textContent || "").trim() : ""; };
-    // Accept only candidates that look like a channel NAME: non-empty, not the site
-    // name itself, no leading "@" handle form, and not a legacy UC… channel ID.
-    // Whitespace is collapsed so nested markup never leaks into the value.
-    var clean = function (raw) {
-      if (!raw) return "";
-      var t = String(raw).replace(/\\s+/g, " ").trim().replace(/^@+/, "").trim();
-      if (!t || t.toLowerCase() === "youtube") return "";
-      if (/^UC[0-9A-Za-z_-]{20,}$/.test(t)) return ""; // legacy channel ID, not a name
-      return t;
-    };
-    var q = function (sel) {
-      try { return document.querySelector(sel); } catch (e) { return null; }
-    };
-    // Candidate tiers — VISIBLE NAME text first, in priority order:
-    // 1) owner-area channel anchors (sidebar recommendations also carry /@ links).
-    var ownerSels = ['ytd-watch-metadata a[href*="/@"]', '#owner a[href*="/@"]'];
-    for (var i = 0; i < ownerSels.length; i++) {
-      var t = clean(text(q(ownerSels[i])));
-      if (t) return { detail: t, detail_kind: "channel" };
-    }
-    // 2) legacy /channel/ link — NAME text only; the UC… id in the href is never used.
-    var c = q('a[href*="/channel/"]');
-    if (c) {
-      var ct = clean(text(c));
-      if (ct) return { detail: ct, detail_kind: "channel" };
-    }
-    // 3) any @handle anchor — NAME text (clean() strips a leading "@").
-    var at = clean(text(q('a[href*="/@"]')));
-    if (at) return { detail: at, detail_kind: "channel" };
-    // 4) dedicated channel-name elements (watch metadata / owner panel).
-    var nameSels = ['#channel-name', 'ytd-channel-name', '.channel-name'];
-    for (var j = 0; j < nameSels.length; j++) {
-      var nt = clean(text(q(nameSels[j])));
-      if (nt) return { detail: nt, detail_kind: "channel" };
-    }
-    // 5) #owner-channel-name.
-    var ot = clean(text(q('#owner-channel-name')));
-    if (ot) return { detail: ot, detail_kind: "channel" };
-    // 6) last resort: the @handle from an anchor's href — still a name-like value,
-    //    "@" stripped; used only when no visible text exists anywhere.
-    var hrefSels = ownerSels.concat(['a[href*="/@"]']);
-    for (var k = 0; k < hrefSels.length; k++) {
-      var a = q(hrefSels[k]);
-      var m = a ? /\\/@([^\\/?#]+)/.exec(a.getAttribute("href") || "") : null;
-      if (m) {
-        var h = clean(m[1]);
-        if (h) return { detail: h, detail_kind: "channel" };
-      }
-    }
-    return null; // nothing usable → caller falls back to URL-only
-  } catch (e) {
-    return null; // DOM read failed → caller falls back to URL-only
-  }
-})()`;
-
-// Table-driven: an entry fires only when its host matches AND needsDom(pathname).
+// Table-driven: an entry fires only when its host matches AND needsDetail(pathname).
 // reddit.com (/r/<sub>), x.com / twitter.com (/<handle>) and twitch.tv (/<channel>)
 // already yield detail from URL parsing, so their predicates never fire — the entries
-// exist to keep the mechanism table-driven for future hosts.
+// exist to keep the mechanism table-driven for future hosts. `kind` is the default
+// detail_kind when the content script supplies one without an explicit kind.
 const DOM_DETAIL_SITES = [
   {
     matchHost: (h) => h === "youtube.com" || h.endsWith(".youtube.com"),
-    needsDom: (p) => p.startsWith("/watch"),
+    needsDetail: (p) => p.startsWith("/watch"),
     kind: "channel",
-    script: YT_WATCH_DETAIL_SCRIPT,
   },
-  { matchHost: (h) => h === "reddit.com" || h.endsWith(".reddit.com"), needsDom: () => false, kind: "subreddit", script: null },
-  { matchHost: (h) => h === "x.com" || h === "twitter.com", needsDom: () => false, kind: "account", script: null },
-  { matchHost: (h) => h === "twitch.tv" || h.endsWith(".twitch.tv"), needsDom: () => false, kind: "channel", script: null },
+  { matchHost: (h) => h === "reddit.com" || h.endsWith(".reddit.com"), needsDetail: () => false, kind: "subreddit" },
+  { matchHost: (h) => h === "x.com" || h === "twitter.com", needsDetail: () => false, kind: "account" },
+  { matchHost: (h) => h === "twitch.tv" || h.endsWith(".twitch.tv"), needsDetail: () => false, kind: "channel" },
 ];
 
 /** Site entry whose host + path need a DOM detail read, or null. */
@@ -462,29 +410,41 @@ function domDetailFor(url) {
   }
   const host = u.hostname.toLowerCase();
   for (const site of DOM_DETAIL_SITES) {
-    if (site.matchHost(host) && site.needsDom(u.pathname)) return site;
+    if (site.matchHost(host) && site.needsDetail(u.pathname)) return site;
   }
   return null;
 }
 
-/** One-shot DOM read on a tab; resolves to {detail, detail_kind} | null — never rejects.
- *  Hard deadline: an unresolved/hanging read falls back to URL-only after the timeout. */
-function extractPageDetail(tabId, script) {
-  if (!api.tabs || typeof api.tabs.executeScript !== "function") return Promise.resolve(null);
-  let timer = null;
-  const deadline = new Promise((resolve) => {
-    timer = setTimeout(() => resolve(null), DETAIL_EXTRACT_TIMEOUT_MS);
-  });
-  return Promise.race([
-    Promise.resolve()
-      .then(() => api.tabs.executeScript(tabId, { code: script }))
-      .then((results) => {
-        const r = Array.isArray(results) ? results[0] : results;
-        return r && typeof r === "object" && typeof r.detail === "string" && r.detail.trim().length > 0 ? r : null;
-      })
-      .catch(() => null), // no host permission / page gone / engine error → URL-only
-    deadline,
-  ]).finally(() => clearTimeout(timer));
+/** True when the given URL is a YouTube /watch page (the content-script detail source). */
+function isYouTubeWatch(url) {
+  try {
+    const u = new URL(url);
+    const host = u.hostname.toLowerCase();
+    return (host === "youtube.com" || host.endsWith(".youtube.com")) && u.pathname.startsWith("/watch");
+  } catch (err) {
+    return false;
+  }
+}
+
+/** Attach a channel detail supplied by the yt-channel.js content script to the CURRENT
+ *  open web event for that tab — merge-safe. The hold-first-event logic in openPage()
+ *  keeps the page's FIRST event pending until detail arrives (or times out), so every
+ *  event of the page carries identical data and merge-on-ingest folds them into ONE row.
+ *  Guarded: only acts when a trackable state exists for this tab, the URL is a YouTube
+ *  /watch page, and no detail has been attached yet (a later content-script re-send for
+ *  the same page is ignored — the first clean value wins). */
+function attachChannelDetail(tabId, channel) {
+  const detail = typeof channel === "string" ? channel.trim() : "";
+  if (!detail || !state || state.tabId !== tabId) return;
+  if (state.detail) return; // already attached — keep the first clean value
+  if (!isYouTubeWatch(state.url)) return; // only YouTube /watch pages carry a channel here
+  state.detail = detail;
+  state.detailKind = "channel";
+  saveState();
+  // Re-emit the open event WITH detail so the row ends up carrying it. Same timestamp +
+  // now-complete data: heartbeats/enqueues for this page coalesce on identical data, and
+  // merge-on-ingest folds the re-emitted event into the existing row (no duplicate).
+  enqueueEvent({ timestamp_ms: state.startMs, duration_ms: Math.max(0, Date.now() - state.startMs), data: eventData(state) });
 }
 
 // --- page state transitions --------------------------------------------------
@@ -534,28 +494,28 @@ function openPage(tab, now) {
     enqueueEvent({ timestamp_ms: now, duration_ms: 0, data: eventData(state) });
     return;
   }
-  // Detail lives in the page DOM (e.g. YouTube /watch): hold the FIRST event until the
-  // read resolves or times out so every event of this page carries identical data and
-  // merge-on-ingest folds them into one row. Heartbeats are suppressed while held; if
-  // the worker dies mid-read, startup clears pendingDetail and handleActiveTab emits
-  // the first event URL-only. extractPageDetail never rejects — the .then always runs.
+  // Detail comes from the yt-channel.js CONTENT SCRIPT (it reads the page DOM and sends
+  // {type:"yt-channel", channel}). Hold the FIRST event until detail arrives or times out
+  // so every event of this page carries identical data and merge-on-ingest folds them into
+  // one row. Heartbeats are suppressed while held; if the worker dies mid-hold, startup
+  // clears pendingDetail and handleActiveTab emits the first event URL-only. The content
+  // script re-checks on SPA navigation + a couple of delays, so detail lands quickly on
+  // real YouTube (the old one-shot executeScript read could miss the owner-area markup).
   state.pendingDetail = true;
   saveState();
-  extractPageDetail(tab.id, site.script).then((result) => {
+  setTimeout(() => {
     if (!state || state.tabId !== tab.id || state.url !== tab.url || state.openSeq !== seq || !state.pendingDetail) return;
+    // Deadline reached with no detail yet (content script never reported): release the
+    // first event URL-only so the row still lands.
     state.pendingDetail = false;
-    if (result && typeof result.detail === "string" && result.detail.trim().length > 0) {
-      state.detail = result.detail.trim();
-      state.detailKind = typeof result.detail_kind === "string" && result.detail_kind ? result.detail_kind : site.kind;
-    }
     saveState();
     enqueueEvent({ timestamp_ms: now, duration_ms: Math.max(0, Date.now() - now), data: eventData(state) });
-  });
+  }, DETAIL_EXTRACT_TIMEOUT_MS);
 }
 
 function maybeHeartbeat(now) {
   if (!state || state.startMs == null) return;
-  if (state.pendingDetail) return; // first event still held for the DOM detail read
+  if (state.pendingDetail) return; // first event still held for the content-script detail
   if (now - state.lastSentAt < HEARTBEAT_MIN_INTERVAL_MS) return; // at most every 30 s
   state.lastSentAt = now;
   saveState();
@@ -677,6 +637,19 @@ api.tabs.onUpdated.addListener((tabId, changeInfo) => {
   if (urlChanged || titleSettled) scheduleRecheck();
 });
 
+// YouTube channel detail: the yt-channel.js content script reads the page DOM and sends
+// {type:"yt-channel", channel}. Attach it to the CURRENT open web event for that tab
+// (merge-safe — see attachChannelDetail). Registered synchronously at top level so a
+// message still wakes a killed Chromium service worker.
+if (api.runtime && api.runtime.onMessage && typeof api.runtime.onMessage.addListener === "function") {
+  api.runtime.onMessage.addListener((msg, sender) => {
+    if (!msg || msg.type !== "yt-channel") return;
+    const tabId = sender && sender.tab ? sender.tab.id : null;
+    if (tabId == null) return; // only page-originated messages carry a tab
+    schedule(() => attachChannelDetail(tabId, msg.channel));
+  });
+}
+
 // Focus-based resume: fires when the browser window gains/loses focus (both browsers).
 if (api.windows && api.windows.onFocusChanged && typeof api.windows.onFocusChanged.addListener === "function") {
   api.windows.onFocusChanged.addListener((windowId) => handleWindowFocusChanged(windowId));
@@ -710,8 +683,9 @@ loaded = loadTarget()
   })
   .then(() => loadState())
   .then(() => {
-    // A worker killed mid DOM-detail-read leaves `pendingDetail` persisted: clear it so
-    // handleActiveTab emits the page's first event right away (URL-only fallback).
+    // A worker killed mid detail-hold leaves `pendingDetail` persisted: clear it so
+    // handleActiveTab emits the page's first event right away (URL-only fallback; the
+    // content script may still attach detail later via attachChannelDetail).
     if (state && state.pendingDetail) {
       state.pendingDetail = false;
       saveState();

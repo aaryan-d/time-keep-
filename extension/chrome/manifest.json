@@ -21,5 +21,12 @@
   "action": {
     "default_title": "Time Usage Tracker",
     "default_popup": "popup.html"
-  }
+  },
+  "content_scripts": [
+    {
+      "matches": ["https://www.youtube.com/*", "https://youtube.com/*"],
+      "js": ["yt-channel.js"],
+      "run_at": "document_idle"
+    }
+  ]
 }

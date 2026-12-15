@@ -38,12 +38,13 @@ unchanged. The temporary-add-on restart caveat applies identically (see the Zen 
 
 | File | Purpose |
 |---|---|
-| `background.js` | Shared tracking logic (WebExtension API; `browser ?? chrome`) — posts tab events to the configured target (agent or server); attaches YouTube `/watch` channel NAME via a one-shot DOM read (visible text only — never @handles/IDs); closes the web row when the browser window loses focus and reopens it on focus-regain |
-| `popup.html` / `popup.js` / `popup.css` | Dark toolbar widget: current activity + today's top sites/apps, read from the configured target |
-| `manifest.firefox.json` | Librewolf **and Zen** manifest (MV3, `background.scripts`, gecko id `time-usage-tracker@local.dev`) |
-| `manifest.chrome.json` | Opera/Chromium manifest (MV3, `service_worker`) |
+| `background.js` | Shared tracking logic (WebExtension API; `browser ?? chrome`) — posts tab events to the configured target (agent or server); attaches YouTube `/watch` channel NAME supplied by the `yt-channel.js` content script (visible text only — never @handles/IDs); closes the web row when the browser window loses focus and reopens it on focus-regain |
+| `yt-channel.js` | **Content script** registered for `https://www.youtube.com/*` + `https://youtube.com/*` (run_at document_idle). Reads the channel NAME from the page DOM (robust selectors, SPA-navigation re-checks) and sends `{type:"yt-channel", channel}` to the background — replaces the old one-shot `tabs.executeScript` read that could miss the owner-area markup |
+| `popup.html` / `popup.js` / `popup.css` | Dark toolbar widget: current activity + today's top sites/apps, read from the configured target. The Current line shows the channel when present (`YouTube — <channel>`) so you can verify extraction directly |
+| `manifest.firefox.json` | Librewolf **and Zen** manifest (MV3, `background.scripts`, gecko id `time-usage-tracker@local.dev`, `content_scripts` for yt-channel.js) |
+| `manifest.chrome.json` | Opera/Chromium manifest (MV3, `service_worker`, `content_scripts` for yt-channel.js) |
 | `build-extension.ps1` | Produces loadable `firefox\` and `chrome\` folders |
-| `smoke-test.mjs` | Stubbed-runtime tests for the target modes + YouTube `/watch` channel-name extraction + focus-based resume (stubbed `tabs.executeScript` / `windows.onFocusChanged`) (`node extension\smoke-test.mjs`) — not shipped in the built folders |
+| `smoke-test.mjs` | Stubbed-runtime tests for the target modes + YouTube `/watch` channel-name extraction (content-script message attach + fake-DOM candidate tiers) + focus-based resume (`node extension\smoke-test.mjs`) — not shipped in the built folders |
 
 ## Target-mode configuration (storage.local)
 
@@ -148,9 +149,9 @@ to put in `agent_port`.
 ```
 
 The detail sites are **pre-granted — no manual permission change needed**: tracking them (and the
-one-shot DOM channel read on YouTube `/watch` pages via `tabs.executeScript`) works out of the box.
-Firefox may show a single install-confirmation listing these sites when the add-on loads; accept it
-once and you never have to touch the permissions UI again (without them, Firefox reports *"can't read
+`yt-channel.js` content script on YouTube `/watch` pages, registered via `content_scripts`) works out of
+the box. Firefox may show a single install-confirmation listing these sites when the add-on loads; accept
+it once and you never have to touch the permissions UI again (without them, Firefox reports *"can't read
 and change data on this site"* on YouTube). The **port 5600 entries are still the only loopback
 coverage** — any non-default target requires editing `host_permissions` in `manifest.firefox.json` AND
 `manifest.chrome.json`, then re-running `build-extension.ps1` — otherwise the browser blocks the
@@ -217,22 +218,27 @@ node extension\smoke-test.mjs   # stubbed-runtime target-mode + channel-extracti
   `file:` etc. are skipped. URL → channel/subreddit/account enrichment is SERVER-SIDE (§19.4) for
   URL-parseable sites, so the known-site list grows without an extension update — with one exception,
   see the next bullet.
-- **Channel on `/watch` pages via DOM:** a `youtube.com/watch?v=…` URL carries no channel handle, so
-  URL enrichment yields site-only there. The background script closes that gap LIGHTLY: on tab change
-  for YouTube watch pages it runs one `tabs.executeScript` read (host_permissions pre-granted — no
-  manual permission change) and stamps `data.detail` + `data.detail_kind:"channel"` on the event —
-  server enrichment passes supplied detail through untouched. Candidates are collected in priority
-  order and prefer the VISIBLE channel NAME text over href handles: owner-area anchor text
-  (`ytd-watch-metadata` / `#owner`) → `a[href*="/channel/"]` text → any `a[href*="/@"]` text (leading
-  "@" stripped) → `#channel-name` / `ytd-channel-name` / `.channel-name` → `#owner-channel-name`; the
-  @handle from an anchor's href is only a last resort when no visible text exists. Candidates that are
-  empty, `"YouTube"`, or a legacy `UC…` channel ID are rejected, so the stamped value is always a clean
-  NAME (e.g. `"vlogbrothers"` — never `"@vlogbrothers"` or `"UCh…"`). It fires ONLY on tab change for
-  those hosts (no polling); every failure (DOM not ready, read error, 2.5 s deadline, empty read) falls
-  back to URL-only. The page's FIRST event is held until the read resolves so all events of the page
-  carry identical data and merge-on-ingest folds them into ONE row — no duplicate/overlapping rows.
-  reddit/x/twitch need no DOM read: their URLs already parse to subreddit/account/channel (the
-  mechanism is table-driven in `background.js` if another host ever needs it).
+- **Channel on `/watch` pages via a CONTENT SCRIPT:** a `youtube.com/watch?v=…` URL carries no channel
+  handle, so URL enrichment yields site-only there. The `yt-channel.js` content script (registered in
+  BOTH manifests for `https://www.youtube.com/*` + `https://youtube.com/*`, run_at document_idle) closes
+  that gap: it reads the channel NAME from the page DOM and sends `{type:"yt-channel", channel}` to the
+  background, which stamps `data.detail` + `data.detail_kind:"channel"` on the CURRENT open event for
+  that tab — server enrichment passes supplied detail through untouched. **Why a content script:** YouTube
+  is an SPA, so the old one-shot `tabs.executeScript` read could run before the owner-area markup existed
+  and return nothing (the row stayed site-only "YouTube"). The content script lives in the page, listens
+  for SPA navigation (`popstate`/`hashchange` + a short-lived `MutationObserver`) and re-checks on a couple
+  of delays, so it lands on real YouTube reliably. Candidates are collected in priority order and prefer
+  the VISIBLE channel NAME text over href handles: owner-area anchor text (`ytd-watch-metadata` / `#owner`)
+  → `a[href*="/channel/"]` text → any `a[href*="/@"]` text (leading "@" stripped) → `#channel-name` /
+  `ytd-channel-name` / `.channel-name` → `#owner-channel-name`; the @handle from an anchor's href is only a
+  last resort when no visible text exists. Candidates that are empty, `"YouTube"`, or a legacy `UC…`
+  channel ID are rejected, so the stamped value is always a clean NAME (e.g. `"vlogbrothers"` — never
+  `"@vlogbrothers"` or `"UCh…"`). The background holds the page's FIRST event until detail arrives or a
+  2.5 s deadline passes, so all events of the page carry identical data and merge-on-ingest folds them
+  into ONE row — no duplicate/overlapping rows; every failure (no message, empty read) falls back to
+  URL-only. A second channel message for the same page is ignored (the first clean value wins).
+  reddit/x/twitch need no DOM read: their URLs already parse to subreddit/account/channel (the mechanism
+  is table-driven in `background.js` if another host ever needs it).
 - **Focus-based resume (leave/return precision):** `tabs.onActivated` only fires for tab changes
   INSIDE browser windows — switching to a desktop app and back can fire nothing, which would leave the
   web row heartbeating across the excursion and never resuming. The background also listens on
@@ -247,7 +253,11 @@ node extension\smoke-test.mjs   # stubbed-runtime target-mode + channel-extracti
   Event-driven only — no polling (§19.4): tab listeners + one 60 s alarm for re-check/retry.
 - **Popup:** reads `GET …/current` + `GET …/summary` from the configured target (agent v1 or server v2
   + Bearer key). On-demand only — it fetches when opened/refreshed; the 1 s tick just re-renders the
-  duration readout.
+  duration readout. **The Current line shows the channel when present** — `YouTube — <channel>` (e.g.
+  "YouTube — vlogbrothers") — so you can verify the content-script extraction directly in the popup. The
+  server's `/api/v2/current` exposes `detail`; the agent's `/api/v1/current` does not yet, so in agent
+  mode the channel shows once the event has reached the server (top-sites) — the extension still stamps
+  it on the event either way.
 
 ---
 
@@ -347,8 +357,10 @@ Channel name + focus-resume checks (run in EVERY browser):
 
 1. **Channel on `/watch`:** open a YouTube watch video → within seconds the server UI shows the row as
    **"YouTube — <channel>"** with the channel NAME (e.g. "vlogbrothers"), never "@handle" or a "UC…"
-   ID. Site-only "YouTube" means the DOM read fell back to URL-only (check that the page was fully
-   loaded when opened; the read has a 2.5 s deadline and fires once per tab change).
+   ID. The extension popup's Current line also shows `YouTube — <channel>` once the event reaches the
+   target (server `/current` exposes `detail`; agent `/current` does not yet). Site-only "YouTube" means
+   the content script found no usable name and fell back to URL-only (check that the page was fully
+   loaded when opened; the background holds the first event for 2.5 s waiting for the channel message).
 2. **Leave/return resume:** with a video playing, switch to a desktop app → the web row STOPS at the
    moment of leaving (exact duration) and the agent's app row takes over; return to the browser → the
    video row RESTARTS as a fresh row. No time is counted for the excursion on either side, and no

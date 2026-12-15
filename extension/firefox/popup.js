@@ -3,7 +3,7 @@
  * background.js uses):
  *   agent  (default) → the LOCAL AGENT (activity-timer-agent), plan.md §6:
  *     GET http://127.0.0.1:<agent_port>/api/v1/current + /api/v1/summary
- *     -> {type, app, title, exe, url, domain, site, since_ms, duration_ms} /
+ *     -> {type, app, title, exe, url, domain, site, detail?, since_ms, duration_ms} /
  *        {start_ms, end_ms, total_ms, idle_ms, by_app[], by_site[], timeline[]}
  *   server           → the MAIN SERVER directly (plan.md §5.5), Bearer api_key:
  *     GET http://<server_host>:<server_port>/api/v2/current + /api/v2/summary
@@ -112,9 +112,15 @@ function setStatus(online) {
 
 function renderCurrent(cur) {
   const hasData = !!cur && (cur.site || cur.app || cur.url || cur.type === "idle");
-  const name = !hasData
+  let name = !hasData
     ? "No activity yet"
     : cur.site || cur.app || domainOf(cur.url) || (cur.type === "idle" ? "Idle" : "Unknown");
+  // Website detail (channel/subreddit/account) — e.g. YouTube /watch shows
+  // "YouTube — <channel>" so the user can verify the content-script extraction directly.
+  const detail = cur && typeof cur.detail === "string" ? cur.detail.trim() : "";
+  if (detail && name && name !== "No activity yet") {
+    name = `${name} — ${detail}`;
+  }
   $("current-name").textContent = name;
   $("current-title").textContent = hasData && cur.title && cur.title !== name ? cur.title : "";
   currentBaseMs = hasData ? Number(cur.duration_ms) || 0 : 0;

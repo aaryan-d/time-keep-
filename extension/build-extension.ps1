@@ -5,7 +5,7 @@
 $ErrorActionPreference = "Stop"
 
 $root = $PSScriptRoot
-$sharedFiles = @("background.js", "popup.html", "popup.css", "popup.js")
+$sharedFiles = @("background.js", "yt-channel.js", "popup.html", "popup.css", "popup.js")
 
 $targets = @(
     @{ Dir = "firefox"; Manifest = "manifest.firefox.json" },
