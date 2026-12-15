@@ -9,6 +9,9 @@
 //! bucket) stream's last event has the same `timestamp_ms` AND the exact same
 //! `data` JSON string → extend it (`endtime = max(existing, incoming)`), count
 //! as merged; otherwise insert. Idempotent: agents may retry freely.
+//! Late-detail exception (audit finding 5): same `timestamp_ms` with `data` =
+//! stored data PLUS `detail`/`detail_kind` keys → MERGE into that row (end =
+//! max, richer data adopted) instead of inserting an overlapping duplicate.
 
 use std::fs;
 use std::path::Path;
@@ -248,6 +251,7 @@ struct WriteStmts<'c> {
     last_event: rusqlite::Statement<'c>,
     event_insert: rusqlite::Statement<'c>,
     event_extend: rusqlite::Statement<'c>,
+    event_enrich: rusqlite::Statement<'c>,
     apikey_touch: rusqlite::Statement<'c>,
     session_insert: rusqlite::Statement<'c>,
     session_delete: rusqlite::Statement<'c>,
@@ -1249,6 +1253,8 @@ fn prepare_writer_stmts<'c>(conn: &'c Connection) -> rusqlite::Result<WriteStmts
             "INSERT INTO events(bucket_id, user_id, device_id, starttime_ms, endtime_ms, data) VALUES(?1, ?2, ?3, ?4, ?5, ?6)",
         )?,
         event_extend: conn.prepare("UPDATE events SET endtime_ms = MAX(endtime_ms, ?2) WHERE id = ?1")?,
+        // Late-detail merge: extend endtime to max AND adopt the richer data.
+        event_enrich: conn.prepare("UPDATE events SET endtime_ms = MAX(endtime_ms, ?2), data = ?3 WHERE id = ?1")?,
         apikey_touch: conn.prepare("UPDATE api_keys SET last_used_ms = ?2 WHERE id = ?1")?,
         session_insert: conn.prepare(
             "INSERT INTO sessions(token_hash, user_id, created_ms, expires_ms) VALUES(?1, ?2, ?3, ?4)",
@@ -1440,6 +1446,12 @@ fn flush_batch(stmts: &mut WriteStmts<'_>, conn: &Connection, buf: Vec<WriteOp>)
 /// stays as-is and `device_disabled` comes back true so the handler can reply
 /// `{inserted:0, merged:0, device_disabled:true}`. Unknown devices are treated
 /// as enabled (first sight registers them).
+///
+/// Merge rules for the stream's last event: identical (ts, data) → extend
+/// (pinned v1). Late detail arrival (audit finding 5): identical ts with
+/// incoming data = stored data PLUS detail/detail_kind keys → merge into the
+/// SAME row (end = max, richer data adopted) instead of inserting an
+/// overlapping duplicate (double-count + split by_site). Everything else inserts.
 fn ingest_batch(
     stmts: &mut WriteStmts<'_>,
     user_id: i64,
@@ -1484,8 +1496,19 @@ fn ingest_batch(
             .optional()?;
 
         match last {
+            // Pinned merge: same stream's last event with identical timestamp AND data.
             Some((last_id, last_start, last_data)) if last_start == ev.timestamp_ms && last_data == ev.data => {
                 stmts.event_extend.execute(params![last_id, ev.timestamp_ms + ev.duration_ms])?;
+                merged += 1;
+            }
+            // Late detail arrival (audit finding 5): same timestamp, incoming data
+            // = stored data PLUS detail/detail_kind → merge into the SAME row
+            // (end = max, richer data adopted) instead of inserting an overlapping
+            // duplicate (double-count + split by_site).
+            Some((last_id, last_start, last_data))
+                if last_start == ev.timestamp_ms && data_plus_detail(&last_data, &ev.data) =>
+            {
+                stmts.event_enrich.execute(params![last_id, ev.timestamp_ms + ev.duration_ms, ev.data])?;
                 merged += 1;
             }
             _ => {
@@ -1503,6 +1526,36 @@ fn ingest_batch(
     }
 
     Ok((inserted, merged, false))
+}
+
+/// True when `incoming` is the stored `data` JSON plus late-arriving
+/// `detail`/`detail_kind` keys: every stored key appears in `incoming` with the
+/// SAME value, and the only extra keys are detail/detail_kind. Anything else
+/// (malformed/non-object JSON, a changed field, other extra keys) → false, so
+/// the old insert path handles it unchanged.
+fn data_plus_detail(stored: &str, incoming: &str) -> bool {
+    let old = match serde_json::from_str::<Value>(stored) {
+        Ok(v) => v,
+        Err(_) => return false,
+    };
+    let new = match serde_json::from_str::<Value>(incoming) {
+        Ok(v) => v,
+        Err(_) => return false,
+    };
+    let old_map = match old.as_object() {
+        Some(m) => m,
+        None => return false,
+    };
+    let new_map = match new.as_object() {
+        Some(m) => m,
+        None => return false,
+    };
+    for (key, val) in old_map {
+        if new_map.get(key) != Some(val) {
+            return false; // a stored field changed → not a detail arrival
+        }
+    }
+    new_map.keys().all(|key| old_map.contains_key(key) || key == "detail" || key == "detail_kind")
 }
 
 /// Run one immediate op in its own transaction; reply lands after commit.
@@ -1839,6 +1892,103 @@ mod tests {
         assert_eq!(buckets.len(), 1);
         assert_eq!(buckets[0].0, "aw-watcher-window");
         assert_eq!(buckets[0].1, "currentwindow");
+
+        remove_db_files(&path);
+    }
+
+    /// Audit finding 5: a late detail arrival (same ts, data = stored PLUS
+    /// detail/detail_kind) must MERGE into one row — not insert a duplicate
+    /// overlapping row. Exact (ts,data) merge and the insert fallback for
+    /// anything else stay unchanged.
+    #[tokio::test]
+    async fn late_detail_arrival_merges_instead_of_duplicating() {
+        let (db, path) = test_db("detail-merge");
+        db.create_user("u1", "hash", "user").await.unwrap();
+
+        // First arrival: site-only data, no detail yet.
+        let (ins, mer, dis) = db
+            .ingest(
+                1,
+                dev("d1"),
+                vec![ev("aw-watcher-web", 1000, 500, r#"{"site":"YouTube","url":"https://youtube.com/watch?v=abc"}"#)],
+            )
+            .await
+            .unwrap();
+        assert_eq!((ins, mer, dis), (1, 0, false));
+
+        // Late detail: SAME ts, data = stored PLUS detail/detail_kind → MERGE
+        // into the one row (end extended to max, richer data kept) — not a duplicate.
+        let (ins, mer, dis) = db
+            .ingest(
+                1,
+                dev("d1"),
+                vec![ev(
+                    "aw-watcher-web",
+                    1000,
+                    2500,
+                    r#"{"detail":"abc","detail_kind":"clip","site":"YouTube","url":"https://youtube.com/watch?v=abc"}"#,
+                )],
+            )
+            .await
+            .unwrap();
+        assert_eq!((ins, mer, dis), (0, 1, false));
+
+        let rows = db.events_in_range(1, 0, 10_000, None).unwrap();
+        assert_eq!(rows.len(), 1, "late detail must merge, not insert a duplicate");
+        assert_eq!(rows[0].endtime_ms, 1000 + 2500, "end extended to max(existing, incoming)");
+        assert_eq!(rows[0].data["detail"].as_str(), Some("abc"));
+        assert_eq!(rows[0].data["detail_kind"].as_str(), Some("clip"));
+
+        // Exact-data retry still merges (pinned behaviour unchanged).
+        let (ins, mer, dis) = db
+            .ingest(
+                1,
+                dev("d1"),
+                vec![ev(
+                    "aw-watcher-web",
+                    1000,
+                    100,
+                    r#"{"detail":"abc","detail_kind":"clip","site":"YouTube","url":"https://youtube.com/watch?v=abc"}"#,
+                )],
+            )
+            .await
+            .unwrap();
+        assert_eq!((ins, mer, dis), (0, 1, false));
+        assert_eq!(db.events_in_range(1, 0, 10_000, None).unwrap().len(), 1);
+
+        // Anything that is NOT "stored + detail keys" keeps the old insert path:
+        // an extra NON-detail key at the same ts → new row.
+        let (ins, mer, dis) = db
+            .ingest(
+                1,
+                dev("d1"),
+                vec![ev(
+                    "aw-watcher-web",
+                    1000,
+                    300,
+                    r#"{"detail":"abc","detail_kind":"clip","note":"x","site":"YouTube","url":"https://youtube.com/watch?v=abc"}"#,
+                )],
+            )
+            .await
+            .unwrap();
+        assert_eq!((ins, mer, dis), (1, 0, false));
+
+        // A CHANGED stored field at the same ts → new row too.
+        let (ins, mer, dis) = db
+            .ingest(
+                1,
+                dev("d1"),
+                vec![ev(
+                    "aw-watcher-web",
+                    1000,
+                    300,
+                    r#"{"detail":"abc","detail_kind":"clip","site":"Other","url":"https://youtube.com/watch?v=abc"}"#,
+                )],
+            )
+            .await
+            .unwrap();
+        assert_eq!((ins, mer, dis), (1, 0, false));
+        assert_eq!(db.events_in_range(1, 0, 10_000, None).unwrap().len(), 3);
 
         remove_db_files(&path);
     }

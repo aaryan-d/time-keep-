@@ -1663,3 +1663,106 @@ async fn server_mode_extension_payload_shape_accepted() {
     assert_eq!(r.body["inserted"], json!(0));
     assert_eq!(r.body["merged"], json!(1));
 }
+
+/// Audit finding 5: a late detail arrival (same ts, data = stored data PLUS
+/// detail/detail_kind) must MERGE into the existing row — NOT insert an
+/// overlapping duplicate (double-count + split by_site). The /watch URL stays
+/// site-only at enrichment, so the first row lands without detail; the second
+/// ingest ships the same fields plus detail/detail_kind for the same timestamp.
+#[tokio::test]
+async fn late_detail_arrival_merges_not_duplicates() {
+    let (mut app, _path) = test_app_seeded("late-detail", "admin", "admin-pass-1").await;
+
+    let r = call(
+        &mut app,
+        Method::POST,
+        "/api/v2/auth/login",
+        None,
+        Some(json!({ "username": "admin", "password": "admin-pass-1" })),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK);
+    let token = r.body["token"].as_str().unwrap().to_string();
+
+    let now = timeutil::now_ms();
+    let base = now - 300_000; // 5 min ago — lands inside [0, range_end]
+    let range_end = now + 60_000;
+
+    // First arrival: /watch URL — enrichment adds domain/site but NO detail
+    // (site-only), so the stored row has no detail keys.
+    let r = call(
+        &mut app,
+        Method::POST,
+        "/api/v2/ingest",
+        Some(&token),
+        Some(json!({
+            "device": { "id": "dev-late", "hostname": "late-pc", "os": "windows" },
+            "events": [{
+                "bucket": "aw-watcher-web",
+                "timestamp_ms": base,
+                "duration_ms": 60_000,
+                "data": { "url": "https://youtube.com/watch?v=abc", "title": "vid", "browser": "Librewolf" },
+            }],
+        })),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert_eq!(r.body["inserted"], json!(1));
+    assert_eq!(r.body["merged"], json!(0));
+
+    // Late detail arrival: SAME ts, same base fields + detail/detail_kind →
+    // merged into the ONE existing row (shorter duration → end keeps max).
+    let r = call(
+        &mut app,
+        Method::POST,
+        "/api/v2/ingest",
+        Some(&token),
+        Some(json!({
+            "device": { "id": "dev-late", "hostname": "late-pc", "os": "windows" },
+            "events": [{
+                "bucket": "aw-watcher-web",
+                "timestamp_ms": base,
+                "duration_ms": 45_000,
+                "data": {
+                    "url": "https://youtube.com/watch?v=abc",
+                    "title": "vid",
+                    "browser": "Librewolf",
+                    "detail": "abc",
+                    "detail_kind": "clip",
+                },
+            }],
+        })),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert_eq!(r.body["inserted"], json!(0), "late detail must not insert a duplicate row");
+    assert_eq!(r.body["merged"], json!(1));
+
+    // Summary: ONE YouTube row carrying the detail — no double-count, no split.
+    let summary_uri = format!("/api/v2/summary?start_ms=0&end_ms={range_end}");
+    let r = call(&mut app, Method::GET, &summary_uri, Some(&token), None).await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert_eq!(r.body["total_ms"].as_i64().unwrap(), 60_000, "merged row keeps max end (60 s), not 105 s");
+    let by_site = r.body["by_site"].as_array().unwrap();
+    assert_eq!(by_site.len(), 1, "detail must not split by_site into two rows");
+    let yt = &by_site[0];
+    assert_eq!(yt["name"], json!("YouTube"));
+    assert_eq!(yt["detail"], json!("abc"));
+    assert_eq!(yt["detail_kind"], json!("clip"));
+    assert_eq!(yt["ms"], json!(60_000));
+
+    // Export: exactly one raw web row, full 60 s (max end), no duplicate row.
+    let r = call(
+        &mut app,
+        Method::GET,
+        &format!("/api/v2/export?start_ms=0&end_ms={range_end}&format=json"),
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK);
+    let rows = r.body["rows"].as_array().unwrap();
+    let web_rows: Vec<&Value> = rows.iter().filter(|row| row["type"] == json!("browser")).collect();
+    assert_eq!(web_rows.len(), 1, "late detail must merge, not add a second export row");
+    assert_eq!(web_rows[0]["duration_ms"].as_i64().unwrap(), 60_000);
+}
