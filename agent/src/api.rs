@@ -450,8 +450,12 @@ async fn current(State(state): State<AppState>) -> Response {
         return Json(out).into_response();
     }
 
+    // §19 mirror of the server's preferred_active: a browser-app window row is
+    // SUPERSEDED by an overlapping web row even when it started LATER — the raw
+    // timestamp comparison would otherwise let a stale browser window row outrank
+    // the authoritative web entry (audit finding 1).
     let prefer_window = match (&window, &web) {
-        (Some(w), Some(b)) => w.timestamp_ms >= b.timestamp_ms,
+        (Some(w), Some(b)) => !web_supersedes_window(w, b, now),
         (Some(_), None) => true,
         _ => false,
     };
@@ -482,6 +486,24 @@ fn fill_data_fields(out: &mut Value, data: &Value, keys: &[&str]) {
             out[*key] = v.clone();
         }
     }
+}
+
+/// §19 mirror of the server's `preferred_active` (server/src/api/analytics.rs):
+/// when the latest window row is a browser app (`names::is_browser_exe`) and the
+/// latest web row's effective interval overlaps it, the WEB entry supersedes the
+/// generic browser-app row — the extension's website entry is authoritative for
+/// what the user does in the browser. Non-browser apps and non-overlapping rows
+/// are untouched (timestamp order decides). The local cache is single-device, so
+/// no device check is needed; open window segments count up to `now_ms` via
+/// `effective_duration`, exactly like the idle-overlap check above.
+fn web_supersedes_window(w: &EventRow, b: &EventRow, now_ms: i64) -> bool {
+    let exe = w.data.get("exe").and_then(Value::as_str).unwrap_or("");
+    if !names::is_browser_exe(exe) {
+        return false; // non-browser app: web events never supersede it
+    }
+    let w_end = w.timestamp_ms + effective_duration(w, now_ms);
+    let b_end = b.timestamp_ms + effective_duration(b, now_ms);
+    w.timestamp_ms <= b_end && b.timestamp_ms <= w_end // interval overlap
 }
 
 // ---------------------------------------------------------------------------
@@ -980,6 +1002,99 @@ mod tests {
         assert!(cur.get("browser").is_some() && cur["browser"].is_null());
 
         drop(app); // router holds a Db clone — drop before joining the writer
+        drop(state);
+        let _ = handle.join();
+        cleanup(&path);
+    }
+
+    #[tokio::test]
+    async fn current_supersedes_browser_window_row_with_overlapping_web_row() {
+        // §19 mirror of the server's preferred_active (audit finding 1): a Chrome
+        // window row that started LATER than an overlapping web segment must NOT
+        // win on raw timestamp — the web entry is authoritative for browser time.
+        // The window row is OPEN (duration 0), so its effective end derives to now.
+        let (state, handle, path) = test_state("supersede");
+        let app = router(state.clone());
+
+        // Web segment [10_000..70_000] on YouTube …
+        let req = post_events_req(
+            BUCKET_WEB,
+            json!({ "events": [{ "timestamp_ms": 10_000, "duration_ms": 60_000, "data": { "url": "https://www.youtube.com/watch?v=x", "title": "vid" } }] }),
+        );
+        app.clone().oneshot(req).await.unwrap();
+
+        // … overlapped by an OPEN Chrome window row that started at 30_000 (later
+        // than the web row's ts — the old timestamp comparison would prefer it).
+        let req = post_events_req(
+            BUCKET_WINDOW,
+            json!({ "events": [{ "timestamp_ms": 30_000, "duration_ms": 0, "data": { "app": "Chrome", "title": "vid", "exe": "chrome.exe" } }] }),
+        );
+        app.clone().oneshot(req).await.unwrap();
+
+        let cur = body_json(app.clone().oneshot(get_req("/api/v1/current")).await.unwrap()).await;
+        assert_eq!(cur["type"].as_str(), Some("browser"));
+        assert_eq!(cur["site"].as_str(), Some("YouTube"));
+        assert_eq!(cur["since_ms"].as_i64(), Some(10_000));
+
+        drop(app); // router holds a Db clone — drop before joining the writer
+        drop(state);
+        let _ = handle.join();
+        cleanup(&path);
+    }
+
+    #[tokio::test]
+    async fn current_keeps_window_row_when_web_does_not_overlap() {
+        // Web segment ended BEFORE the browser window row started → no overlap →
+        // timestamp order decides (window wins, unchanged behavior).
+        let (state, handle, path) = test_state("supersede-nolap");
+        let app = router(state.clone());
+
+        let req = post_events_req(
+            BUCKET_WEB,
+            json!({ "events": [{ "timestamp_ms": 1_000, "duration_ms": 5_000, "data": { "url": "https://youtube.com/watch?v=x" } }] }),
+        );
+        app.clone().oneshot(req).await.unwrap();
+
+        let req = post_events_req(
+            BUCKET_WINDOW,
+            json!({ "events": [{ "timestamp_ms": 10_000, "duration_ms": 20_000, "data": { "app": "Chrome", "exe": "chrome.exe" } }] }),
+        );
+        app.clone().oneshot(req).await.unwrap();
+
+        let cur = body_json(app.clone().oneshot(get_req("/api/v1/current")).await.unwrap()).await;
+        assert_eq!(cur["type"].as_str(), Some("app"));
+        assert_eq!(cur["app"].as_str(), Some("Chrome"));
+
+        drop(app);
+        drop(state);
+        let _ = handle.join();
+        cleanup(&path);
+    }
+
+    #[tokio::test]
+    async fn current_never_supersedes_non_browser_window_row() {
+        // Overlap + newer ts, but a NON-browser exe → the app row stands even when
+        // a web row covers the same interval.
+        let (state, handle, path) = test_state("supersede-nonbrowser");
+        let app = router(state.clone());
+
+        let req = post_events_req(
+            BUCKET_WEB,
+            json!({ "events": [{ "timestamp_ms": 10_000, "duration_ms": 60_000, "data": { "url": "https://youtube.com/watch?v=x" } }] }),
+        );
+        app.clone().oneshot(req).await.unwrap();
+
+        let req = post_events_req(
+            BUCKET_WINDOW,
+            json!({ "events": [{ "timestamp_ms": 30_000, "duration_ms": 50_000, "data": { "app": "Visual Studio Code", "exe": "code.exe" } }] }),
+        );
+        app.clone().oneshot(req).await.unwrap();
+
+        let cur = body_json(app.clone().oneshot(get_req("/api/v1/current")).await.unwrap()).await;
+        assert_eq!(cur["type"].as_str(), Some("app"));
+        assert_eq!(cur["app"].as_str(), Some("Visual Studio Code"));
+
+        drop(app);
         drop(state);
         let _ = handle.join();
         cleanup(&path);

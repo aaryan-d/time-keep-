@@ -11,7 +11,10 @@
 //! Heartbeat merge (pinned v1 semantics, plan §13): on ingest, if the bucket's
 //! last event has the same `timestamp_ms` AND the exact same `data` JSON string
 //! → extend it (`duration_ms = max(existing, incoming)`) and count as merged;
-//! otherwise insert a new row. Cache writes and queue appends happen in ONE
+//! otherwise insert a new row. A LATE-DETAIL arrival (same ts, data = the old
+//! data plus `detail`/`detail_kind` keys — audit finding 5) also MERGES: the
+//! richer data wins and duration extends to max, instead of inserting a
+//! duplicate overlapping row. Cache writes and queue appends happen in ONE
 //! transaction per flush, so nothing is ever cached-but-not-queued (or vice
 //! versa).
 
@@ -98,6 +101,8 @@ struct WriteStmts<'c> {
     event_insert: rusqlite::Statement<'c>,
     last_event: rusqlite::Statement<'c>,
     event_extend: rusqlite::Statement<'c>,
+    /// Late-detail merge: richer data wins + duration extends to max (audit finding 5).
+    event_merge_detail: rusqlite::Statement<'c>,
     queue_insert: rusqlite::Statement<'c>,
     queue_delete: rusqlite::Statement<'c>,
     purge_events: rusqlite::Statement<'c>,
@@ -561,6 +566,9 @@ fn prepare_writer_stmts<'c>(conn: &'c Connection) -> rusqlite::Result<WriteStmts
              WHERE bucket_id = ?1 ORDER BY timestamp_ms DESC, id DESC LIMIT 1",
         )?,
         event_extend: conn.prepare("UPDATE events SET duration_ms = MAX(duration_ms, ?2) WHERE id = ?1")?,
+        event_merge_detail: conn.prepare(
+            "UPDATE events SET duration_ms = MAX(duration_ms, ?2), data = ?3 WHERE id = ?1"
+        )?,
         queue_insert: conn.prepare(
             "INSERT INTO forward_queue(bucket, timestamp_ms, duration_ms, data, created_ms) \
              VALUES(?1, ?2, ?3, ?4, ?5)",
@@ -641,9 +649,10 @@ fn run_op<'c>(
 
 /// Heartbeat-merge ingest into the cache + raw append to the forward queue:
 /// same bucket last event with identical timestamp_ms and identical data JSON
-/// string → extend duration (max), count as merged; otherwise insert. Every
-/// event also gets a queue row (the server re-merges on its side). Returns
-/// (inserted, merged).
+/// string → extend duration (max), count as merged; a late-detail arrival (same
+/// ts, data = old data PLUS detail/detail_kind keys) → merge too (richer data
+/// wins, duration extends to max); otherwise insert. Every event also gets a
+/// queue row (the server re-merges on its side). Returns (inserted, merged).
 fn record_events<'c>(
     stmts: &mut WriteStmts<'c>,
     bucket_id: &str,
@@ -666,6 +675,16 @@ fn record_events<'c>(
                 stmts.event_extend.execute(params![last_id, ev.duration_ms])?;
                 merged += 1;
             }
+            // Late-detail arrival (audit finding 5): same ts, incoming data = the
+            // old data PLUS detail/detail_kind keys → MERGE into the existing row
+            // (richer data wins, duration extends to max) instead of inserting a
+            // duplicate overlapping row.
+            Some((last_id, last_ts, last_data))
+                if last_ts == ev.timestamp_ms && is_late_detail_extension(&last_data, &ev.data) =>
+            {
+                stmts.event_merge_detail.execute(params![last_id, ev.duration_ms, &ev.data])?;
+                merged += 1;
+            }
             _ => {
                 stmts.event_insert.execute(params![bucket_id, ev.timestamp_ms, ev.duration_ms, ev.data])?;
                 inserted += 1;
@@ -677,6 +696,36 @@ fn record_events<'c>(
     }
 
     Ok((inserted, merged))
+}
+
+/// True when `new_data` is the cached `old_data` PLUS late-arriving detail keys
+/// only (audit finding 5): every old key/value present unchanged in new, and any
+/// extra keys limited to `detail`/`detail_kind` — the extension's content-script
+/// enrichment that can arrive after the base event was cached. Both payloads must
+/// be JSON objects. Such an arrival MERGES into the existing row instead of
+/// inserting a duplicate overlapping one; anything else (changed values, other
+/// extra keys, fewer keys) falls through to a plain insert.
+fn is_late_detail_extension(old_data: &str, new_data: &str) -> bool {
+    let old: Value = match serde_json::from_str(old_data) {
+        Ok(v) => v,
+        Err(_) => return false,
+    };
+    let new: Value = match serde_json::from_str(new_data) {
+        Ok(v) => v,
+        Err(_) => return false,
+    };
+    let (Some(old_map), Some(new_map)) = (old.as_object(), new.as_object()) else {
+        return false;
+    };
+    if new_map.len() <= old_map.len() {
+        return false; // no enrichment keys added (exact duplicates merge via string equality)
+    }
+    for (key, value) in old_map {
+        if new_map.get(key) != Some(value) {
+            return false; // an existing field changed — not a late-detail arrival
+        }
+    }
+    new_map.keys().all(|key| old_map.contains_key(key) || key == "detail" || key == "detail_kind")
 }
 
 fn now_ms() -> i64 {
@@ -761,6 +810,76 @@ mod tests {
             .unwrap();
         assert_eq!((ins, mer), (1, 0));
         assert_eq!(db.queue_count(), 4);
+
+        drop(db);
+        let _ = handle.join();
+        remove_db_files(&path);
+    }
+
+    #[test]
+    fn late_detail_extension_detection() {
+        // Old data + detail/detail_kind → a late-detail arrival.
+        assert!(is_late_detail_extension(
+            r#"{"site":"YouTube","url":"https://youtube.com/watch?v=x"}"#,
+            r#"{"detail":"LTT","detail_kind":"channel","site":"YouTube","url":"https://youtube.com/watch?v=x"}"#,
+        ));
+        // detail only → also an arrival.
+        assert!(is_late_detail_extension(r#"{"a":1}"#, r#"{"a":1,"detail":"x"}"#));
+        // Exact duplicate (no new keys) → false; the string-equality path merges it.
+        assert!(!is_late_detail_extension(r#"{"a":1}"#, r#"{"a":1}"#));
+        // Extra key that is NOT detail/detail_kind → false.
+        assert!(!is_late_detail_extension(r#"{"a":1}"#, r#"{"a":1,"browser":"Chrome"}"#));
+        // An existing value changed → false (not a late-detail arrival).
+        assert!(!is_late_detail_extension(r#"{"a":1}"#, r#"{"a":2,"detail":"x"}"#));
+        // Fewer keys → false.
+        assert!(!is_late_detail_extension(r#"{"a":1,"b":2}"#, r#"{"a":1}"#));
+        // Non-object / unparseable payloads → false.
+        assert!(!is_late_detail_extension("not-json", r#"{"detail":"x"}"#));
+        assert!(!is_late_detail_extension(r#"{"a":1}"#, "[1,2]"));
+    }
+
+    #[tokio::test]
+    async fn late_detail_arrival_merges_instead_of_duplicating() {
+        // Audit finding 5: a detail arrival for an already-cached event (same ts,
+        // data = old + detail/detail_kind) must MERGE into the existing row —
+        // richer data wins, duration extends to max — not insert a duplicate.
+        let (db, handle, path) = test_db("latedetail");
+
+        // Base web event cached first (no detail yet).
+        let base = r#"{"site":"YouTube","url":"https://www.youtube.com/watch?v=x"}"#;
+        let (ins, mer) = db.record("aw-watcher-web", vec![ev(1_000, 500, base)]).await.unwrap();
+        assert_eq!((ins, mer), (1, 0));
+
+        // Late detail arrival: SAME ts, richer data → merged.
+        let richer = r#"{"detail":"LTT","detail_kind":"channel","site":"YouTube","url":"https://www.youtube.com/watch?v=x"}"#;
+        let (ins, mer) = db.record("aw-watcher-web", vec![ev(1_000, 900, richer)]).await.unwrap();
+        assert_eq!((ins, mer), (0, 1));
+
+        // A repeat of the enriched payload is an exact-string merge as before.
+        let (ins, mer) = db.record("aw-watcher-web", vec![ev(1_000, 300, richer)]).await.unwrap();
+        assert_eq!((ins, mer), (0, 1));
+
+        let last = db.last_event("aw-watcher-web").unwrap().unwrap();
+        assert_eq!(last.timestamp_ms, 1_000);
+        assert_eq!(last.duration_ms, 900); // max(500, 900, 300)
+        assert_eq!(last.data.get("detail").and_then(Value::as_str), Some("LTT"));
+        assert_eq!(last.data.get("detail_kind").and_then(Value::as_str), Some("channel"));
+
+        // Cache holds ONE row (no duplicate); the queue keeps all raw rows.
+        let cached = db.all_events_in_range(0, 10_000).unwrap();
+        assert_eq!(cached.len(), 1);
+        assert_eq!(db.queue_count(), 3);
+
+        // Guard: a genuinely different payload at the same ts (changed detail
+        // value) still inserts — only pure late-detail arrivals merge.
+        let (ins, mer) = db
+            .record(
+                "aw-watcher-web",
+                vec![ev(1_000, 100, r#"{"detail":"other","site":"YouTube","url":"https://www.youtube.com/watch?v=x"}"#)],
+            )
+            .await
+            .unwrap();
+        assert_eq!((ins, mer), (1, 0));
 
         drop(db);
         let _ = handle.join();

@@ -2,7 +2,9 @@
 //! ~10 s or when ≥50 rows are pending → POST /api/v2/ingest with the agent's
 //! API key. Failures keep the rows in the persisted `forward_queue` table and
 //! retry with exponential backoff (1 s → 60 s cap); the queue is retried on
-//! startup (first tick fires immediately) and periodically thereafter.
+//! startup (first tick fires immediately) and periodically thereafter. A 200
+//! response carrying `device_disabled:true` (§5.6) also HOLDS the queue — an
+//! ignored batch is never deleted, so buffered events survive until re-enable.
 //!
 //! Also hosts: the pause poller (GET /api/v2/pause every ~30 s), the pure
 //! backoff/merge helpers (unit-tested), and the `Sink` emit path shared by the
@@ -318,11 +320,24 @@ async fn run_relay(
             match attempt {
                 Ok(resp) if resp.status == 200 => {
                     // Honor the pause flag the server may return (§5.4).
+                    let mut device_disabled = false;
                     if let Ok(v) = serde_json::from_str::<Value>(&resp.body) {
                         if v.get("paused").and_then(Value::as_bool) == Some(true) && !runtime.paused() {
                             runtime.set_paused(true);
                             println!("[relay] server reports paused — capture suspended");
                         }
+                        // §5.6: a disabled device's batch is ignored entirely
+                        // (inserted 0, merged 0). HOLD the queue like the paused
+                        // path — skip queue_delete so buffered events survive
+                        // until the device is re-enabled instead of being dropped
+                        // silently (audit finding 11).
+                        device_disabled = v.get("device_disabled").and_then(Value::as_bool) == Some(true);
+                    }
+                    runtime.set_server_reachable(true);
+                    if device_disabled {
+                        failures = 0; // the server answered fine — only the DEVICE is disabled
+                        println!("[relay] server reports device disabled — queue held, buffered events retained for retry");
+                        break; // hold the queue: stop draining this cycle (rows stay queued)
                     }
                     let ids: Vec<i64> = rows.iter().map(|r| r.id).collect();
                     if let Err(e) = db.queue_delete(ids).await {
@@ -332,7 +347,6 @@ async fn run_relay(
                         println!("[relay] server reachable again — relay recovered");
                     }
                     failures = 0;
-                    runtime.set_server_reachable(true);
                 }
                 Ok(resp) => {
                     // HTTP answer → server reachable, but our request was refused.
@@ -600,5 +614,142 @@ mod tests {
         let long = "a".repeat(300);
         let t = truncate(&long, 200);
         assert_eq!(t.chars().count(), 201); // 200 chars + ellipsis
+    }
+
+    /// Minimal canned server: every POST /api/v2/ingest answers 200 with the
+    /// §5.6 disabled-device shape (`device_disabled:true`, nothing inserted).
+    /// Counts received ingest requests so tests can wait for the relay attempt.
+    fn spawn_device_disabled_server() -> (String, u16, Arc<AtomicUsize>) {
+        use std::io::{BufRead, BufReader, Read, Write};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind fake server");
+        let port = listener.local_addr().unwrap().port();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_thread = hits.clone();
+        std::thread::spawn(move || {
+            for conn in listener.incoming().take(8) {
+                if let Ok(mut stream) = conn {
+                    let hits = hits_thread.clone();
+                    std::thread::spawn(move || {
+                        let mut reader = BufReader::new(stream.try_clone().unwrap());
+                        let mut content_length = 0usize;
+                        loop {
+                            let mut line = String::new();
+                            if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                                return;
+                            }
+                            if let Some((name, value)) = line.split_once(':') {
+                                if name.trim().to_ascii_lowercase() == "content-length" {
+                                    content_length = value.trim().parse().unwrap_or(0);
+                                }
+                            }
+                            if line == "\r\n" {
+                                break;
+                            }
+                        }
+                        let mut body = vec![0u8; content_length];
+                        if content_length > 0 {
+                            let _ = reader.read_exact(&mut body);
+                        }
+                        hits.fetch_add(1, Ordering::Relaxed);
+                        let payload = r#"{"paused":false,"inserted":0,"merged":0,"rejected":0,"device_disabled":true}"#;
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+                            payload.len()
+                        );
+                        let _ = stream.write_all(resp.as_bytes());
+                        let _ = stream.flush();
+                    });
+                }
+            }
+        });
+        ("127.0.0.1".to_string(), port, hits)
+    }
+
+    /// Open a uniquely-named temp DB for relay tests (mirrors db.rs's test_db).
+    fn relay_test_db(name: &str) -> (Db, std::thread::JoinHandle<()>, std::path::PathBuf) {
+        use std::sync::atomic::{AtomicU32, Ordering as AtomicOrdering};
+        static COUNTER: AtomicU32 = AtomicU32::new(0);
+        let path = std::env::temp_dir().join(format!(
+            "activity-timer-agent-relay-test-{}-{}-{}.db",
+            name,
+            std::process::id(),
+            COUNTER.fetch_add(1, AtomicOrdering::Relaxed)
+        ));
+        let _ = std::fs::remove_file(&path);
+        let (db, handle) = Db::open(&path).expect("open test db");
+        (db, handle, path)
+    }
+
+    fn cleanup_db_files(path: &std::path::Path) {
+        let _ = std::fs::remove_file(path);
+        let _ = std::fs::remove_file(format!("{}-wal", path.display()));
+        let _ = std::fs::remove_file(format!("{}-shm", path.display()));
+    }
+
+    #[tokio::test]
+    async fn device_disabled_holds_queue_rows() {
+        // Audit finding 11: a 200 with device_disabled:true must NOT delete queue
+        // rows — the server ignored the batch entirely (inserted 0), so deleting
+        // them would silently drop buffered events. The queue is held for retry.
+        let (host, port, hits) = spawn_device_disabled_server();
+        let (db, handle, path) = relay_test_db("disabled");
+        db.record(
+            "aw-watcher-window",
+            vec![RawEvent {
+                timestamp_ms: 1_000,
+                duration_ms: 500,
+                data: r#"{"app":"Chrome","title":"t"}"#.to_string(),
+            }],
+        )
+        .await
+        .unwrap();
+        assert_eq!(db.queue_count(), 1);
+
+        let mut cfg = crate::config::unit_test_config();
+        cfg.server_host = host;
+        cfg.server_port = port;
+        cfg.api_key = "atk-test".to_string();
+        let shared_cfg = SharedConfig::new(cfg);
+        let runtime = Arc::new(RuntimeFlags::new());
+        let (notify_tx, notify_rx) = mpsc::channel(1);
+        let (shutdown_tx, shutdown_rx) = mpsc::channel(1);
+        let sink = Sink::new(db.clone(), notify_tx);
+
+        let task = tokio::spawn(run_relay(
+            db.clone(),
+            shared_cfg,
+            "dev-test".to_string(),
+            "TEST-PC".to_string(),
+            "windows-x86_64".to_string(),
+            0,
+            "UTC".to_string(),
+            runtime.clone(),
+            sink,
+            notify_rx,
+            shutdown_rx,
+        ));
+
+        // Wait (bounded) for the relay's first ingest attempt to land.
+        let mut waited = 0u32;
+        while hits.load(Ordering::Relaxed) == 0 && waited < 100 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            waited += 1;
+        }
+        assert!(hits.load(Ordering::Relaxed) >= 1, "relay never posted to the server");
+
+        // The queue is HELD: the ignored batch's rows are still queued …
+        assert_eq!(db.queue_count(), 1);
+        assert!(runtime.server_reachable());
+
+        shutdown_tx.send(()).await.unwrap();
+        let _ = task.await;
+
+        // … and stay held even after the shutdown flush attempt (also disabled).
+        assert_eq!(db.queue_count(), 1);
+
+        drop(db);
+        let _ = handle.join();
+        cleanup_db_files(&path);
     }
 }
