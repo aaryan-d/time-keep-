@@ -16,7 +16,7 @@ use crate::db::{CategoryInsert, GoalInsert, GoalUpdate};
 use crate::error::AppError;
 use crate::state::AppState;
 use crate::timeutil;
-use crate::{BUCKET_WEB, BUCKET_WINDOW};
+use crate::{BUCKET_AFK, BUCKET_WEB, BUCKET_WINDOW};
 
 // ---------------------------------------------------------------------------
 // Categories (§5.6: GET/PUT — PUT replaces the rule set)
@@ -241,6 +241,123 @@ struct GoalUpdateIn {
 const GOAL_DIRECTIONS: &[&str] = &["more", "less"];
 const GOAL_KINDS: &[&str] = &["category", "app", "site", "total"];
 
+// ---------------------------------------------------------------------------
+// Goal schedules (§20.1 S12 — EVALUATED, not dropped)
+//
+// `schedule` is a JSON object (plan §4) with optional keys:
+//   "days"  — array of weekday names ("mon".."sun", full names accepted,
+//             case-insensitive) OR integers 0-6 in JS convention (Sunday=0).
+//   "hours" — array of [startHour, endHour) local-hour pairs (0-24, start<end).
+// Absent/null/empty keys = unrestricted. Evaluation is per activity piece at
+// its START instant (local day-of-week + hour). The write path 400s malformed
+// shapes; evaluation treats unparseable legacy values as unrestricted.
+// ---------------------------------------------------------------------------
+
+fn weekday_index(s: &str) -> Option<i64> {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "sun" | "sunday" => Some(0),
+        "mon" | "monday" => Some(1),
+        "tue" | "tuesday" => Some(2),
+        "wed" | "wednesday" => Some(3),
+        "thu" | "thursday" => Some(4),
+        "fri" | "friday" => Some(5),
+        "sat" | "saturday" => Some(6),
+        _ => None,
+    }
+}
+
+/// Parse `days` → JS weekday indices (Sun=0..Sat=6). None = malformed.
+fn parse_schedule_days(v: &Value) -> Option<Vec<i64>> {
+    let arr = match v.get("days") {
+        None | Some(Value::Null) => return Some(Vec::new()), // absent → unrestricted
+        Some(Value::Array(a)) => a,
+        Some(_) => return None,
+    };
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr {
+        match item {
+            Value::Number(n) => match n.as_i64() {
+                Some(d) if (0..=6).contains(&d) => out.push(d),
+                _ => return None,
+            },
+            Value::String(s) => match weekday_index(s) {
+                Some(d) => out.push(d),
+                None => return None,
+            },
+            _ => return None,
+        }
+    }
+    Some(out)
+}
+
+/// Parse `hours` → [(start, end)] local-hour windows. None = malformed.
+fn parse_schedule_hours(v: &Value) -> Option<Vec<(i64, i64)>> {
+    let arr = match v.get("hours") {
+        None | Some(Value::Null) => return Some(Vec::new()),
+        Some(Value::Array(a)) => a,
+        Some(_) => return None,
+    };
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr {
+        let pair = match item.as_array() {
+            Some(p) if p.len() == 2 => p,
+            _ => return None,
+        };
+        match (pair[0].as_i64(), pair[1].as_i64()) {
+            (Some(a), Some(b)) if (0..=24).contains(&a) && (0..=24).contains(&b) && a < b => out.push((a, b)),
+            _ => return None,
+        }
+    }
+    Some(out)
+}
+
+/// True when instant `ms` (local time at `offset_ms`) falls inside the goal's
+/// schedule. Unparseable/legacy values count as unrestricted (defensive).
+fn schedule_ok(schedule: Option<&str>, ms: i64, offset_ms: i64) -> bool {
+    let Some(s) = schedule else { return true };
+    let v = match serde_json::from_str::<Value>(s) {
+        Ok(v) => v,
+        Err(_) => return true,
+    };
+    if v.as_object().is_none() {
+        return true;
+    }
+    if let Some(days) = parse_schedule_days(&v) {
+        if !days.is_empty() {
+            // JS weekday convention: 1970-01-01 was a Thursday (getDay == 4).
+            let dow = (timeutil::local_day_index(ms, offset_ms).rem_euclid(7) + 4) % 7;
+            if !days.contains(&dow) {
+                return false;
+            }
+        }
+    }
+    if let Some(hours) = parse_schedule_hours(&v) {
+        if !hours.is_empty() {
+            let h = timeutil::local_hour(ms, offset_ms);
+            if !hours.iter().any(|&(a, b)| h >= a && h < b) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// Write-path validation (§5.6): schedule must be an object with well-formed
+/// days/hours when present.
+fn validate_schedule(s: &Value) -> Result<(), AppError> {
+    if parse_schedule_days(s).is_none() {
+        return Err(AppError::bad_request(
+            "schedule.days must be an array of weekday names (mon..sun) or integers 0-6 (Sunday=0)",
+        ));
+    }
+    if parse_schedule_hours(s).is_none() {
+        return Err(AppError::bad_request(
+            "schedule.hours must be an array of [startHour, endHour) pairs (0-24, start < end)",
+        ));
+    }
+    Ok(())
+}
+
 fn validate_goal_in(name: &str, direction: &str, target_ms: i64, kind: &str, schedule: Option<&Value>) -> Result<(), AppError> {
     if name.trim().is_empty() || name.len() > 128 {
         return Err(AppError::bad_request("goal name must be 1-128 characters"));
@@ -256,10 +373,11 @@ fn validate_goal_in(name: &str, direction: &str, target_ms: i64, kind: &str, sch
     }
     // target_ref presence is checked by callers (they have the merged value).
     if let Some(s) = schedule {
-        // schedule must be a JSON object when present (days/hours shape is free-form).
+        // schedule must be a JSON object when present (days/hours shape checked).
         if !s.is_object() {
             return Err(AppError::bad_request("schedule must be a JSON object"));
         }
+        validate_schedule(s)?;
     }
     Ok(())
 }
@@ -393,15 +511,19 @@ pub async fn goals_progress(
     // One row fetch serves all goals. Goal progress uses the SAME active-time
     // math as the summary: idle overlaps clipped out and browser-exe window
     // rows cancelled against same-device web intervals, so goals never count
-    // time the dashboard excludes.
+    // time the dashboard excludes. Open (dur-0) segments extended first (§20.1
+    // S1) so live activity counts toward goals too.
+    let now = timeutil::now_ms();
     let rows = state.db.events_in_range(principal.user_id, start, end, None)?;
+    let last_seen = state.db.device_last_seen(principal.user_id)?;
+    let rows = crate::api::analytics::extend_open_segments(rows, now, end, &last_seen);
     let rules = crate::api::analytics::load_rules(&state.db, principal.user_id)?;
     let idle = crate::api::analytics::idle_intervals_from(&rows);
     let web_by_device: HashMap<String, Vec<(i64, i64)>> = crate::api::analytics::web_intervals_by_device(&rows);
 
     let mut out = Vec::with_capacity(goals.len());
     for g in &goals {
-        let current_ms = goal_current_ms(&rows, &rules, &idle, &web_by_device, g);
+        let current_ms = goal_current_ms(&rows, &rules, &idle, &web_by_device, g, offset);
         let pct = if g.target_ms > 0 { (current_ms as f64 / g.target_ms as f64) * 100.0 } else { 0.0 };
         let hit = if g.direction == "more" { current_ms >= g.target_ms } else { current_ms <= g.target_ms };
         out.push(json!({
@@ -417,51 +539,57 @@ pub async fn goals_progress(
 
 /// Current ms for one goal over the fetched rows — ACTIVE-clipped exactly like
 /// the summary (idle overlaps removed; browser-exe window rows cancelled against
-/// same-device web events). Only active-bucket rows count: afk rows (idle or
-/// not-idle) never contribute, so a "total" goal equals the summary's tracked ms.
+/// same-device web events). afk rows never contribute, so a "total" goal equals
+/// the summary's tracked ms. §20.1 S14: custom-bucket rows count as ACTIVE too
+/// (consistent with every other consumer — only afk is excluded). §20.1 S12:
+/// the goal `schedule` filters pieces by their start instant (local weekday +
+/// hour windows).
 fn goal_current_ms(
     rows: &[crate::db::EventRow],
     rules: &[CategoryRule],
     idle: &[(i64, i64)],
     web_by_device: &HashMap<String, Vec<(i64, i64)>>,
     g: &crate::db::GoalRow,
+    offset_ms: i64,
 ) -> i64 {
     let mut total = 0i64;
     for row in rows {
-        if row.bucket_id != BUCKET_WINDOW && row.bucket_id != BUCKET_WEB {
+        if row.bucket_id == BUCKET_AFK {
             continue; // afk idle / not-idle rows never count toward goals
         }
-        let dur = crate::api::analytics::effective_ms(row, idle, web_by_device);
-        if dur <= 0 {
-            continue;
-        }
-        match g.target_kind.as_str() {
-            "total" => total += dur,
-            "category" => {
-                let ref_name = g.target_ref.as_deref().unwrap_or("");
-                // target_ref may be a category name (or numeric id).
-                let matched = categorize(rules, &row.data).is_some_and(|r| {
-                    r.name.eq_ignore_ascii_case(ref_name) || r.id.to_string() == ref_name
-                });
-                if matched {
-                    total += dur;
-                }
+        for (s, e) in crate::api::analytics::effective_intervals(row, idle, web_by_device) {
+            if !schedule_ok(g.schedule.as_deref(), s, offset_ms) {
+                continue; // piece outside the goal's schedule window
             }
-            "app" => {
-                let app = row.data.get("app").and_then(Value::as_str).unwrap_or("");
-                if app.eq_ignore_ascii_case(g.target_ref.as_deref().unwrap_or("")) && row.bucket_id == BUCKET_WINDOW {
-                    total += dur;
+            let dur = e - s;
+            match g.target_kind.as_str() {
+                "total" => total += dur,
+                "category" => {
+                    let ref_name = g.target_ref.as_deref().unwrap_or("");
+                    // target_ref may be a category name (or numeric id).
+                    let matched = categorize(rules, &row.data).is_some_and(|r| {
+                        r.name.eq_ignore_ascii_case(ref_name) || r.id.to_string() == ref_name
+                    });
+                    if matched {
+                        total += dur;
+                    }
                 }
-            }
-            "site" => {
-                let site = row.data.get("site").and_then(Value::as_str).unwrap_or("");
-                let domain = row.data.get("domain").and_then(Value::as_str).unwrap_or("");
-                let want = g.target_ref.as_deref().unwrap_or("");
-                if row.bucket_id == BUCKET_WEB && (site.eq_ignore_ascii_case(want) || domain.eq_ignore_ascii_case(want)) {
-                    total += dur;
+                "app" => {
+                    let app = row.data.get("app").and_then(Value::as_str).unwrap_or("");
+                    if app.eq_ignore_ascii_case(g.target_ref.as_deref().unwrap_or("")) && row.bucket_id == BUCKET_WINDOW {
+                        total += dur;
+                    }
                 }
+                "site" => {
+                    let site = row.data.get("site").and_then(Value::as_str).unwrap_or("");
+                    let domain = row.data.get("domain").and_then(Value::as_str).unwrap_or("");
+                    let want = g.target_ref.as_deref().unwrap_or("");
+                    if row.bucket_id == BUCKET_WEB && (site.eq_ignore_ascii_case(want) || domain.eq_ignore_ascii_case(want)) {
+                        total += dur;
+                    }
+                }
+                _ => {}
             }
-            _ => {}
         }
     }
     total

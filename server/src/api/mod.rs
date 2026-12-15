@@ -203,14 +203,19 @@ pub fn resolve_range(
     Ok((start, end))
 }
 
-/// Client IP for rate limiting: X-Forwarded-For first hop, else the socket
-/// address injected by `into_make_service_with_connect_info`, else "unknown".
-pub fn client_ip(req: &Request, headers: &HeaderMap) -> String {
-    if let Some(v) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()) {
-        if let Some(first) = v.split(',').next() {
-            let s = first.trim();
-            if !s.is_empty() {
-                return s.to_string();
+/// Client IP for rate limiting (§20.1 S2): the socket address injected by
+/// `into_make_service_with_connect_info` — X-Forwarded-For is trusted ONLY when
+/// the server runs behind a configured proxy (`--trust-proxy` /
+/// `ACTIVITY_TRUST_PROXY`), because the header is client-forgeable otherwise
+/// (a brute-forcer could rotate it to dodge the per-IP limit).
+pub fn client_ip(req: &Request, headers: &HeaderMap, trust_proxy: bool) -> String {
+    if trust_proxy {
+        if let Some(v) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()) {
+            if let Some(first) = v.split(',').next() {
+                let s = first.trim();
+                if !s.is_empty() {
+                    return s.to_string();
+                }
             }
         }
     }

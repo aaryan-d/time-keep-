@@ -24,6 +24,8 @@ static COUNTER: AtomicU32 = AtomicU32::new(0);
 struct Resp {
     status: StatusCode,
     body: Value,
+    /// Raw body as text (CSV exports aren't JSON — tests read this).
+    text: String,
     content_type: String,
 }
 
@@ -41,7 +43,7 @@ async fn test_app_seeded(name: &str, admin_user: &str, admin_pass: &str) -> (axu
     let db = Db::open(&path).expect("open test db");
     let hash = auth::hash_password(admin_pass).unwrap();
     db.create_user(admin_user, &hash, "admin").await.unwrap();
-    let state = AppState::new(db, 5600);
+    let state = AppState::new(db, 5600, false);
     (api::build_app(state), path)
 }
 
@@ -55,12 +57,13 @@ async fn send(app: &mut axum::Router, req: Request<Body>) -> Resp {
         .unwrap_or("")
         .to_string();
     let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    let text = String::from_utf8_lossy(&bytes).to_string();
     let parsed: Value = if bytes.is_empty() {
         Value::Null
     } else {
         serde_json::from_slice(&bytes).unwrap_or(Value::Null)
     };
-    Resp { status, body: parsed, content_type }
+    Resp { status, body: parsed, text, content_type }
 }
 
 async fn call(app: &mut axum::Router, method: Method, uri: &str, token: Option<&str>, body: Option<Value>) -> Resp {
@@ -81,6 +84,21 @@ async fn call_xapikey(app: &mut axum::Router, method: Method, uri: &str, key: &s
         Some(b) => builder.header("content-type", "application/json").body(Body::from(b.to_string())).unwrap(),
         None => builder.body(Body::empty()).unwrap(),
     };
+    send(app, req).await
+}
+
+/// Login from a specific ConnectInfo socket IP (rate-limit tests — §20.1 S2).
+async fn login_from(app: &mut axum::Router, ip: &str, username: &str, password: &str, xff: Option<&str>) -> Resp {
+    let addr: std::net::SocketAddr = format!("{ip}:9999").parse().expect("test ip");
+    let mut builder = Request::builder()
+        .method(Method::POST)
+        .uri("/api/v2/auth/login")
+        .header("content-type", "application/json");
+    if let Some(h) = xff {
+        builder = builder.header("x-forwarded-for", h);
+    }
+    let mut req = builder.body(Body::from(json!({ "username": username, "password": password }).to_string())).unwrap();
+    req.extensions_mut().insert(axum::extract::connect_info::ConnectInfo(addr));
     send(app, req).await
 }
 
@@ -1765,4 +1783,677 @@ async fn late_detail_arrival_merges_not_duplicates() {
     let web_rows: Vec<&Value> = rows.iter().filter(|row| row["type"] == json!("browser")).collect();
     assert_eq!(web_rows.len(), 1, "late detail must merge, not add a second export row");
     assert_eq!(web_rows[0]["duration_ms"].as_i64().unwrap(), 60_000);
+}
+
+/// §20.1 S1: OPEN (dur-0) segments count in ALL range analytics — summary
+/// totals + the idle union, timeline segments, and /current's open flag —
+/// capped by the requested range end (device last_seen ≈ now here).
+#[tokio::test]
+async fn open_segments_count_in_range_analytics() {
+    let (mut app, _path) = test_app_seeded("open-seg", "admin", "admin-pass-1").await;
+    let r = call(
+        &mut app,
+        Method::POST,
+        "/api/v2/auth/login",
+        None,
+        Some(json!({ "username": "admin", "password": "admin-pass-1" })),
+    )
+    .await;
+    let token = r.body["token"].as_str().unwrap().to_string();
+
+    let now = timeutil::now_ms();
+    // Open Chrome window segment at now-60s (dur 0) + OPEN idle afk at now-40s.
+    let r = call(
+        &mut app,
+        Method::POST,
+        "/api/v2/ingest",
+        Some(&token),
+        Some(json!({
+            "device": { "id": "dev-open" },
+            "events": [
+                { "bucket": "aw-watcher-window", "timestamp_ms": now - 60_000, "duration_ms": 0,
+                  "data": { "app": "Chrome", "title": "docs" } },
+                { "bucket": "aw-watcher-afk", "timestamp_ms": now - 40_000, "duration_ms": 0,
+                  "data": { "status": "idle" } },
+            ],
+        })),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert_eq!(r.body["inserted"], json!(2));
+
+    // Range ends 30 s after the window start (in the past) → deterministic caps.
+    let end = now - 30_000;
+
+    // ---- summary: open segment counted, idle union includes the open idle ---
+    let r = call(
+        &mut app,
+        Method::GET,
+        &format!("/api/v2/summary?start_ms=0&end_ms={end}&device=dev-open"),
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK);
+    // Chrome extended to `end`: [now-60s, now-30s] = 30 s raw; idle union
+    // [now-40s, now-30s] = 10 s clips it → active 20 s.
+    assert_eq!(r.body["total_ms"].as_i64().unwrap(), 20_000, "open segment must count (range-capped)");
+    assert_eq!(r.body["idle_ms"].as_i64().unwrap(), 10_000, "open idle segment joins the idle union");
+    let by_app = r.body["by_app"].as_array().unwrap();
+    assert_eq!(by_app[0]["name"], json!("Chrome"));
+    assert_eq!(by_app[0]["ms"], json!(20_000));
+
+    // ---- timeline: Chrome split by the idle gap; idle segment rendered ------
+    let r = call(
+        &mut app,
+        Method::GET,
+        &format!("/api/v2/timeline?start_ms=0&end_ms={end}&device=dev-open"),
+        Some(&token),
+        None,
+    )
+    .await;
+    let intervals = r.body["intervals"].as_array().unwrap();
+    let chrome = intervals.iter().find(|t| t["name"] == json!("Chrome")).expect("Chrome segment");
+    assert_eq!(chrome["start_ms"].as_i64().unwrap(), now - 60_000);
+    assert_eq!(chrome["end_ms"].as_i64().unwrap(), now - 40_000, "idle overlap clipped out");
+    let idle = intervals.iter().find(|t| t["type"] == json!("idle")).expect("idle segment");
+    assert_eq!(idle["start_ms"].as_i64().unwrap(), now - 40_000);
+    assert_eq!(idle["end_ms"].as_i64().unwrap(), end);
+
+    // ---- /current: open=true + continuous elapsed ---------------------------
+    let r = call(&mut app, Method::GET, "/api/v2/current?device=dev-open", Some(&token), None).await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert_eq!(r.body["type"], json!("app"));
+    assert_eq!(r.body["app"], json!("Chrome"));
+    assert_eq!(r.body["open"], json!(true), "dur-0 agent row is an OPEN segment");
+    assert!(r.body["duration_ms"].as_i64().unwrap() >= 60_000);
+}
+
+/// §20.1 S2: X-Forwarded-For is NOT trusted by default — forged XFF headers
+/// cannot create separate rate-limit buckets (ConnectInfo IPs are used). The
+/// per-username limit stops distributed brute force against one account.
+#[tokio::test]
+async fn login_rate_limit_ignores_xff_and_limits_per_username() {
+    let (mut app, _path) = test_app_seeded("xff", "admin", "admin-pass-1").await;
+
+    // (a) 6 attempts, 6 DIFFERENT real IPs, 6 different usernames, all forging
+    // the SAME XFF "1.2.3.4". If XFF were trusted they would all bucket under
+    // one IP → 429 on the 6th. Ignored → every attempt stays under both limits.
+    for i in 0..6 {
+        let r = login_from(&mut app, &format!("10.0.0.{}", i + 1), &format!("ghost{i}"), "nope", Some("1.2.3.4")).await;
+        assert_ne!(r.status, StatusCode::TOO_MANY_REQUESTS, "XFF must not bucket attempts together (attempt {i})");
+        assert_eq!(r.status, StatusCode::UNAUTHORIZED);
+    }
+
+    // (b) 6 attempts from 6 DIFFERENT IPs against ONE username → per-username
+    // limit trips on the 6th even though each IP only made one attempt.
+    for i in 0..5 {
+        let r = login_from(&mut app, &format!("10.1.0.{}", i + 1), "admin", "nope", None).await;
+        assert_eq!(r.status, StatusCode::UNAUTHORIZED, "attempt {i} under the username limit");
+    }
+    let r = login_from(&mut app, "10.1.0.6", "admin", "nope", None).await;
+    assert_eq!(r.status, StatusCode::TOO_MANY_REQUESTS, "per-username limit must trip");
+    assert_eq!(r.body["error"]["code"], json!("rate_limited"));
+}
+
+/// §20.1 S3: an admin password reset invalidates that user's sessions — the
+/// old token dies immediately; a fresh login still works.
+#[tokio::test]
+async fn password_reset_invalidates_sessions() {
+    let (mut app, _path) = test_app_seeded("pwreset", "admin", "admin-pass-1").await;
+    let r = call(
+        &mut app,
+        Method::POST,
+        "/api/v2/auth/login",
+        None,
+        Some(json!({ "username": "admin", "password": "admin-pass-1" })),
+    )
+    .await;
+    let admin_token = r.body["token"].as_str().unwrap().to_string();
+
+    let r = call(
+        &mut app,
+        Method::POST,
+        "/api/v2/admin/users",
+        Some(&admin_token),
+        Some(json!({ "username": "alice", "password": "alice-pass-1" })),
+    )
+    .await;
+    let alice_id = r.body["user"]["id"].as_i64().unwrap();
+
+    let r = call(
+        &mut app,
+        Method::POST,
+        "/api/v2/auth/login",
+        None,
+        Some(json!({ "username": "alice", "password": "alice-pass-1" })),
+    )
+    .await;
+    let alice_token = r.body["token"].as_str().unwrap().to_string();
+    let r = call(&mut app, Method::GET, "/api/v2/auth/me", Some(&alice_token), None).await;
+    assert_eq!(r.status, StatusCode::OK);
+
+    // Admin resets alice's password.
+    let r = call(
+        &mut app,
+        Method::PUT,
+        &format!("/api/v2/admin/users/{alice_id}"),
+        Some(&admin_token),
+        Some(json!({ "password": "alice-pass-2" })),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK);
+
+    // The OLD session is dead.
+    let r = call(&mut app, Method::GET, "/api/v2/auth/me", Some(&alice_token), None).await;
+    assert_eq!(r.status, StatusCode::UNAUTHORIZED, "password reset must invalidate sessions");
+
+    // Fresh login with the new password works.
+    let r = call(
+        &mut app,
+        Method::POST,
+        "/api/v2/auth/login",
+        None,
+        Some(json!({ "username": "alice", "password": "alice-pass-2" })),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK);
+}
+
+/// §20.1 S5: /analytics/daily and /analytics/trends HONOR the category param
+/// (the UI sends it; it was previously ignored).
+#[tokio::test]
+async fn daily_and_trends_honor_category_param() {
+    let (mut app, _path) = test_app_seeded("catparam", "admin", "admin-pass-1").await;
+    let r = call(
+        &mut app,
+        Method::POST,
+        "/api/v2/auth/login",
+        None,
+        Some(json!({ "username": "admin", "password": "admin-pass-1" })),
+    )
+    .await;
+    let token = r.body["token"].as_str().unwrap().to_string();
+
+    let now = timeutil::now_ms();
+    let base = now - 2 * timeutil::DAY_MS; // safely in the past
+    let range_end = now + 60_000;
+
+    // Chrome window (Uncategorized — no preset matches) + github.com web (Dev).
+    let r = call(
+        &mut app,
+        Method::POST,
+        "/api/v2/ingest",
+        Some(&token),
+        Some(json!({
+            "device": { "id": "dev-cat" },
+            "events": [
+                { "bucket": "aw-watcher-window", "timestamp_ms": base, "duration_ms": 30_000,
+                  "data": { "app": "Chrome", "title": "docs" } },
+                { "bucket": "aw-watcher-web", "timestamp_ms": base + 3_600_000, "duration_ms": 20_000,
+                  "data": { "url": "https://github.com/aaryan-d/time-keep-" } },
+            ],
+        })),
+    )
+    .await;
+    assert_eq!(r.body["inserted"], json!(2));
+
+    // daily unfiltered: 30 s + 20 s.
+    let r = call(
+        &mut app,
+        Method::GET,
+        &format!("/api/v2/analytics/daily?start_ms=0&end_ms={range_end}"),
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK);
+    let sum: i64 = r.body["days"].as_array().unwrap().iter().filter_map(|d| d["total_ms"].as_i64()).sum();
+    assert_eq!(sum, 50_000);
+
+    // daily category=Dev: only the github web time.
+    let r = call(
+        &mut app,
+        Method::GET,
+        &format!("/api/v2/analytics/daily?start_ms=0&end_ms={range_end}&category=Dev"),
+        Some(&token),
+        None,
+    )
+    .await;
+    let sum: i64 = r.body["days"].as_array().unwrap().iter().filter_map(|d| d["total_ms"].as_i64()).sum();
+    assert_eq!(sum, 20_000);
+
+    // trends (day granularity), unfiltered vs category=Dev.
+    let r = call(
+        &mut app,
+        Method::GET,
+        &format!("/api/v2/analytics/trends?start_ms=0&end_ms={range_end}&granularity=day"),
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK);
+    let sum: i64 = r.body["periods"].as_array().unwrap().iter().filter_map(|p| p["total_ms"].as_i64()).sum();
+    assert_eq!(sum, 50_000);
+
+    let r = call(
+        &mut app,
+        Method::GET,
+        &format!("/api/v2/analytics/trends?start_ms=0&end_ms={range_end}&granularity=day&category=Dev"),
+        Some(&token),
+        None,
+    )
+    .await;
+    let sum: i64 = r.body["periods"].as_array().unwrap().iter().filter_map(|p| p["total_ms"].as_i64()).sum();
+    assert_eq!(sum, 20_000);
+}
+
+/// §20.1 S9: out-of-range ingest `tz_offset_min` is DROPPED (device stays
+/// NULL); in-range values are stored.
+#[tokio::test]
+async fn ingest_tz_offset_out_of_range_dropped() {
+    let (mut app, _path) = test_app_seeded("tzval", "admin", "admin-pass-1").await;
+    let r = call(
+        &mut app,
+        Method::POST,
+        "/api/v2/auth/login",
+        None,
+        Some(json!({ "username": "admin", "password": "admin-pass-1" })),
+    )
+    .await;
+    let token = r.body["token"].as_str().unwrap().to_string();
+
+    let now = timeutil::now_ms();
+    // Out-of-range (5000) → dropped.
+    let r = call(
+        &mut app,
+        Method::POST,
+        "/api/v2/ingest",
+        Some(&token),
+        Some(json!({
+            "device": { "id": "dev-tzbad", "tz_offset_min": 5000 },
+            "events": [{ "bucket": "aw-watcher-window", "timestamp_ms": now - 10_000, "duration_ms": 1_000, "data": { "app": "A" } }],
+        })),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK);
+    // In-range (-330) → stored.
+    let r = call(
+        &mut app,
+        Method::POST,
+        "/api/v2/ingest",
+        Some(&token),
+        Some(json!({
+            "device": { "id": "dev-tzok", "tz_offset_min": -330 },
+            "events": [{ "bucket": "aw-watcher-window", "timestamp_ms": now - 10_000, "duration_ms": 1_000, "data": { "app": "A" } }],
+        })),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK);
+
+    let r = call(&mut app, Method::GET, "/api/v2/devices", Some(&token), None).await;
+    let devs = r.body["devices"].as_array().unwrap();
+    let bad = devs.iter().find(|d| d["id"] == json!("dev-tzbad")).unwrap();
+    assert!(bad["tz_offset_min"].is_null(), "out-of-range tz must be dropped (NULL)");
+    let ok = devs.iter().find(|d| d["id"] == json!("dev-tzok")).unwrap();
+    assert_eq!(ok["tz_offset_min"], json!(-330));
+}
+
+/// §20.1 S11: a late `browser` arrival (enrichment-only extra key) MERGES into
+/// the existing row — not a duplicate (browser dimension adopted).
+#[tokio::test]
+async fn late_browser_arrival_merges() {
+    let (mut app, _path) = test_app_seeded("browser-late", "admin", "admin-pass-1").await;
+    let r = call(
+        &mut app,
+        Method::POST,
+        "/api/v2/auth/login",
+        None,
+        Some(json!({ "username": "admin", "password": "admin-pass-1" })),
+    )
+    .await;
+    let token = r.body["token"].as_str().unwrap().to_string();
+
+    let now = timeutil::now_ms();
+    let base = now - 300_000;
+    let range_end = now + 60_000;
+
+    // First arrival WITHOUT browser (site-only /watch).
+    let r = call(
+        &mut app,
+        Method::POST,
+        "/api/v2/ingest",
+        Some(&token),
+        Some(json!({
+            "device": { "id": "dev-bl" },
+            "events": [{ "bucket": "aw-watcher-web", "timestamp_ms": base, "duration_ms": 60_000,
+                         "data": { "url": "https://youtube.com/watch?v=abc" } }],
+        })),
+    )
+    .await;
+    assert_eq!(r.body["inserted"], json!(1));
+
+    // Late browser field at the SAME ts → merge.
+    let r = call(
+        &mut app,
+        Method::POST,
+        "/api/v2/ingest",
+        Some(&token),
+        Some(json!({
+            "device": { "id": "dev-bl" },
+            "events": [{ "bucket": "aw-watcher-web", "timestamp_ms": base, "duration_ms": 45_000,
+                         "data": { "url": "https://youtube.com/watch?v=abc", "browser": "Librewolf" } }],
+        })),
+    )
+    .await;
+    assert_eq!(r.body["inserted"], json!(0), "browser arrival must not duplicate");
+    assert_eq!(r.body["merged"], json!(1));
+
+    let r = call(
+        &mut app,
+        Method::GET,
+        &format!("/api/v2/summary?start_ms=0&end_ms={range_end}&device=dev-bl"),
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(r.body["total_ms"].as_i64().unwrap(), 60_000, "max end kept");
+    let by_site = r.body["by_site"].as_array().unwrap();
+    assert_eq!(by_site.len(), 1);
+    assert_eq!(by_site[0]["name"], json!("YouTube"));
+    assert_eq!(r.body["by_browser"], json!([{"browser": "Librewolf", "ms": 60_000}]));
+}
+
+/// §20.1 S12: goal `schedule` is EVALUATED — days (weekday names) and hours
+/// ([start,end) windows) filter which activity pieces count toward a goal.
+/// Malformed schedules are rejected at write time (400).
+#[tokio::test]
+async fn goal_schedule_evaluated() {
+    let (mut app, _path) = test_app_seeded("goalsched", "admin", "admin-pass-1").await;
+    let r = call(
+        &mut app,
+        Method::POST,
+        "/api/v2/auth/login",
+        None,
+        Some(json!({ "username": "admin", "password": "admin-pass-1" })),
+    )
+    .await;
+    let token = r.body["token"].as_str().unwrap().to_string();
+
+    // Deterministic day math: force the merged-view offset to UTC.
+    let r = call(
+        &mut app,
+        Method::PUT,
+        "/api/v2/settings",
+        Some(&token),
+        Some(json!({ "timezone_offset_min": 0 })),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK);
+
+    // Most recent Monday + Tuesday at UTC offset 0 (both safely in the past).
+    let now = timeutil::now_ms();
+    let today_idx = timeutil::local_day_index(now, 0);
+    let js_dow = (today_idx.rem_euclid(7) + 4) % 7; // Sun=0 .. Mon=1
+    let days_since_mon = (js_dow + 6) % 7; // Mon→0, Tue→1, … Sun→6
+    let monday = (today_idx - days_since_mon) * timeutil::DAY_MS;
+    let last_mon = monday - timeutil::DAY_MS; // last week's Monday (always past)
+    let last_tue = last_mon + timeutil::DAY_MS;
+
+    // Chrome 1 h on last Monday at 10:00 + Chrome 1 h on last Tuesday at 22:00.
+    let r = call(
+        &mut app,
+        Method::POST,
+        "/api/v2/ingest",
+        Some(&token),
+        Some(json!({
+            "device": { "id": "dev-goal" },
+            "events": [
+                { "bucket": "aw-watcher-window", "timestamp_ms": last_mon + 10 * timeutil::HOUR_MS,
+                  "duration_ms": 3_600_000, "data": { "app": "Chrome" } },
+                { "bucket": "aw-watcher-window", "timestamp_ms": last_tue + 22 * timeutil::HOUR_MS,
+                  "duration_ms": 3_600_000, "data": { "app": "Chrome" } },
+            ],
+        })),
+    )
+    .await;
+    assert_eq!(r.body["inserted"], json!(2));
+
+    // Goals: no-schedule baseline + day + hour windows.
+    let mk_goal = |schedule: Option<Value>| {
+        let mut body = json!({ "name": "g", "direction": "more", "target_ms": 3_600_000, "target_kind": "app", "target_ref": "Chrome" });
+        if let Some(s) = schedule {
+            body["schedule"] = s;
+        }
+        body
+    };
+    let mut ids = Vec::new();
+    for sched in [
+        None,
+        Some(json!({ "days": ["mon"] })),
+        Some(json!({ "hours": [[9, 17]] })),
+        Some(json!({ "hours": [[0, 8]] })),
+    ] {
+        let body = mk_goal(sched.clone());
+        let r = call(&mut app, Method::POST, "/api/v2/goals", Some(&token), Some(body)).await;
+        assert_eq!(r.status, StatusCode::CREATED, "goal with schedule {:?}", sched);
+        ids.push(r.body["goal"]["id"].as_i64().unwrap());
+    }
+
+    // Malformed schedules → 400.
+    let r = call(
+        &mut app,
+        Method::POST,
+        "/api/v2/goals",
+        Some(&token),
+        Some(mk_goal(Some(json!({ "days": "mon" })))),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "days must be an array");
+    let r = call(
+        &mut app,
+        Method::POST,
+        "/api/v2/goals",
+        Some(&token),
+        Some(mk_goal(Some(json!({ "hours": [[17, 9]] })))),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "hours need start < end");
+
+    let r = call(
+        &mut app,
+        Method::GET,
+        &format!("/api/v2/goals/progress?start_ms=0&end_ms={}", now + 60_000),
+        Some(&token),
+        None,
+    )
+    .await;
+    let progress = r.body["progress"].as_array().unwrap();
+    let cur = |id: i64| progress.iter().find(|p| p["goal"]["id"].as_i64() == Some(id)).unwrap()["current_ms"].as_i64().unwrap();
+    // No schedule → both days count (2 h).
+    assert_eq!(cur(ids[0]), 7_200_000);
+    // days=["mon"] → Monday only (1 h).
+    assert_eq!(cur(ids[1]), 3_600_000);
+    // hours=[[9,17]] → the 10:00 Monday piece only (1 h).
+    assert_eq!(cur(ids[2]), 3_600_000);
+    // hours=[[0,8]] → neither piece (0).
+    assert_eq!(cur(ids[3]), 0);
+}
+
+/// §20.1 S14: custom-bucket events count as ACTIVE everywhere — summary AND
+/// daily/heatmap-style analytics agree (previously daily excluded them).
+#[tokio::test]
+async fn custom_bucket_counts_as_active_everywhere() {
+    let (mut app, _path) = test_app_seeded("custom-bucket", "admin", "admin-pass-1").await;
+    let r = call(
+        &mut app,
+        Method::POST,
+        "/api/v2/auth/login",
+        None,
+        Some(json!({ "username": "admin", "password": "admin-pass-1" })),
+    )
+    .await;
+    let token = r.body["token"].as_str().unwrap().to_string();
+
+    let now = timeutil::now_ms();
+    let base = now - 60_000;
+    let range_end = now + 60_000;
+    let r = call(
+        &mut app,
+        Method::POST,
+        "/api/v2/ingest",
+        Some(&token),
+        Some(json!({
+            "device": { "id": "dev-custom" },
+            "events": [{ "bucket": "my-watcher", "timestamp_ms": base, "duration_ms": 15_000,
+                         "data": { "app": "Helper" } }],
+        })),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert_eq!(r.body["inserted"], json!(1));
+
+    let r = call(
+        &mut app,
+        Method::GET,
+        &format!("/api/v2/summary?start_ms=0&end_ms={range_end}"),
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(r.body["total_ms"].as_i64().unwrap(), 15_000);
+
+    let r = call(
+        &mut app,
+        Method::GET,
+        &format!("/api/v2/analytics/daily?start_ms=0&end_ms={range_end}"),
+        Some(&token),
+        None,
+    )
+    .await;
+    let sum: i64 = r.body["days"].as_array().unwrap().iter().filter_map(|d| d["total_ms"].as_i64()).sum();
+    assert_eq!(sum, 15_000, "custom-bucket rows must count in daily too");
+}
+
+/// §20.1 S15: future-timestamped events are rejected (clock-skew cap) and the
+/// rejected count is TRUE — inserted+merged+rejected == batch size; paused
+/// batches also count every event as rejected.
+#[tokio::test]
+async fn future_ts_rejected_and_rejected_counts_true() {
+    let (mut app, _path) = test_app_seeded("future-ts", "admin", "admin-pass-1").await;
+    let r = call(
+        &mut app,
+        Method::POST,
+        "/api/v2/auth/login",
+        None,
+        Some(json!({ "username": "admin", "password": "admin-pass-1" })),
+    )
+    .await;
+    let token = r.body["token"].as_str().unwrap().to_string();
+
+    let now = timeutil::now_ms();
+    let r = call(
+        &mut app,
+        Method::POST,
+        "/api/v2/ingest",
+        Some(&token),
+        Some(json!({
+            "device": { "id": "dev-fut" },
+            "events": [
+                { "bucket": "aw-watcher-window", "timestamp_ms": now - 10_000, "duration_ms": 500, "data": { "app": "A" } },
+                { "bucket": "aw-watcher-window", "timestamp_ms": now + 10 * 60_000, "duration_ms": 500, "data": { "app": "Future" } },
+            ],
+        })),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert_eq!(r.body["inserted"], json!(1));
+    assert_eq!(r.body["rejected"], json!(1), "future ts must be rejected + counted");
+    assert_eq!(
+        r.body["inserted"].as_i64().unwrap() + r.body["merged"].as_i64().unwrap() + r.body["rejected"].as_i64().unwrap(),
+        2,
+        "true rejected-count invariant"
+    );
+
+    // Paused: the whole batch counts as rejected (nothing accepted).
+    let r = call(&mut app, Method::PUT, "/api/v2/pause", Some(&token), Some(json!({ "paused": true }))).await;
+    assert_eq!(r.body["paused"], json!(true));
+    let r = call(
+        &mut app,
+        Method::POST,
+        "/api/v2/ingest",
+        Some(&token),
+        Some(json!({
+            "device": { "id": "dev-fut" },
+            "events": [
+                { "bucket": "aw-watcher-window", "timestamp_ms": now - 5_000, "duration_ms": 500, "data": { "app": "A" } },
+                { "bucket": "aw-watcher-window", "timestamp_ms": now - 4_000, "duration_ms": 500, "data": { "app": "B" } },
+            ],
+        })),
+    )
+    .await;
+    assert_eq!(r.body["paused"], json!(true));
+    assert_eq!(r.body["inserted"], json!(0));
+    assert_eq!(r.body["rejected"], json!(2), "paused batch: every event counts as rejected");
+
+    let r = call(&mut app, Method::PUT, "/api/v2/pause", Some(&token), Some(json!({ "paused": false }))).await;
+    assert_eq!(r.body["paused"], json!(false));
+}
+
+/// §20.1 S16: CSV exports neutralize spreadsheet formula injection; JSON
+/// exports carry the truncation flag.
+#[tokio::test]
+async fn csv_export_neutralizes_formula_injection() {
+    let (mut app, _path) = test_app_seeded("csv-inject", "admin", "admin-pass-1").await;
+    let r = call(
+        &mut app,
+        Method::POST,
+        "/api/v2/auth/login",
+        None,
+        Some(json!({ "username": "admin", "password": "admin-pass-1" })),
+    )
+    .await;
+    let token = r.body["token"].as_str().unwrap().to_string();
+
+    let now = timeutil::now_ms();
+    let base = now - 60_000;
+    let range_end = now + 60_000;
+    // App name starting with '=' — a classic CSV formula-injection payload.
+    let r = call(
+        &mut app,
+        Method::POST,
+        "/api/v2/ingest",
+        Some(&token),
+        Some(json!({
+            "device": { "id": "dev-csv" },
+            "events": [{ "bucket": "aw-watcher-window", "timestamp_ms": base, "duration_ms": 10_000,
+                         "data": { "app": "=SUM(1)" } }],
+        })),
+    )
+    .await;
+    assert_eq!(r.body["inserted"], json!(1));
+
+    let r = call(
+        &mut app,
+        Method::GET,
+        &format!("/api/v2/export?start_ms=0&end_ms={range_end}&format=csv"),
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert!(r.content_type.contains("text/csv"));
+    assert!(r.text.contains("'=SUM(1)"), "formula prefix must be neutralized with a quote: {}", r.text);
+    assert!(!r.text.contains(",=SUM(1),"), "raw formula must not appear unguarded");
+
+    // JSON export carries the truncation flag (false for a small range).
+    let r = call(
+        &mut app,
+        Method::GET,
+        &format!("/api/v2/export?start_ms=0&end_ms={range_end}&format=json"),
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(r.body["truncated"], json!(false));
 }

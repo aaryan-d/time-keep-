@@ -8,6 +8,11 @@
 //! time — raw events are untouched (no data loss, retroactive). Default range =
 //! today (local day boundary) → now.
 //!
+//! OPEN SEGMENTS (§20.1 S1): the agent stores an open window/afk segment with
+//! duration 0 until it closes; range analytics EXTEND those rows at query time
+//! (mirror of `/current`'s `current_elapsed`, capped by the device's
+//! `last_seen` and the requested range end) so live activity is never dropped.
+//!
 //! BROWSER CANCEL-OUT (§18 parity): browser-exe window rows overlapping their
 //! OWN device's web-event intervals are clipped out at query time too, so
 //! browser time is never double-counted as both an app row and website rows —
@@ -19,6 +24,15 @@
 //! [`preferred_active`]). Web events also carry `detail`/`detail_kind`
 //! (channel/subreddit/account) and `browser`, exposed via by_site/by_browser +
 //! `browser`/`detail_kind` filters.
+//!
+//! §5 SHAPE RECONCILIATION (§20.1 S15): the plan's §5.5 lists bare arrays for
+//! timeline/daily/heatmap/sunburst/trends, but every handler here wraps them in
+//! `{start_ms, end_ms, …}` envelopes (the UI needs the echoed range, and the
+//! wrappers carry per-response metadata like `granularity`). Additive fields
+//! beyond §5 (`by_browser`, `detail`/`detail_kind`, `open`, `server_tz_offset_min`,
+//! device tz fields) are deliberate extensions — the plan text is unchanged
+//! (plan.md is out of this task's boundary), so these envelopes/additions are
+//! the reconciled contract as built.
 
 use std::collections::{BTreeMap, HashMap};
 
@@ -175,8 +189,38 @@ fn classify(row: &EventRow) -> Option<Activity> {
     }
 }
 
+/// ACTIVE-bucket policy (§20.1 S14 — CONSISTENT across every consumer):
+/// everything except the afk bucket counts as active — window, web, AND custom
+/// watcher buckets. afk rows are idle (status=idle → clipped/muted) or skipped
+/// (not-idle → never counted). Custom buckets were previously excluded from
+/// daily/heatmap/sunburst/trends/goals while summary counted them — now all
+/// consumers agree.
 fn is_active_bucket(bucket_id: &str) -> bool {
-    bucket_id == BUCKET_WINDOW || bucket_id == BUCKET_WEB
+    bucket_id != BUCKET_AFK
+}
+
+/// §20.1 S1: extend OPEN (dur-0) window/afk segments so range analytics count
+/// live activity — the mirror of `/current`'s [`current_elapsed`], capped by
+/// `min(now, the device's last_seen, the requested range end)`: a device that
+/// went offline stops contributing at its last report; a live device extends
+/// toward now (clipped to the range). Extension feeds the idle union too
+/// (open idle segments clip active rows). Web rows keep their real durations.
+pub(crate) fn extend_open_segments(
+    rows: Vec<EventRow>,
+    now_ms: i64,
+    range_end: i64,
+    last_seen: &HashMap<String, i64>,
+) -> Vec<EventRow> {
+    rows.into_iter()
+        .map(|mut row| {
+            let dur = row.endtime_ms - row.starttime_ms;
+            if dur == 0 && (row.bucket_id == BUCKET_WINDOW || row.bucket_id == BUCKET_AFK) {
+                let cap = now_ms.min(range_end).min(*last_seen.get(&row.device_id).unwrap_or(&now_ms));
+                row.endtime_ms = row.starttime_ms.max(cap);
+            }
+            row
+        })
+        .collect()
 }
 
 /// Merged idle intervals `[start_ms, end_ms]` from afk "idle" rows (rows are
@@ -223,7 +267,7 @@ pub(crate) fn web_intervals_by_device(rows: &[EventRow]) -> HashMap<String, Vec<
 /// browser-exe WINDOW rows additionally have their same-device web intervals
 /// removed (cancel-out — see [`web_intervals_by_device`]). Web/afk rows only
 /// lose idle overlap.
-fn effective_intervals(
+pub(crate) fn effective_intervals(
     row: &EventRow,
     idle: &[(i64, i64)],
     web_by_device: &HashMap<String, Vec<(i64, i64)>>,
@@ -499,7 +543,10 @@ fn build_timeline(
             }
         };
         if kind == "idle" {
-            raw.push((row.starttime_ms, row.endtime_ms, kind.to_string(), name, color));
+            // Zero-length idle rows (degenerate open segments) render nothing.
+            if row.endtime_ms > row.starttime_ms {
+                raw.push((row.starttime_ms, row.endtime_ms, kind.to_string(), name, color));
+            }
         } else {
             // Active rows: idle overlaps become gaps; browser-exe rows also lose
             // their same-device web overlap (cancel-out).
@@ -638,7 +685,12 @@ pub async fn current(
         return Ok(Json(json!({
             "type": "idle", "app": null, "title": null, "url": null, "domain": null, "site": null,
             "detail": null, "detail_kind": null, "browser": null,
-            "since_ms": i.starttime_ms, "duration_ms": current_elapsed(i, now), "device": i.device_id,
+            "since_ms": i.starttime_ms, "duration_ms": current_elapsed(i, now),
+            // §20.1 S14: open = the segment is still running (dur-0 agent row).
+            // Closed/stale rows report their recorded extent — consumers (the UI
+            // hero timer) must NOT keep ticking on a stale row from a dead device.
+            "open": i.endtime_ms == i.starttime_ms && i.bucket_id == BUCKET_AFK,
+            "device": i.device_id,
         })));
     }
 
@@ -646,7 +698,7 @@ pub async fn current(
         None => Ok(Json(json!({
             "type": null, "app": null, "title": null, "url": null, "domain": null, "site": null,
             "detail": null, "detail_kind": null, "browser": null,
-            "since_ms": null, "duration_ms": 0, "device": q.device.clone(),
+            "since_ms": null, "duration_ms": 0, "open": false, "device": q.device.clone(),
         }))),
         Some(a) => {
             let kind = if a.bucket_id == BUCKET_WEB { "browser" } else { "app" };
@@ -665,6 +717,8 @@ pub async fn current(
                 // OPEN segments report continuous elapsed (now - since); closed
                 // rows report their recorded duration.
                 "duration_ms": current_elapsed(a, now),
+                "open": a.endtime_ms == a.starttime_ms
+                    && (a.bucket_id == BUCKET_WINDOW || a.bucket_id == BUCKET_AFK),
                 "device": a.device_id,
             })))
         }
@@ -691,8 +745,12 @@ pub async fn summary(
     // One row-level pass backs every path: idle clipping is interval math that
     // SQL GROUP BY can't express, and the rule engine needs rows anyway. The
     // cancel-out source (web intervals per device) is computed from the UNFILTERED
-    // rows so filtering never changes what gets cancelled.
+    // rows so filtering never changes what gets cancelled. Open (dur-0) segments
+    // are extended first (§20.1 S1) so the idle union + totals see live activity.
+    let now = timeutil::now_ms();
     let rows = state.db.events_in_range(principal.user_id, start, end, device)?;
+    let last_seen = state.db.device_last_seen(principal.user_id)?;
+    let rows = extend_open_segments(rows, now, end, &last_seen);
     let idle = idle_intervals_from(&rows);
     let web_by_device = web_intervals_by_device(&rows);
 
@@ -772,7 +830,10 @@ pub async fn timeline(
     let offset = state.db.resolve_offset_ms(principal.user_id, q.device.as_deref(), &settings);
     let (start, end) = crate::api::resolve_range(q.start_ms, q.end_ms, settings.day_start_hour, offset)?;
     let rules = load_rules(&state.db, principal.user_id)?;
-    let mut rows = state.db.events_in_range(principal.user_id, start, end, q.device.as_deref())?;
+    let now = timeutil::now_ms();
+    let rows = state.db.events_in_range(principal.user_id, start, end, q.device.as_deref())?;
+    let last_seen = state.db.device_last_seen(principal.user_id)?;
+    let mut rows = extend_open_segments(rows, now, end, &last_seen);
     let idle = idle_intervals_from(&rows);
     // Cancel-out source from UNFILTERED rows (filters never change cancellations).
     let web_by_device = web_intervals_by_device(&rows);
@@ -807,9 +868,17 @@ pub async fn daily(
     let (start, end) = crate::api::resolve_range(q.start_ms, q.end_ms, settings.day_start_hour, offset)?;
     let h = settings.day_start_hour;
     let rules = load_rules(&state.db, principal.user_id)?;
-    let mut rows = state.db.events_in_range(principal.user_id, start, end, q.device.as_deref())?;
+    let now = timeutil::now_ms();
+    let rows = state.db.events_in_range(principal.user_id, start, end, q.device.as_deref())?;
+    let last_seen = state.db.device_last_seen(principal.user_id)?;
+    let mut rows = extend_open_segments(rows, now, end, &last_seen);
     let idle = idle_intervals_from(&rows);
     let web_by_device = web_intervals_by_device(&rows);
+    // §20.1 S5: the `category` param is HONORED here (the UI sends it) — rows
+    // outside the category drop out before day bucketing.
+    if let Some(cf) = q.category.as_deref() {
+        rows.retain(|r| is_active_bucket(&r.bucket_id) && category_name(&rules, r).eq_ignore_ascii_case(cf));
+    }
     if let Some(bf) = q.browser.as_deref() {
         rows.retain(|r| row_matches_browser(r, bf));
     }
@@ -883,7 +952,10 @@ pub async fn heatmap(
     // Row-level ACTIVE totals per day: idle overlaps are clipped out (and
     // browser-exe rows cancelled against same-device web events), pieces are
     // split at shifted-day boundaries (same partition as `shifted_day_index`).
-    let mut rows = state.db.events_in_range(principal.user_id, start, end, q.device.as_deref())?;
+    let now = timeutil::now_ms();
+    let rows = state.db.events_in_range(principal.user_id, start, end, q.device.as_deref())?;
+    let last_seen = state.db.device_last_seen(principal.user_id)?;
+    let mut rows = extend_open_segments(rows, now, end, &last_seen);
     let idle = idle_intervals_from(&rows);
     let web_by_device = web_intervals_by_device(&rows);
     if let Some(bf) = q.browser.as_deref() {
@@ -939,7 +1011,10 @@ pub async fn sunburst(
     let offset = state.db.resolve_offset_ms(principal.user_id, q.device.as_deref(), &settings);
     let (start, end) = crate::api::resolve_range(q.start_ms, q.end_ms, settings.day_start_hour, offset)?;
     let rules = load_rules(&state.db, principal.user_id)?;
-    let mut rows = state.db.events_in_range(principal.user_id, start, end, q.device.as_deref())?;
+    let now = timeutil::now_ms();
+    let rows = state.db.events_in_range(principal.user_id, start, end, q.device.as_deref())?;
+    let last_seen = state.db.device_last_seen(principal.user_id)?;
+    let mut rows = extend_open_segments(rows, now, end, &last_seen);
     let idle = idle_intervals_from(&rows);
     let web_by_device = web_intervals_by_device(&rows);
     if let Some(bf) = q.browser.as_deref() {
@@ -1013,9 +1088,16 @@ pub async fn trends(
     let offset = state.db.resolve_offset_ms(principal.user_id, q.device.as_deref(), &settings);
     let (start, end) = crate::api::resolve_range(q.start_ms, q.end_ms, settings.day_start_hour, offset)?;
     let rules = load_rules(&state.db, principal.user_id)?;
-    let mut rows = state.db.events_in_range(principal.user_id, start, end, q.device.as_deref())?;
+    let now = timeutil::now_ms();
+    let rows = state.db.events_in_range(principal.user_id, start, end, q.device.as_deref())?;
+    let last_seen = state.db.device_last_seen(principal.user_id)?;
+    let mut rows = extend_open_segments(rows, now, end, &last_seen);
     let idle = idle_intervals_from(&rows);
     let web_by_device = web_intervals_by_device(&rows);
+    // §20.1 S5: the `category` param is HONORED here (the UI sends it).
+    if let Some(cf) = q.category.as_deref() {
+        rows.retain(|r| is_active_bucket(&r.bucket_id) && category_name(&rules, r).eq_ignore_ascii_case(cf));
+    }
     if let Some(bf) = q.browser.as_deref() {
         rows.retain(|r| row_matches_browser(r, bf));
     }
@@ -1023,11 +1105,14 @@ pub async fn trends(
         rows.retain(|r| row_matches_detail_kind(r, kf));
     }
 
+    let h = settings.day_start_hour;
+    // §20.1 S14: week/month period bounds follow day_start_hour (shifted-day
+    // grid), matching the daily granularity's day boundaries.
     let period_of = |ms: i64| -> i64 {
         match gran {
-            "week" => timeutil::week_start_ms(ms, offset),
-            "month" => timeutil::month_start_ms(ms, offset),
-            _ => timeutil::day_start_ms(ms, offset, settings.day_start_hour),
+            "week" => timeutil::week_start_ms(ms, offset, h),
+            "month" => timeutil::month_start_ms(ms, offset, h),
+            _ => timeutil::day_start_ms(ms, offset, h),
         }
     };
     // Start of the period AFTER `ps` (ps is already a period boundary).
@@ -1037,7 +1122,7 @@ pub async fn trends(
             "month" => {
                 let (y, m, _) = timeutil::civil_from_days(timeutil::local_day_index(ps, offset));
                 let (ny, nm) = if m == 12 { (y + 1, 1) } else { (y, m + 1) };
-                timeutil::days_from_civil(ny, nm, 1) * timeutil::DAY_MS - offset
+                timeutil::days_from_civil(ny, nm, 1) * timeutil::DAY_MS + i64::from(h) * timeutil::HOUR_MS - offset
             }
             _ => ps + timeutil::DAY_MS,
         }
@@ -1080,15 +1165,7 @@ pub async fn trends(
         if periods.len() > 400 {
             periods.pop_front();
         }
-        cursor = match gran {
-            "week" => cursor + 7 * timeutil::DAY_MS,
-            "month" => {
-                let (y, m, _) = timeutil::civil_from_days(timeutil::local_day_index(cursor, offset));
-                let (ny, nm) = if m == 12 { (y + 1, 1) } else { (y, m + 1) };
-                timeutil::days_from_civil(ny, nm, 1) * timeutil::DAY_MS - offset
-            }
-            _ => cursor + timeutil::DAY_MS,
-        };
+        cursor = next_period(cursor);
     }
 
     Ok(Json(json!({ "start_ms": start, "end_ms": end, "granularity": gran, "periods": periods })))
@@ -1127,7 +1204,14 @@ pub async fn devices(
 // Raw event view (idle overlaps NOT clipped), EXCEPT §19.2 supersede: browser-app
 // window rows covered by same-device web events emit their post-cancel-out
 // sub-intervals, so web-covered browser time contributes 0 ms here too.
+// Open (dur-0) segments are extended like every other analytics path (§20.1 S1).
+// Bounded (§20.1 S6): at most EXPORT_MAX_ROWS rows (earliest first); the JSON
+// body carries `truncated`, the CSV response carries an `x-export-truncated`
+// header when the range held more than the cap.
 // ---------------------------------------------------------------------------
+
+/// Row cap for exports — keeps huge ranges from materializing unbounded bodies.
+const EXPORT_MAX_ROWS: i64 = 100_000;
 
 pub async fn export(
     State(state): State<AppState>,
@@ -1144,7 +1228,11 @@ pub async fn export(
     let (start, end) = crate::api::resolve_range(q.start_ms, q.end_ms, settings.day_start_hour, offset)?;
     let rules = load_rules(&state.db, principal.user_id)?;
 
-    let mut rows = state.db.events_in_range(principal.user_id, start, end, q.device.as_deref())?;
+    let now = timeutil::now_ms();
+    let (rows, truncated) =
+        state.db.events_in_range_limited(principal.user_id, start, end, q.device.as_deref(), EXPORT_MAX_ROWS)?;
+    let last_seen = state.db.device_last_seen(principal.user_id)?;
+    let mut rows = extend_open_segments(rows, now, end, &last_seen);
     // §19.2 supersede source from UNFILTERED rows (filters never change cancellations).
     let web_by_device = web_intervals_by_device(&rows);
     if let Some(cf) = q.category.as_deref() {
@@ -1185,6 +1273,7 @@ pub async fn export(
         let body = json!({
             "start_ms": start, "end_ms": end,
             "generated_ms": timeutil::now_ms(),
+            "truncated": truncated,
             "rows": row_objs,
         });
         return Ok(download_response("application/json; charset=utf-8", &filename, body.to_string()));
@@ -1206,7 +1295,12 @@ pub async fn export(
             r["duration_ms"].as_i64().unwrap_or(0),
         ));
     }
-    Ok(download_response("text/csv; charset=utf-8", &filename, csv))
+    let mut resp = download_response("text/csv; charset=utf-8", &filename, csv);
+    if truncated {
+        // §20.1 S6: flag truncation out-of-band (CSV has no metadata row).
+        resp.headers_mut().insert(axum::http::HeaderName::from_static("x-export-truncated"), axum::http::HeaderValue::from_static("true"));
+    }
+    Ok(resp)
 }
 
 /// File-download response with Content-Disposition attachment.
@@ -1222,8 +1316,16 @@ fn download_response(content_type: &str, filename: &str, body: String) -> Respon
     (StatusCode::OK, headers, body).into_response()
 }
 
-/// CSV field escaping (RFC4180): quote fields containing comma/quote/newline.
+/// CSV field escaping (RFC4180) + formula-injection guard (§20.1 S16): a field
+/// starting with `=`, `+`, `-`, `@` or a tab is interpreted as a FORMULA by
+/// spreadsheet apps — prefix it with a single quote so it exports as inert
+/// text, then apply RFC4180 quoting.
 fn csv_field(v: &str) -> String {
+    let guarded: String = match v.chars().next() {
+        Some('=') | Some('+') | Some('-') | Some('@') | Some('\t') => format!("'{v}"),
+        _ => v.to_string(),
+    };
+    let v = guarded.as_str();
     let q = '"';
     if v.contains(q) || v.contains(',') || v.contains('\n') || v.contains('\r') {
         let mut out = String::with_capacity(v.len() + 2);
@@ -1252,18 +1354,25 @@ pub async fn insights_weekly(
 ) -> Result<Json<Value>, AppError> {
     let settings = state.db.get_settings(principal.user_id)?;
     // Week boundaries follow the merged-view offset (user setting / single-device
-    // fallback / server-local).
+    // fallback / server-local) AND day_start_hour (§20.1 S14).
     let offset = state.db.resolve_offset_ms(principal.user_id, None, &settings);
+    let h = settings.day_start_hour;
     let now = timeutil::now_ms();
     let ws = match q.week_start_ms {
-        Some(t) => timeutil::week_start_ms(t, offset),
-        None => timeutil::week_start_ms(now, offset),
+        Some(t) => timeutil::week_start_ms(t, offset, h),
+        None => timeutil::week_start_ms(now, offset, h),
     };
     let we = ws + 7 * timeutil::DAY_MS;
 
     let rules = load_rules(&state.db, principal.user_id)?;
-    let rows = state.db.events_in_range(principal.user_id, ws, we, None)?;
-    let prev_rows = state.db.events_in_range(principal.user_id, ws - 7 * timeutil::DAY_MS, ws, None)?;
+    let last_seen = state.db.device_last_seen(principal.user_id)?;
+    let rows = extend_open_segments(state.db.events_in_range(principal.user_id, ws, we, None)?, now, we, &last_seen);
+    let prev_rows = extend_open_segments(
+        state.db.events_in_range(principal.user_id, ws - 7 * timeutil::DAY_MS, ws, None)?,
+        now,
+        ws,
+        &last_seen,
+    );
 
     // ACTIVE-clipped totals for this week and the previous one (idle clipping +
     // browser-exe cancel-out against same-device web intervals).
@@ -1287,7 +1396,9 @@ pub async fn insights_weekly(
             .is_some_and(|rule| rule.productivity.as_deref() == Some("distracting"));
         for (s, e) in effective_intervals(row, &idle, &web_by_device) {
             let dur = e - s;
-            days.insert(timeutil::local_day_index(s, offset));
+            // Shifted-day index so "days tracked" matches the day_start_hour
+            // week boundary (§20.1 S14).
+            days.insert(timeutil::shifted_day_index(s, offset, h));
             hour_ms[timeutil::local_hour(s, offset).clamp(0, 23) as usize] += dur;
             if distracting {
                 distraction_ms += dur;
@@ -1508,6 +1619,68 @@ mod tests {
         // Clock skew guard (since_ms slightly ahead of now).
         let r = row(BUCKET_WINDOW, 9_000, 0);
         assert_eq!(current_elapsed(&r, 5_000), 0);
+    }
+
+    // --- §20.1 S1: open-segment extension for range analytics --------------
+
+    #[test]
+    fn open_segments_extend_to_last_seen_cap() {
+        let now = 10_000;
+        let range_end = 20_000;
+        let mut last_seen = HashMap::new();
+        last_seen.insert("dev".to_string(), 8_000); // device went offline at 8 s
+
+        let open_win = row_on(BUCKET_WINDOW, 5_000, 0, "dev", json!({"app": "Chrome"}));
+        let closed = row_on(BUCKET_WINDOW, 1_000, 4_000, "dev", json!({"app": "Firefox"}));
+        let open_idle = row_on(BUCKET_AFK, 6_000, 0, "dev", json!({"status": "idle"}));
+        let open_web = row_on(BUCKET_WEB, 3_000, 0, "dev", json!({"url": "https://x.com/"}));
+
+        let rows = extend_open_segments(vec![open_win, closed, open_idle, open_web], now, range_end, &last_seen);
+        // Window open segment: capped at the device's last_seen (8 s), NOT now.
+        assert_eq!(rows[0].endtime_ms, 8_000);
+        // Closed rows pass through untouched.
+        assert_eq!(rows[1].endtime_ms, 5_000);
+        // Open idle segment extends too (the idle union feeds clipping).
+        assert_eq!(rows[2].endtime_ms, 8_000);
+        // Web rows keep their real durations (0 stays 0).
+        assert_eq!(rows[3].endtime_ms, 3_000);
+    }
+
+    #[test]
+    fn open_segments_capped_by_range_end_and_live_last_seen() {
+        let now = 10_000;
+        let mut last_seen = HashMap::new();
+        last_seen.insert("dev".to_string(), 12_000); // live device (last_seen ahead of now)
+
+        // Range end BEFORE now → capped at the range end.
+        let r = row_on(BUCKET_WINDOW, 5_000, 0, "dev", json!({"app": "Chrome"}));
+        let rows = extend_open_segments(vec![r], now, 7_000, &last_seen);
+        assert_eq!(rows[0].endtime_ms, 7_000);
+
+        // Live device: capped at now (last_seen beyond now can't extend past now).
+        let r2 = row_on(BUCKET_WINDOW, 5_000, 0, "dev", json!({"app": "Chrome"}));
+        let rows2 = extend_open_segments(vec![r2], now, 20_000, &last_seen);
+        assert_eq!(rows2[0].endtime_ms, 10_000);
+
+        // Unknown device → treated as live (now cap).
+        let r3 = row_on(BUCKET_WINDOW, 5_000, 0, "gone", json!({"app": "Chrome"}));
+        let rows3 = extend_open_segments(vec![r3], now, 20_000, &HashMap::new());
+        assert_eq!(rows3[0].endtime_ms, 10_000);
+    }
+
+    // --- §20.1 S16: CSV formula-injection guard ----------------------------
+
+    #[test]
+    fn csv_field_neutralizes_formula_prefixes() {
+        assert_eq!(csv_field("=SUM(A1)"), "'=SUM(A1)");
+        assert_eq!(csv_field("+1"), "'+1");
+        assert_eq!(csv_field("-2"), "'-2");
+        assert_eq!(csv_field("@cmd"), "'@cmd");
+        // Plain fields pass through; RFC4180 quoting still applies.
+        assert_eq!(csv_field("Chrome"), "Chrome");
+        assert_eq!(csv_field("a,b"), "\"a,b\"");
+        // Guarded + comma → quoted as a whole.
+        assert_eq!(csv_field("=a,b"), "\"'=a,b\"");
     }
 }
 

@@ -18,6 +18,16 @@
 //!   has its batches IGNORED — nothing inserted/merged/registered/extended,
 //!   the device row is kept, and the response carries `device_disabled:true`
 //!   (agents can use that flag to stop forwarding for that device).
+//! - TRUE REJECTED COUNT (§20.1 S15): `inserted + merged + rejected` ALWAYS
+//!   equals the batch size — rejected counts every event the server did not
+//!   accept (validation rejects, paused batches, disabled-device batches).
+//! - CLOCK-SKEW CAP (§20.1 S15): events timestamped more than
+//!   FUTURE_TS_GRACE_MS ahead of the server clock are rejected (counted), not
+//!   stored — a device clock running ahead would otherwise pollute every
+//!   future-dated chart forever.
+//! - TZ VALIDATION (§20.1 S9): device `tz_offset_min` outside -720..=840 is
+//!   dropped (treated as unset → NULL / previously-known value kept), never
+//!   stored — day boundaries stay sane.
 
 use axum::extract::{Extension, State};
 use axum::Json;
@@ -63,9 +73,21 @@ pub struct EventBody {
     pub data: Option<Value>,
 }
 
-/// Validation result: accepted raw events + rejected count.
-/// Pure function — unit-tested.
-pub fn validate_ingest(body: &IngestBody) -> Result<(Vec<RawEvent>, usize), AppError> {
+/// Clock-skew cap (§20.1 S15): events timestamped further than this into the
+/// future are rejected (counted), not stored.
+const FUTURE_TS_GRACE_MS: i64 = 300_000; // 5 minutes
+
+/// §20.1 S9: device `tz_offset_min` range validation. Out-of-range values are
+/// DROPPED (treated as unset → NULL, and COALESCE keeps any previously-known
+/// value) rather than 400-ing the whole batch — data-safety over strictness.
+/// Range mirrors the settings contract (-720..=840 minutes).
+pub fn normalize_tz_offset(tz: Option<i32>) -> Option<i32> {
+    tz.filter(|m| (-720..=840).contains(m))
+}
+
+/// Validation result: accepted raw events + rejected count (§20.1 S15 true
+/// accounting: accepted + rejected == batch size). Pure function — unit-tested.
+pub fn validate_ingest(body: &IngestBody, now_ms: i64) -> Result<(Vec<RawEvent>, usize), AppError> {
     if body.device.id.trim().is_empty() {
         return Err(AppError::bad_request("device.id must not be empty"));
     }
@@ -79,8 +101,9 @@ pub fn validate_ingest(body: &IngestBody) -> Result<(Vec<RawEvent>, usize), AppE
             return Err(AppError::bad_request("negative duration_ms"));
         }
         let bucket = ev.bucket.trim();
-        if bucket.is_empty() || ev.timestamp_ms <= 0 {
-            // Unusable row — counted as rejected, not fatal.
+        if bucket.is_empty() || ev.timestamp_ms <= 0 || ev.timestamp_ms > now_ms + FUTURE_TS_GRACE_MS {
+            // Unusable row (no bucket / bad timestamp / future clock skew) —
+            // counted as rejected, not fatal.
             rejected += 1;
             continue;
         }
@@ -115,33 +138,42 @@ pub async fn ingest(
 ) -> Result<Json<Value>, AppError> {
     let body: IngestBody = read_json(req).await?;
 
-    // HONOR PAUSE (§5.6): while paused, insert nothing.
+    // HONOR PAUSE (§5.6): while paused, insert nothing. TRUE rejected count
+    // (§20.1 S15): every batch event counts as rejected (not accepted).
     let settings = state.db.get_settings(principal.user_id)?;
     if settings.is_paused_at(timeutil::now_ms()) {
-        return Ok(Json(json!({ "paused": true, "inserted": 0, "merged": 0, "rejected": 0 })));
+        return Ok(Json(json!({
+            "paused": true,
+            "inserted": 0,
+            "merged": 0,
+            "rejected": body.events.len(),
+        })));
     }
 
-    let (events, rejected) = validate_ingest(&body)?;
+    let (events, rejected) = validate_ingest(&body, timeutil::now_ms())?;
     if events.is_empty() {
         return Ok(Json(json!({ "paused": false, "inserted": 0, "merged": 0, "rejected": rejected })));
     }
+    let accepted = events.len();
 
     let device = DeviceSpec {
         id: body.device.id.trim().to_string(),
         hostname: body.device.hostname.clone(),
         os: body.device.os.clone(),
-        tz_offset_min: body.device.tz_offset_min,
+        // §20.1 S9: out-of-range offsets are dropped (NULL / keep-known).
+        tz_offset_min: normalize_tz_offset(body.device.tz_offset_min),
         tz_name: body.device.tz_name.clone(),
     };
     let (inserted, merged, device_disabled) = state.db.ingest(principal.user_id, device, events).await?;
 
     // Disabled device → batch ignored entirely (no register/extend/insert).
+    // TRUE rejected count (§20.1 S15): the accepted events count as rejected.
     if device_disabled {
         return Ok(Json(json!({
             "paused": false,
             "inserted": 0,
             "merged": 0,
-            "rejected": 0,
+            "rejected": accepted,
             "device_disabled": true,
         })));
     }
@@ -158,6 +190,8 @@ pub async fn ingest(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const NOW: i64 = 1_700_000_000_000;
 
     fn body(events: Vec<EventBody>) -> IngestBody {
         IngestBody {
@@ -178,7 +212,7 @@ mod tests {
 
     #[test]
     fn negative_duration_is_400() {
-        let err = validate_ingest(&body(vec![ev("aw-watcher-window", 1000, -5, None)])).unwrap_err();
+        let err = validate_ingest(&body(vec![ev("aw-watcher-window", 1000, -5, None)]), NOW).unwrap_err();
         assert!(matches!(err, AppError::BadRequest(_)));
     }
 
@@ -186,7 +220,7 @@ mod tests {
     fn empty_device_id_is_400() {
         let mut b = body(vec![]);
         b.device.id = "  ".into();
-        assert!(validate_ingest(&b).is_err());
+        assert!(validate_ingest(&b, NOW).is_err());
     }
 
     #[test]
@@ -195,10 +229,39 @@ mod tests {
             ev("aw-watcher-window", 1000, 500, Some(json!({"app": "Chrome"}))),
             ev("", 2000, 500, None),          // no bucket → rejected
             ev("aw-watcher-window", 0, 500, None), // bad timestamp → rejected
-        ]))
+        ]), NOW)
         .unwrap();
         assert_eq!(events.len(), 1);
         assert_eq!(rejected, 2);
+    }
+
+    /// §20.1 S15: future-timestamped events (clock skew beyond the grace) are
+    /// rejected and COUNTED — accepted + rejected == batch size.
+    #[test]
+    fn future_timestamps_are_capped_and_counted() {
+        let (events, rejected) = validate_ingest(
+            &body(vec![
+                ev("aw-watcher-window", NOW - 1_000, 500, Some(json!({"app": "Chrome"}))),
+                ev("aw-watcher-window", NOW + FUTURE_TS_GRACE_MS + 1, 500, None), // too far future → rejected
+                ev("aw-watcher-window", NOW + FUTURE_TS_GRACE_MS, 500, Some(json!({"app": "Later"}))), // at the cap → accepted
+            ]),
+            NOW,
+        )
+        .unwrap();
+        assert_eq!(events.len(), 2);
+        assert_eq!(rejected, 1);
+        assert_eq!(events.len() + rejected, 3, "true rejected-count invariant");
+    }
+
+    /// §20.1 S9: out-of-range tz offsets are dropped (NULL); in-range kept.
+    #[test]
+    fn tz_offset_range_validation() {
+        assert_eq!(normalize_tz_offset(Some(330)), Some(330));
+        assert_eq!(normalize_tz_offset(Some(-720)), Some(-720));
+        assert_eq!(normalize_tz_offset(Some(840)), Some(840));
+        assert_eq!(normalize_tz_offset(Some(5000)), None);
+        assert_eq!(normalize_tz_offset(Some(-1000)), None);
+        assert_eq!(normalize_tz_offset(None), None);
     }
 
     #[test]
@@ -208,8 +271,8 @@ mod tests {
             1000,
             500,
             Some(json!({"url": "https://github.com/aaryan-d/time-keep-", "title": "repo"})),
-        )]))
-        .unwrap();
+        )]), NOW)
+            .unwrap();
         let v: Value = serde_json::from_str(&events[0].data).unwrap();
         assert_eq!(v["domain"].as_str(), Some("github.com"));
         assert_eq!(v["site"].as_str(), Some("GitHub"));
@@ -224,8 +287,8 @@ mod tests {
             1000,
             500,
             Some(json!({"url": "https://youtube.com/@LTT", "title": "LTT", "browser": "Librewolf"})),
-        )]))
-        .unwrap();
+        )]), NOW)
+            .unwrap();
         let v: Value = serde_json::from_str(&events[0].data).unwrap();
         assert_eq!(v["site"].as_str(), Some("YouTube"));
         assert_eq!(v["detail"].as_str(), Some("LTT"));
@@ -237,8 +300,8 @@ mod tests {
             1000,
             500,
             Some(json!({"url": "https://reddit.com/r/rust", "browser": "Firefox"})),
-        )]))
-        .unwrap();
+        )]), NOW)
+            .unwrap();
         let v: Value = serde_json::from_str(&events[0].data).unwrap();
         assert_eq!(v["site"].as_str(), Some("Reddit"));
         assert_eq!(v["detail"].as_str(), Some("rust"));
@@ -251,8 +314,8 @@ mod tests {
             1000,
             500,
             Some(json!({"url": "https://youtube.com/watch?v=abc", "browser": "Opera"})),
-        )]))
-        .unwrap();
+        )]), NOW)
+            .unwrap();
         let v: Value = serde_json::from_str(&events[0].data).unwrap();
         assert_eq!(v["site"].as_str(), Some("YouTube"));
         assert!(v.get("detail").is_none());
@@ -261,7 +324,7 @@ mod tests {
 
     #[test]
     fn non_object_data_becomes_empty_map() {
-        let (events, _) = validate_ingest(&body(vec![ev("aw-watcher-window", 1000, 500, Some(json!("nope")))]))
+        let (events, _) = validate_ingest(&body(vec![ev("aw-watcher-window", 1000, 500, Some(json!("nope")))]), NOW)
             .unwrap();
         assert_eq!(events[0].data, "{}");
     }

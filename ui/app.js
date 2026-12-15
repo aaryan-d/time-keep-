@@ -1104,10 +1104,14 @@ function tickTimer() {
     el.textContent = "--:--:--";
     return;
   }
-  // Continuous elapsed = how long the CURRENT activity has been running,
-  // derived from its stable since_ms. Polls never reset it — the value only
-  // changes when the activity itself changes (a new since_ms arrives).
-  el.textContent = fmtTimer(Date.now() - c.since_ms);
+  const elapsed = Date.now() - c.since_ms;
+  // Stale-web softening (§20 audit): a CLOSED activity (open:false — a recorded
+  // row, e.g. a stale web row from a device that stopped reporting) must not
+  // keep ticking forever; show its recorded extent instead. OPEN segments (the
+  // server's dur-0 agent rows) tick continuously from since_ms. Older servers
+  // without the `open` field keep ticking (backward compatible).
+  const shown = c.open === false ? Math.max(0, Math.min(elapsed, c.duration_ms || 0)) : elapsed;
+  el.textContent = fmtTimer(shown);
 }
 
 // ---------------------------------------------------------------------------

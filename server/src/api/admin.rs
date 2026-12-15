@@ -57,12 +57,18 @@ pub async fn create_user(
         return Err(AppError::bad_request("role must be 'admin' or 'user'"));
     }
 
-    let hash = auth::hash_password(&body.password)?;
+    // §20.1 S10: argon2 hash on a blocking thread (never on the executor).
+    let password = body.password;
+    let hash = tokio::task::spawn_blocking(move || auth::hash_password(&password))
+        .await
+        .map_err(|e| AppError::internal(format!("password hashing failed: {e}")))?
+        ?;
     let id = state.db.create_user(&username, &hash, role).await?;
     Ok((StatusCode::CREATED, Json(json!({ "user": { "id": id, "username": username, "role": role } }))))
 }
 
-/// PUT /api/v2/admin/users/:id — set a user's password.
+/// PUT /api/v2/admin/users/:id — set a user's password. The DB layer also
+/// invalidates that user's sessions on password change (§20.1 S3).
 pub async fn update_user(
     State(state): State<AppState>,
     Extension(principal): Extension<Principal>,
@@ -78,7 +84,11 @@ pub async fn update_user(
     if existing.is_none() {
         return Err(AppError::not_found("user not found"));
     }
-    let hash = auth::hash_password(&body.password)?;
+    let password = body.password;
+    let hash = tokio::task::spawn_blocking(move || auth::hash_password(&password))
+        .await
+        .map_err(|e| AppError::internal(format!("password hashing failed: {e}")))?
+        ?;
     let updated = state.db.set_user_password(id, &hash).await?;
     if !updated {
         return Err(AppError::not_found("user not found"));

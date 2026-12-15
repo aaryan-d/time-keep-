@@ -3,7 +3,14 @@
 //! Local-day boundaries are computed without a timezone crate: on Windows the
 //! UTC↔local offset is derived by comparing `GetLocalTime` with the current UTC
 //! epoch (same trick v1 used); other platforms fall back to UTC with a one-time
-//! console warning.
+//! console warning. An explicit override (§20.1 S15 — `--tz-offset-min` /
+//! `ACTIVITY_TZ_OFFSET_MIN`, e.g. Docker's UTC default) replaces the derived
+//! offset process-wide.
+//!
+//! Week/month boundaries follow the user's `day_start_hour` (§20.1 S14): a
+//! "week" starts on the shifted-day boundary of its Monday, a "month" on the
+//! shifted-day boundary of its 1st — so daily/weekly/monthly bucketing stays
+//! consistent when the day doesn't start at local midnight.
 
 pub const DAY_MS: i64 = 86_400_000;
 pub const HOUR_MS: i64 = 3_600_000;
@@ -16,8 +23,20 @@ pub fn now_ms() -> i64 {
         .unwrap_or(0)
 }
 
+/// Process-wide UTC-offset override (minutes → ms), set once at startup from
+/// `--tz-offset-min` / `ACTIVITY_TZ_OFFSET_MIN`. None → derive below.
+static OFFSET_OVERRIDE_MIN: std::sync::OnceLock<i64> = std::sync::OnceLock::new();
+
+/// Install the startup offset override (idempotent; first call wins).
+pub fn set_offset_override_min(minutes: i64) {
+    let _ = OFFSET_OVERRIDE_MIN.set(minutes);
+}
+
 /// UTC↔local offset in milliseconds (positive = east of UTC, e.g. IST = +19800000).
 pub fn local_offset_ms() -> i64 {
+    if let Some(m) = OFFSET_OVERRIDE_MIN.get() {
+        return m * 60_000;
+    }
     #[cfg(windows)]
     {
         windows_offset_ms()
@@ -134,20 +153,25 @@ pub fn shifted_day_start(idx: i64, offset_ms: i64, day_start_hour: u32) -> i64 {
     idx * DAY_MS + h - offset_ms
 }
 
-/// Start of the local Monday-based week containing `ms` (day boundary aware).
-pub fn week_start_ms(ms: i64, offset_ms: i64) -> i64 {
-    let midnight = day_start_ms(ms, offset_ms, 0);
-    let idx = local_day_index(midnight, offset_ms);
-    // 1970-01-01 was a Thursday; Monday = 0.
+/// Start of the local Monday-based week containing `ms`, aligned to the
+/// shifted-day grid (§20.1 S14): the week starts on the `day_start_hour`
+/// boundary of its Monday (day_start_hour=0 → plain local midnight, the old
+/// behavior). 1970-01-01 was a Thursday; Monday = 0.
+pub fn week_start_ms(ms: i64, offset_ms: i64, day_start_hour: u32) -> i64 {
+    let day_start = day_start_ms(ms, offset_ms, day_start_hour);
+    let idx = local_day_index(day_start, offset_ms);
     let dow_mon0 = floor_mod(idx + 3, 7);
-    midnight - dow_mon0 * DAY_MS
+    day_start - dow_mon0 * DAY_MS
 }
 
-/// Start of the local calendar month containing `ms`.
-pub fn month_start_ms(ms: i64, offset_ms: i64) -> i64 {
-    let idx = local_day_index(ms, offset_ms);
+/// Start of the local calendar month containing `ms`, aligned to the
+/// shifted-day grid (§20.1 S14): the month starts on the `day_start_hour`
+/// boundary of its 1st (day_start_hour=0 → plain local midnight).
+pub fn month_start_ms(ms: i64, offset_ms: i64, day_start_hour: u32) -> i64 {
+    let day_start = day_start_ms(ms, offset_ms, day_start_hour);
+    let idx = local_day_index(day_start, offset_ms);
     let (y, m, _) = civil_from_days(idx);
-    days_from_civil(y, m, 1) * DAY_MS - offset_ms
+    days_from_civil(y, m, 1) * DAY_MS + i64::from(day_start_hour) * HOUR_MS - offset_ms
 }
 
 /// Local `YYYY-MM-DD` for an instant.
@@ -199,16 +223,36 @@ mod tests {
     fn week_starts_on_monday() {
         // 2026-12-15 is a Tuesday; its Monday is 2026-12-14 (day index 20801).
         let tue = days_from_civil(2026, 12, 15) as i64 * DAY_MS;
-        assert_eq!(week_start_ms(tue, 0), 20801 * DAY_MS);
+        assert_eq!(week_start_ms(tue, 0, 0), 20801 * DAY_MS);
         // A Monday stays on itself.
         let mon = days_from_civil(2026, 12, 14) as i64 * DAY_MS;
-        assert_eq!(week_start_ms(mon, 0), mon);
+        assert_eq!(week_start_ms(mon, 0, 0), mon);
+    }
+
+    /// §20.1 S14: week/month boundaries follow day_start_hour — the week
+    /// starts on the shifted boundary of its Monday, the month on the shifted
+    /// boundary of its 1st.
+    #[test]
+    fn week_and_month_follow_day_start_hour() {
+        // 2026-12-14 is a Monday. With day_start_hour=4 the week starts at
+        // Mon 04:00, not Mon 00:00.
+        let mon4 = days_from_civil(2026, 12, 14) as i64 * DAY_MS + 4 * HOUR_MS;
+        assert_eq!(week_start_ms(mon4 + 6 * HOUR_MS, 0, 4), mon4);
+        // A Tuesday 02:00 still belongs to Monday's 04:00-start week.
+        let tue2 = days_from_civil(2026, 12, 15) as i64 * DAY_MS + 2 * HOUR_MS;
+        assert_eq!(week_start_ms(tue2, 0, 4), mon4);
+        // Month: 2026-03-01 00:00 with day_start_hour=4 → month starts Mar 1
+        // 04:00; an instant at Mar 1 02:00 belongs to FEBRUARY's shifted month.
+        let mar1_4 = days_from_civil(2026, 3, 1) as i64 * DAY_MS + 4 * HOUR_MS;
+        assert_eq!(month_start_ms(mar1_4 + 10 * HOUR_MS, 0, 4), mar1_4);
+        let feb28_23 = days_from_civil(2026, 2, 28) as i64 * DAY_MS + 23 * HOUR_MS;
+        assert_eq!(month_start_ms(feb28_23, 0, 4), days_from_civil(2026, 2, 1) as i64 * DAY_MS + 4 * HOUR_MS);
     }
 
     #[test]
     fn month_and_date_strings() {
         let mar1 = days_from_civil(2026, 3, 1) as i64 * DAY_MS;
-        assert_eq!(month_start_ms(mar1 + 15 * DAY_MS, 0), mar1);
+        assert_eq!(month_start_ms(mar1 + 15 * DAY_MS, 0, 0), mar1);
         assert_eq!(local_date_str(mar1, 0), "2026-03-01");
         assert_eq!(local_hour(mar1 + 13 * HOUR_MS + 60_000, 0), 13);
     }

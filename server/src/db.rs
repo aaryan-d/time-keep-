@@ -5,18 +5,27 @@
 //! (whichever comes first). Auth/CRUD ops are "immediate": they flush any
 //! pending batch first, then run in their own transaction and reply right away.
 //!
-//! Heartbeat merge (pinned v1 semantics, §13): on ingest, if the (user, device,
-//! bucket) stream's last event has the same `timestamp_ms` AND the exact same
-//! `data` JSON string → extend it (`endtime = max(existing, incoming)`), count
-//! as merged; otherwise insert. Idempotent: agents may retry freely.
-//! Late-detail exception (audit finding 5): same `timestamp_ms` with `data` =
-//! stored data PLUS `detail`/`detail_kind` keys → MERGE into that row (end =
-//! max, richer data adopted) instead of inserting an overlapping duplicate.
+//! Heartbeat merge (pinned v1 semantics, §13): on ingest, an event with the
+//! SAME (user, device, bucket, `starttime_ms`) AND the exact same `data` JSON
+//! string extends that row (`endtime = max(existing, incoming)`) and counts as
+//! merged; otherwise it inserts. (§20.1 S4: the lookup is by EXACT starttime
+//! equality, NOT "stream last row" — out-of-order batches and same-ts
+//! different-data streams still find their own row instead of duplicating it.)
+//! Idempotent: agents may retry freely.
+//! Late-detail exception (audit finding 5 + §20.1 S11): same starttime with
+//! `data` = stored data PLUS enrichment-only keys (`detail`/`detail_kind`/
+//! `browser`, see [`DETAIL_LIKE_KEYS`]) → MERGE into that row (end = max,
+//! richer data adopted) instead of inserting an overlapping duplicate.
+//!
+//! Readers (§20.1 S7): a small POOL of read connections (WAL allows concurrent
+//! readers) checked out round-robin; the single writer connection stays on its
+//! own thread so queries never block ingests.
 
+use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use rusqlite::{params, Connection, OptionalExtension, types};
@@ -232,6 +241,7 @@ enum ImmediateJob {
     DeleteGoal { user_id: i64, goal_id: i64 },
     UpsertSettings { user_id: i64, pairs: Vec<(String, String)>, retention_days: Option<i64> },
     PurgeUser { user_id: i64, before_ms: i64 },
+    PurgeExpiredSessions,
     SetDeviceEnabled { user_id: i64, device_id: String, enabled: bool },
     SeedDefaultCategories { user_id: i64 },
 }
@@ -248,13 +258,14 @@ struct WriteStmts<'c> {
     device_enabled: rusqlite::Statement<'c>,
     device_enabled_update: rusqlite::Statement<'c>,
     bucket_insert: rusqlite::Statement<'c>,
-    last_event: rusqlite::Statement<'c>,
+    event_at_ts: rusqlite::Statement<'c>,
     event_insert: rusqlite::Statement<'c>,
     event_extend: rusqlite::Statement<'c>,
     event_enrich: rusqlite::Statement<'c>,
     apikey_touch: rusqlite::Statement<'c>,
     session_insert: rusqlite::Statement<'c>,
     session_delete: rusqlite::Statement<'c>,
+    session_delete_user: rusqlite::Statement<'c>,
     session_purge_expired: rusqlite::Statement<'c>,
     user_insert: rusqlite::Statement<'c>,
     user_password_update: rusqlite::Statement<'c>,
@@ -272,10 +283,62 @@ struct WriteStmts<'c> {
     purge_events: rusqlite::Statement<'c>,
 }
 
-/// Handle shared across the app: reader connection + writer channel.
+/// Concurrent reader connections — WAL lets readers run in parallel, so a pool
+/// (not one mutexed connection) keeps analytics reads from serializing behind
+/// each other (§20.1 S7). Reader page cache is halved vs the writer so the
+/// pool stays RAM-safe.
+const READER_POOL_SIZE: usize = 4;
+const READER_CACHE_KB: i32 = -4000;
+const WRITER_CACHE_KB: i32 = -8000;
+
+/// A pool of read connections. [`acquire`] blocks until one is free, then
+/// checks it out; [`ReaderGuard`] returns it on drop (even on panic unwind),
+/// so a failed query can never leak a pool slot.
+struct ReaderPool {
+    conns: Mutex<Vec<Connection>>,
+    cond: Condvar,
+}
+
+impl ReaderPool {
+    fn new(conns: Vec<Connection>) -> Self {
+        Self { conns: Mutex::new(conns), cond: Condvar::new() }
+    }
+
+    fn acquire(&self) -> ReaderGuard<'_> {
+        let mut conns = self.conns.lock().unwrap_or_else(|e| e.into_inner());
+        while conns.is_empty() {
+            conns = self.cond.wait(conns).unwrap_or_else(|e| e.into_inner());
+        }
+        ReaderGuard { conn: conns.pop(), pool: self }
+    }
+}
+
+/// RAII checkout of one pooled reader connection.
+struct ReaderGuard<'a> {
+    conn: Option<Connection>,
+    pool: &'a ReaderPool,
+}
+
+impl ReaderGuard<'_> {
+    fn conn(&self) -> &Connection {
+        self.conn.as_ref().expect("checked-out reader guard")
+    }
+}
+
+impl Drop for ReaderGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(conn) = self.conn.take() {
+            let mut conns = self.pool.conns.lock().unwrap_or_else(|e| e.into_inner());
+            conns.push(conn);
+            self.pool.cond.notify_one();
+        }
+    }
+}
+
+/// Handle shared across the app: reader pool + writer channel.
 #[derive(Clone)]
 pub struct Db {
-    reader: Arc<Mutex<Connection>>,
+    pool: Arc<ReaderPool>,
     writer_tx: Sender<WriteOp>,
 }
 
@@ -291,18 +354,24 @@ impl Db {
             }
         }
 
-        // Reader connection (queries only). On failure, translate the raw
-        // SQLite error into an actionable message (path + dir exists + dir
-        // writable) — the classic deployment failure is a root-owned host
-        // bind mount vs the container's non-root runtime UID, which SQLite
-        // otherwise reports only as "unable to open database file".
-        let reader = match Connection::open(path) {
-            Ok(conn) => conn,
-            Err(e) => return Err(open_error(path, e)),
-        };
-        apply_pragmas(&reader).map_err(AppError::from_sqlite)?;
-        init_schema(&reader).map_err(AppError::from_sqlite)?;
-        reader.busy_timeout(Duration::from_secs(5)).map_err(AppError::from_sqlite)?;
+        // Reader pool (queries only). On failure, translate the raw SQLite
+        // error into an actionable message (path + dir exists + dir writable)
+        // — the classic deployment failure is a root-owned host bind mount vs
+        // the container's non-root runtime UID, which SQLite otherwise reports
+        // only as "unable to open database file".
+        let mut pool_conns = Vec::with_capacity(READER_POOL_SIZE);
+        for i in 0..READER_POOL_SIZE {
+            let conn = match Connection::open(path) {
+                Ok(conn) => conn,
+                Err(e) => return Err(open_error(path, e)),
+            };
+            apply_pragmas(&conn, READER_CACHE_KB).map_err(AppError::from_sqlite)?;
+            if i == 0 {
+                init_schema(&conn).map_err(AppError::from_sqlite)?;
+            }
+            conn.busy_timeout(Duration::from_secs(5)).map_err(AppError::from_sqlite)?;
+            pool_conns.push(conn);
+        }
 
         // Writer connection on its own thread.
         let writer_path = path.to_path_buf();
@@ -315,7 +384,7 @@ impl Db {
             })
             .map_err(|e| AppError::internal(format!("spawn writer thread: {e}")))?;
 
-        Ok(Db { reader: Arc::new(Mutex::new(reader)), writer_tx: tx })
+        Ok(Db { pool: Arc::new(ReaderPool::new(pool_conns)), writer_tx: tx })
     }
 
     // ------------------------------------------------------------------
@@ -466,6 +535,12 @@ impl Db {
         Ok(v["purged"].as_i64().unwrap_or(0) as usize)
     }
 
+    /// Delete sessions past expiry — called by the retention loop (§20.1 S16).
+    pub async fn purge_expired_sessions(&self) -> Result<usize, AppError> {
+        let v = self.immediate(ImmediateJob::PurgeExpiredSessions).await?;
+        Ok(v["purged"].as_i64().unwrap_or(0) as usize)
+    }
+
     /// Per-device tracking toggle. Returns false when the device isn the
     /// caller's (404 upstream). Disabled devices are ignored at ingest and
     /// excluded from analytics; their rows stay in the DB.
@@ -490,15 +565,15 @@ impl Db {
     }
 
     // ------------------------------------------------------------------
-    // Read path (separate connection — never blocks writes)
+    // Read path (pooled reader connections — never blocks writes)
     // ------------------------------------------------------------------
 
     fn with_reader<F, T>(&self, f: F) -> Result<T, AppError>
     where
         F: FnOnce(&Connection) -> rusqlite::Result<T>,
     {
-        let conn = self.reader.lock().map_err(|_| AppError::internal("reader connection poisoned"))?;
-        f(&conn).map_err(AppError::from_sqlite)
+        let guard = self.pool.acquire();
+        f(guard.conn()).map_err(AppError::from_sqlite)
     }
 
     pub fn count_users(&self) -> Result<i64, AppError> {
@@ -826,174 +901,109 @@ impl Db {
     /// Events from DISABLED devices are excluded — a toggled-off device's
     /// existing rows stop counting toward summaries/analytics until re-enabled
     /// (rows are never deleted; disabling only gates ingest + reads).
+    ///
+    /// ZERO-duration (open-segment) rows are KEPT (§20.1 S1): the agent's
+    /// emission model stores an open window/afk segment with duration 0 until
+    /// it closes; analytics extends them at query time (see
+    /// `analytics::extend_open_segments`) instead of dropping them here.
     pub fn events_in_range(&self, user_id: i64, start_ms: i64, end_ms: i64, device: Option<&str>) -> Result<Vec<EventRow>, AppError> {
+        self.with_reader(|conn| Ok(events_in_range_core(conn, user_id, start_ms, end_ms, device, None)?.0))
+    }
+
+    /// Like [`Db::events_in_range`] but bounded to `limit` rows (earliest
+    /// first), reporting whether the range held MORE than the cap (§20.1 S6 —
+    /// keeps large exports from materializing unbounded result sets).
+    pub fn events_in_range_limited(
+        &self,
+        user_id: i64,
+        start_ms: i64,
+        end_ms: i64,
+        device: Option<&str>,
+        limit: i64,
+    ) -> Result<(Vec<EventRow>, bool), AppError> {
+        self.with_reader(|conn| events_in_range_core(conn, user_id, start_ms, end_ms, device, Some(limit)))
+    }
+
+    /// device_id → last_seen_ms for one user — caps how far an open segment may
+    /// be extended in analytics (§20.1 S1: a device that went offline stops
+    /// contributing at its last report).
+    pub fn device_last_seen(&self, user_id: i64) -> Result<HashMap<String, i64>, AppError> {
         self.with_reader(|conn| {
-            let mut stmt = conn.prepare(
-                "SELECT id, bucket_id, device_id, starttime_ms, endtime_ms, data FROM events \
-                 WHERE user_id = ?1 AND starttime_ms <= ?2 AND endtime_ms >= ?3 \
-                   AND (?4 IS NULL OR device_id = ?4) \
-                   AND device_id IN (SELECT id FROM devices WHERE user_id = ?1 AND COALESCE(enabled, 1) = 1) \
-                 ORDER BY starttime_ms ASC, id ASC",
-            )?;
+            let mut stmt = conn.prepare("SELECT id, last_seen_ms FROM devices WHERE user_id = ?1")?;
             let rows = stmt
-                .query_map(params![user_id, end_ms, start_ms, device], row_to_event)?
+                .query_map(params![user_id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
-            Ok(rows
-                .into_iter()
-                .map(|mut ev| {
-                    let s = ev.starttime_ms.max(start_ms);
-                    let e = ev.endtime_ms.min(end_ms);
-                    ev.starttime_ms = s;
-                    ev.endtime_ms = e;
-                    ev
-                })
-                .filter(|ev| ev.endtime_ms > ev.starttime_ms)
-                .collect())
+            Ok(rows.into_iter().collect())
         })
     }
 
-    // ------------------------------------------------------------------
-    // SQL-side GROUP BY aggregations (§5.5 fast path, no category/q filter)
-    // ------------------------------------------------------------------
+    // ---------------------------------------------------------------------------
+    // NOTE (§20.1 S13): the former SQL-side GROUP BY "fast paths"
+    // (sum_active / sum_idle / group_by_app / group_by_site / group_by_device /
+    // group_by_day_totals) were DEAD — every analytics handler computes
+    // row-level aggregation in Rust (idle clipping + per-device cancel-out +
+    // category rules are interval math SQL cannot express), so those unclipped
+    // SQL shortcuts could never be correct. They are deleted; the range reads
+    // above ([`Db::events_in_range`] / [`Db::events_in_range_limited`]) are the
+    // single source.
+    // ---------------------------------------------------------------------------
+}
 
-    /// Clipped-duration SUM expression (positional params: ?2 = start, ?3 = end).
-    const CLIP_SQL: &'static str = "MAX(0, MIN(endtime_ms, ?3) - MAX(starttime_ms, ?2))";
-
-    /// Shared WHERE clause — param order is ALWAYS (?1 uid, ?2 start, ?3 end,
-    /// ?4 device-or-NULL). `?4 IS NULL OR device_id = ?4` makes the device
-    /// filter optional without dynamic SQL.
-    fn agg_where(_device: Option<&str>) -> String {
-        // The device param is always bound (None → NULL → filter passes), so the
-        // SQL shape is static; `device` only affects the bound value.
-        "user_id = ?1 AND starttime_ms <= ?3 AND endtime_ms >= ?2 AND (?4 IS NULL OR device_id = ?4)".to_string()
+/// Shared range-read core: overlapping rows, clipped to the range, oldest
+/// first, optional device filter + optional row cap. Fetching `limit + 1` rows
+/// detects truncation exactly. Zero-duration (open-segment) rows are kept.
+fn events_in_range_core(
+    conn: &Connection,
+    user_id: i64,
+    start_ms: i64,
+    end_ms: i64,
+    device: Option<&str>,
+    limit: Option<i64>,
+) -> rusqlite::Result<(Vec<EventRow>, bool)> {
+    const BASE: &str = "SELECT id, bucket_id, device_id, starttime_ms, endtime_ms, data FROM events \
+         WHERE user_id = ?1 AND starttime_ms <= ?2 AND endtime_ms >= ?3 \
+           AND (?4 IS NULL OR device_id = ?4) \
+           AND device_id IN (SELECT id FROM devices WHERE user_id = ?1 AND COALESCE(enabled, 1) = 1) \
+         ORDER BY starttime_ms ASC, id ASC";
+    let sql = match limit {
+        Some(_) => format!("{BASE} LIMIT ?5"),
+        None => BASE.to_string(),
+    };
+    let mut stmt = conn.prepare(&sql)?;
+    let mut p: Vec<types::Value> = vec![
+        types::Value::Integer(user_id),
+        types::Value::Integer(end_ms),
+        types::Value::Integer(start_ms),
+        match device {
+            Some(d) => types::Value::Text(d.to_string()),
+            None => types::Value::Null,
+        },
+    ];
+    if let Some(l) = limit {
+        p.push(types::Value::Integer(l + 1));
     }
 
-    fn agg_params(user_id: i64, start_ms: i64, end_ms: i64, device: Option<&str>) -> Vec<types::Value> {
-        vec![
-            types::Value::Integer(user_id),
-            types::Value::Integer(start_ms),
-            types::Value::Integer(end_ms),
-            match device {
-                Some(d) => types::Value::Text(d.to_string()),
-                None => types::Value::Null,
-            },
-        ]
+    let mut rows = stmt.query(rusqlite::params_from_iter(p.iter()))?;
+    let mut out = Vec::new();
+    while let Some(ev) = rows.next()? {
+        out.push(row_to_event(ev)?);
     }
 
-    pub fn sum_active(&self, user_id: i64, start_ms: i64, end_ms: i64, device: Option<&str>) -> Result<i64, AppError> {
-        self.with_reader(|conn| {
-            let sql = format!(
-                "SELECT COALESCE(SUM({}), 0) FROM events WHERE {} AND bucket_id IN ('aw-watcher-window', 'aw-watcher-web')",
-                Self::CLIP_SQL,
-                Self::agg_where(device)
-            );
-            let mut stmt = conn.prepare(&sql)?;
-            let p = Self::agg_params(user_id, start_ms, end_ms, device);
-            stmt.query_row(rusqlite::params_from_iter(p.iter()), |r| r.get::<_, i64>(0))
-        })
-    }
+    let truncated = match limit {
+        Some(l) if out.len() as i64 > l => {
+            out.truncate(l as usize);
+            true
+        }
+        _ => false,
+    };
 
-    pub fn sum_idle(&self, user_id: i64, start_ms: i64, end_ms: i64, device: Option<&str>) -> Result<i64, AppError> {
-        self.with_reader(|conn| {
-            let sql = format!(
-                "SELECT COALESCE(SUM({}), 0) FROM events WHERE {} AND bucket_id = 'aw-watcher-afk' \
-                 AND json_extract(data, '$.status') = 'idle'",
-                Self::CLIP_SQL,
-                Self::agg_where(device)
-            );
-            let mut stmt = conn.prepare(&sql)?;
-            let p = Self::agg_params(user_id, start_ms, end_ms, device);
-            stmt.query_row(rusqlite::params_from_iter(p.iter()), |r| r.get::<_, i64>(0))
-        })
+    for ev in &mut out {
+        let s = ev.starttime_ms.max(start_ms);
+        let e = ev.endtime_ms.min(end_ms);
+        ev.starttime_ms = s;
+        ev.endtime_ms = e;
     }
-
-    pub fn group_by_app(&self, user_id: i64, start_ms: i64, end_ms: i64, device: Option<&str>) -> Result<Vec<(String, i64)>, AppError> {
-        self.with_reader(|conn| {
-            let sql = format!(
-                "SELECT COALESCE(json_extract(data, '$.app'), 'unknown') AS name, SUM({}) AS ms \
-                 FROM events WHERE {} AND bucket_id = 'aw-watcher-window' GROUP BY name ORDER BY ms DESC LIMIT 100",
-                Self::CLIP_SQL,
-                Self::agg_where(device)
-            );
-            let mut stmt = conn.prepare(&sql)?;
-            let p = Self::agg_params(user_id, start_ms, end_ms, device);
-            let rows = stmt
-                .query_map(rusqlite::params_from_iter(p.iter()), |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
-            Ok(rows)
-        })
-    }
-
-    pub fn group_by_site(&self, user_id: i64, start_ms: i64, end_ms: i64, device: Option<&str>) -> Result<Vec<(String, String, i64)>, AppError> {
-        self.with_reader(|conn| {
-            let sql = format!(
-                "SELECT COALESCE(json_extract(data, '$.site'), json_extract(data, '$.domain'), 'unknown') AS name, \
-                        COALESCE(json_extract(data, '$.domain'), '') AS domain, SUM({}) AS ms \
-                 FROM events WHERE {} AND bucket_id = 'aw-watcher-web' GROUP BY name, domain ORDER BY ms DESC LIMIT 100",
-                Self::CLIP_SQL,
-                Self::agg_where(device)
-            );
-            let mut stmt = conn.prepare(&sql)?;
-            let p = Self::agg_params(user_id, start_ms, end_ms, device);
-            let rows = stmt
-                .query_map(rusqlite::params_from_iter(p.iter()), |r| {
-                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?))
-                })?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
-            Ok(rows)
-        })
-    }
-
-    /// Active (tracked) ms per device with hostname — for summary.devices.
-    /// Disabled devices are excluded (consistent with events_in_range).
-    pub fn group_by_device(&self, user_id: i64, start_ms: i64, end_ms: i64) -> Result<Vec<(String, String, i64)>, AppError> {
-        self.with_reader(|conn| {
-            let sql = "SELECT e.device_id AS id, COALESCE(d.hostname, e.device_id) AS hostname, \
-                       SUM(MAX(0, MIN(e.endtime_ms, ?3) - MAX(e.starttime_ms, ?2))) AS ms \
-                       FROM events e LEFT JOIN devices d ON d.user_id = e.user_id AND d.id = e.device_id \
-                       WHERE e.user_id = ?1 AND e.starttime_ms <= ?3 AND e.endtime_ms >= ?2 \
-                         AND e.bucket_id IN ('aw-watcher-window', 'aw-watcher-web') \
-                         AND COALESCE(d.enabled, 1) = 1 \
-                       GROUP BY e.device_id ORDER BY ms DESC LIMIT 50";
-            let mut stmt = conn.prepare(sql)?;
-            // No device filter here (groups BY device): bind exactly ?1..?3.
-            let p = vec![
-                types::Value::Integer(user_id),
-                types::Value::Integer(start_ms),
-                types::Value::Integer(end_ms),
-            ];
-            let rows = stmt
-                .query_map(rusqlite::params_from_iter(p.iter()), |r| {
-                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?))
-                })?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
-            Ok(rows)
-        })
-    }
-
-    /// Active ms per local day index (heatmap source). `offset_ms` shifts the
-    /// day boundary to server-local time. Params: ?1 uid, ?2 start, ?3 end, ?4 offset.
-    pub fn group_by_day_totals(&self, user_id: i64, start_ms: i64, end_ms: i64, offset_ms: i64) -> Result<Vec<(i64, i64)>, AppError> {
-        self.with_reader(|conn| {
-            let mut stmt = conn.prepare(
-                "SELECT CAST((starttime_ms + ?4) / 86400000 AS INTEGER) AS day_idx, \
-                        SUM(MAX(0, MIN(endtime_ms, ?3) - MAX(starttime_ms, ?2))) AS ms \
-                 FROM events WHERE user_id = ?1 AND bucket_id IN ('aw-watcher-window', 'aw-watcher-web') \
-                   AND starttime_ms <= ?3 AND endtime_ms >= ?2 \
-                 GROUP BY day_idx ORDER BY day_idx",
-            )?;
-            let p = vec![
-                types::Value::Integer(user_id),
-                types::Value::Integer(start_ms),
-                types::Value::Integer(end_ms),
-                types::Value::Integer(offset_ms),
-            ];
-            let rows = stmt
-                .query_map(rusqlite::params_from_iter(p.iter()), |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)))?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
-            Ok(rows)
-        })
-    }
+    Ok((out, truncated))
 }
 
 /// Writer-thread replies carry plain strings; map them onto the error contract
@@ -1084,13 +1094,13 @@ fn probe_writable(dir: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-fn apply_pragmas(conn: &Connection) -> rusqlite::Result<()> {
-    conn.execute_batch(
+fn apply_pragmas(conn: &Connection, cache_kb: i32) -> rusqlite::Result<()> {
+    conn.execute_batch(&format!(
         "PRAGMA journal_mode = WAL; \
          PRAGMA synchronous = NORMAL; \
-         PRAGMA cache_size = -8000; \
+         PRAGMA cache_size = {cache_kb}; \
          PRAGMA foreign_keys = ON;",
-    )?;
+    ))?;
     Ok(())
 }
 
@@ -1151,6 +1161,8 @@ fn init_schema(conn: &Connection) -> rusqlite::Result<()> {
          ); \
          CREATE INDEX IF NOT EXISTS idx_events_user_bucket_ts \
              ON events(user_id, bucket_id, starttime_ms DESC, endtime_ms); \
+          CREATE INDEX IF NOT EXISTS idx_events_user_end \
+              ON events(user_id, endtime_ms); \
          CREATE TABLE IF NOT EXISTS categories ( \
              id INTEGER PRIMARY KEY AUTOINCREMENT, \
              user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE, \
@@ -1192,33 +1204,41 @@ fn init_schema(conn: &Connection) -> rusqlite::Result<()> {
              PRIMARY KEY (user_id, key) \
          );",
     )?;
-    migrate_device_columns(conn)?;
+    migrate_columns(conn)?;
     Ok(())
 }
 
-/// Migration-safe device columns: older DBs predate `devices.enabled` (toggle)
-/// and `devices.timezone_offset_min`/`tz_name` (local-clock shipping). SQLite
-/// has no `ADD COLUMN IF NOT EXISTS`, so each missing column is added via
-/// PRAGMA table_info. Idempotent — fresh DBs already have all three.
-fn migrate_device_columns(conn: &Connection) -> rusqlite::Result<()> {
-    let mut stmt = conn.prepare("PRAGMA table_info(devices)")?;
-    let cols: Vec<String> = stmt.query_map([], |r| r.get::<_, String>(1))?.flatten().collect();
+/// Column migrations for LEGACY databases (§20.1 S8). SQLite has no
+/// `ADD COLUMN IF NOT EXISTS`, so each missing column is added via
+/// `PRAGMA table_info`. TABLE-DRIVEN: a future column only needs a new entry
+/// here (e.g. `categories.productivity` predates this list — old DBs created
+/// before the productivity column existed get it migrated too). Idempotent —
+/// fresh DBs already declare every column.
+const COLUMN_MIGRATIONS: &[(&str, &str, &str)] = &[
+    ("devices", "enabled", "ALTER TABLE devices ADD COLUMN enabled INTEGER NOT NULL DEFAULT 1"),
+    ("devices", "timezone_offset_min", "ALTER TABLE devices ADD COLUMN timezone_offset_min INTEGER"),
+    ("devices", "tz_name", "ALTER TABLE devices ADD COLUMN tz_name TEXT"),
+    ("categories", "productivity", "ALTER TABLE categories ADD COLUMN productivity TEXT"),
+];
 
-    if !cols.iter().any(|c| c == "enabled") {
-        conn.execute("ALTER TABLE devices ADD COLUMN enabled INTEGER NOT NULL DEFAULT 1", [])?;
-    }
-    if !cols.iter().any(|c| c == "timezone_offset_min") {
-        conn.execute("ALTER TABLE devices ADD COLUMN timezone_offset_min INTEGER", [])?;
-    }
-    if !cols.iter().any(|c| c == "tz_name") {
-        conn.execute("ALTER TABLE devices ADD COLUMN tz_name TEXT", [])?;
+fn migrate_columns(conn: &Connection) -> rusqlite::Result<()> {
+    let mut cols_by_table: HashMap<&'static str, Vec<String>> = HashMap::new();
+    for (table, column, alter) in COLUMN_MIGRATIONS {
+        if !cols_by_table.contains_key(table) {
+            let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
+            let cols: Vec<String> = stmt.query_map([], |r| r.get::<_, String>(1))?.flatten().collect();
+            cols_by_table.insert(table, cols);
+        }
+        if !cols_by_table[table].iter().any(|c| c == column) {
+            conn.execute(alter, [])?;
+        }
     }
     Ok(())
 }
 
 fn open_writer(path: &Path) -> rusqlite::Result<Connection> {
     let conn = Connection::open(path)?;
-    apply_pragmas(&conn)?;
+    apply_pragmas(&conn, WRITER_CACHE_KB)?;
     init_schema(&conn)?;
     conn.busy_timeout(Duration::from_secs(10))?;
     Ok(conn)
@@ -1245,9 +1265,12 @@ fn prepare_writer_stmts<'c>(conn: &'c Connection) -> rusqlite::Result<WriteStmts
         bucket_insert: conn.prepare(
             "INSERT OR IGNORE INTO buckets(user_id, device_id, id, type, created_ms) VALUES(?1, ?2, ?3, ?4, ?5)",
         )?,
-        last_event: conn.prepare(
-            "SELECT id, starttime_ms, endtime_ms, data FROM events \
-             WHERE user_id = ?1 AND device_id = ?2 AND bucket_id = ?3 ORDER BY starttime_ms DESC, id DESC LIMIT 1",
+        // Merge lookup by EXACT (user, device, bucket, starttime_ms) equality
+        // (§20.1 S4) — not "stream last row": out-of-order batches and
+        // same-ts different-data streams still find their own row.
+        event_at_ts: conn.prepare(
+            "SELECT id, data FROM events \
+             WHERE user_id = ?1 AND device_id = ?2 AND bucket_id = ?3 AND starttime_ms = ?4 ORDER BY id",
         )?,
         event_insert: conn.prepare(
             "INSERT INTO events(bucket_id, user_id, device_id, starttime_ms, endtime_ms, data) VALUES(?1, ?2, ?3, ?4, ?5, ?6)",
@@ -1260,6 +1283,8 @@ fn prepare_writer_stmts<'c>(conn: &'c Connection) -> rusqlite::Result<WriteStmts
             "INSERT INTO sessions(token_hash, user_id, created_ms, expires_ms) VALUES(?1, ?2, ?3, ?4)",
         )?,
         session_delete: conn.prepare("DELETE FROM sessions WHERE token_hash = ?1")?,
+        // Password reset invalidates that user's sessions (§20.1 S3).
+        session_delete_user: conn.prepare("DELETE FROM sessions WHERE user_id = ?1")?,
         session_purge_expired: conn.prepare("DELETE FROM sessions WHERE expires_ms < ?1")?,
         user_insert: conn.prepare("INSERT INTO users(username, password_hash, role, created_ms) VALUES(?1, ?2, ?3, ?4)")?,
         user_password_update: conn.prepare("UPDATE users SET password_hash = ?2 WHERE id = ?1")?,
@@ -1447,11 +1472,13 @@ fn flush_batch(stmts: &mut WriteStmts<'_>, conn: &Connection, buf: Vec<WriteOp>)
 /// `{inserted:0, merged:0, device_disabled:true}`. Unknown devices are treated
 /// as enabled (first sight registers them).
 ///
-/// Merge rules for the stream's last event: identical (ts, data) → extend
-/// (pinned v1). Late detail arrival (audit finding 5): identical ts with
-/// incoming data = stored data PLUS detail/detail_kind keys → merge into the
-/// SAME row (end = max, richer data adopted) instead of inserting an
-/// overlapping duplicate (double-count + split by_site). Everything else inserts.
+/// Merge rules (§20.1 S4 — EXACT (user, device, bucket, starttime_ms) equality,
+/// NOT "stream last row"): among the rows at that exact starttime, the first
+/// whose `data` is IDENTICAL extends (end = max); the first whose `data` is
+/// stored-data-plus-enrichment-keys (late detail/browser arrival) merges into
+/// that row (end = max, richer data adopted). Nothing matching → insert.
+/// This keeps out-of-order batches and same-ts different-data streams from
+/// inserting duplicate rows (the old last-row lookup missed both).
 fn ingest_batch(
     stmts: &mut WriteStmts<'_>,
     user_id: i64,
@@ -1487,31 +1514,39 @@ fn ingest_batch(
         let (_, btype) = bucket_defaults(&ev.bucket);
         stmts.bucket_insert.execute(params![user_id, device.id, ev.bucket, btype, now])?;
 
-        // Pinned merge: same stream's last event with identical timestamp AND data.
-        let last: Option<(i64, i64, String)> = stmts
-            .last_event
-            .query_row(params![user_id, device.id, ev.bucket], |r| {
-                Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, String>(3)?))
-            })
-            .optional()?;
+        // Rows at the EXACT starttime of this event (same user+device+bucket).
+        let candidates: Vec<(i64, String)> = stmts
+            .event_at_ts
+            .query_map(params![user_id, device.id, ev.bucket, ev.timestamp_ms], |r| {
+                Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
 
-        match last {
-            // Pinned merge: same stream's last event with identical timestamp AND data.
-            Some((last_id, last_start, last_data)) if last_start == ev.timestamp_ms && last_data == ev.data => {
-                stmts.event_extend.execute(params![last_id, ev.timestamp_ms + ev.duration_ms])?;
+        // Pinned merge: identical data → extend. Late enrichment arrival
+        // (audit finding 5 + §20.1 S11): stored data PLUS detail/detail_kind/
+        // browser keys → merge into the SAME row (end = max, richer data).
+        let mut target: Option<(i64, bool)> = None; // (row id, enrich?)
+        for (id, data) in &candidates {
+            if *data == ev.data {
+                target = Some((*id, false));
+                break;
+            }
+            if data_plus_detail(data, &ev.data) {
+                target = Some((*id, true));
+                break;
+            }
+        }
+
+        match target {
+            Some((id, false)) => {
+                stmts.event_extend.execute(params![id, ev.timestamp_ms + ev.duration_ms])?;
                 merged += 1;
             }
-            // Late detail arrival (audit finding 5): same timestamp, incoming data
-            // = stored data PLUS detail/detail_kind → merge into the SAME row
-            // (end = max, richer data adopted) instead of inserting an overlapping
-            // duplicate (double-count + split by_site).
-            Some((last_id, last_start, last_data))
-                if last_start == ev.timestamp_ms && data_plus_detail(&last_data, &ev.data) =>
-            {
-                stmts.event_enrich.execute(params![last_id, ev.timestamp_ms + ev.duration_ms, ev.data])?;
+            Some((id, true)) => {
+                stmts.event_enrich.execute(params![id, ev.timestamp_ms + ev.duration_ms, ev.data])?;
                 merged += 1;
             }
-            _ => {
+            None => {
                 stmts.event_insert.execute(params![
                     ev.bucket,
                     user_id,
@@ -1528,11 +1563,17 @@ fn ingest_batch(
     Ok((inserted, merged, false))
 }
 
-/// True when `incoming` is the stored `data` JSON plus late-arriving
-/// `detail`/`detail_kind` keys: every stored key appears in `incoming` with the
-/// SAME value, and the only extra keys are detail/detail_kind. Anything else
+/// Keys that may arrive LATE as enrichment and still merge into an existing row
+/// (§20.1 S11): website detail (`detail`/`detail_kind`) plus `browser` (shipped
+/// by extensions on web events). Any future enrichment key joins this list —
+/// everything else keeps the plain insert path.
+const DETAIL_LIKE_KEYS: &[&str] = &["detail", "detail_kind", "browser"];
+
+/// True when `incoming` is the stored `data` JSON plus late-arriving enrichment
+/// keys (DETAIL_LIKE_KEYS): every stored key appears in `incoming` with the
+/// SAME value, and the only extra keys are enrichment keys. Anything else
 /// (malformed/non-object JSON, a changed field, other extra keys) → false, so
-/// the old insert path handles it unchanged.
+/// the insert path handles it unchanged.
 fn data_plus_detail(stored: &str, incoming: &str) -> bool {
     let old = match serde_json::from_str::<Value>(stored) {
         Ok(v) => v,
@@ -1555,7 +1596,7 @@ fn data_plus_detail(stored: &str, incoming: &str) -> bool {
             return false; // a stored field changed → not a detail arrival
         }
     }
-    new_map.keys().all(|key| old_map.contains_key(key) || key == "detail" || key == "detail_kind")
+    new_map.keys().all(|key| old_map.contains_key(key) || DETAIL_LIKE_KEYS.contains(&key.as_str()))
 }
 
 /// Run one immediate op in its own transaction; reply lands after commit.
@@ -1603,7 +1644,10 @@ fn exec_immediate(stmts: &mut WriteStmts<'_>, conn: &Connection, job: ImmediateJ
         }
         ImmediateJob::SetUserPassword { user_id, password_hash } => {
             let n = stmts.user_password_update.execute(params![user_id, password_hash])?;
-            Ok(json!({ "existed": n > 0 }))
+            // §20.1 S3: a password reset invalidates that user's sessions — an
+            // old token must not survive a credential change.
+            let killed = stmts.session_delete_user.execute(params![user_id])?;
+            Ok(json!({ "existed": n > 0, "sessions_invalidated": killed }))
         }
         ImmediateJob::DeleteUser { user_id } => {
             let exists: i64 = conn.query_row("SELECT COUNT(*) FROM users WHERE id = ?1", params![user_id], |r| r.get(0))?;
@@ -1732,6 +1776,10 @@ fn exec_immediate(stmts: &mut WriteStmts<'_>, conn: &Connection, job: ImmediateJ
         }
         ImmediateJob::PurgeUser { user_id, before_ms } => {
             let n = stmts.purge_events.execute(params![user_id, before_ms])?;
+            Ok(json!({ "purged": n }))
+        }
+        ImmediateJob::PurgeExpiredSessions => {
+            let n = stmts.session_purge_expired.execute(params![timeutil::now_ms()])?;
             Ok(json!({ "purged": n }))
         }
         ImmediateJob::SetDeviceEnabled { user_id, device_id, enabled } => {
@@ -2061,24 +2109,22 @@ mod tests {
         remove_db_files(&path);
     }
 
+    /// Range reads respect per-user scoping (replaces the deleted SQL
+    /// aggregation fast paths — §20.1 S13).
     #[tokio::test]
-    async fn sql_aggregations_respect_user_scoping() {
+    async fn range_reads_respect_user_scoping() {
         let (db, path) = test_db("agg-scope");
         db.create_user("u1", "hash", "user").await.unwrap();
         db.create_user("u2", "hash", "user").await.unwrap();
         db.ingest(1, dev("d1"), vec![ev("aw-watcher-window", 1000, 5000, r#"{"app":"Chrome"}"#)]).await.unwrap();
         db.ingest(2, dev("d9"), vec![ev("aw-watcher-window", 1000, 7000, r#"{"app":"Firefox"}"#)]).await.unwrap();
 
-        let u1_active = db.sum_active(1, 0, 100_000, None).unwrap();
-        let u2_active = db.sum_active(2, 0, 100_000, None).unwrap();
-        assert_eq!(u1_active, 5000);
-        assert_eq!(u2_active, 7000);
-
-        let apps1 = db.group_by_app(1, 0, 100_000, None).unwrap();
-        assert_eq!(apps1.len(), 1);
-        assert_eq!(apps1[0].0, "Chrome");
-        let apps2 = db.group_by_app(2, 0, 100_000, None).unwrap();
-        assert_eq!(apps2[0].0, "Firefox");
+        let u1 = db.events_in_range(1, 0, 100_000, None).unwrap();
+        assert_eq!(u1.len(), 1);
+        assert_eq!(u1[0].data["app"].as_str(), Some("Chrome"));
+        let u2 = db.events_in_range(2, 0, 100_000, None).unwrap();
+        assert_eq!(u2.len(), 1);
+        assert_eq!(u2[0].data["app"].as_str(), Some("Firefox"));
 
         remove_db_files(&path);
     }
@@ -2170,10 +2216,8 @@ mod tests {
         assert_eq!(devs.len(), 1);
         assert!(!devs[0].enabled);
 
-        // No new event rows: raw (unfiltered) active total stays at the original
-        // 500 ms. Analytics reads (events_in_range/recent_events) hide the
-        // disabled device's existing rows too.
-        assert_eq!(db.sum_active(1, 0, 100_000, None).unwrap(), 500);
+        // No new event rows: raw (unfiltered) analytics reads hide the disabled
+        // device's existing rows too (sum via events_in_range stays empty).
         assert!(db.events_in_range(1, 0, 100_000, None).unwrap().is_empty());
 
         // Re-enable → rows visible again + ingest works.
@@ -2356,6 +2400,264 @@ mod tests {
         // A second fresh user still gets the presets.
         db.create_user("u2", "hash", "user").await.unwrap();
         assert_eq!(db.list_categories(2).unwrap().len(), 5);
+
+        remove_db_files(&path);
+    }
+
+    /// §20.1 S4: merge by EXACT (user, device, bucket, starttime_ms) equality —
+    /// out-of-order batches and same-ts different-data streams merge into their
+    /// OWN row instead of duplicating it (the old "stream last row" lookup
+    /// missed both cases).
+    #[tokio::test]
+    async fn merge_by_exact_starttime_handles_out_of_order_and_same_ts_streams() {
+        let (db, path) = test_db("merge-eq");
+        db.create_user("u1", "hash", "user").await.unwrap();
+
+        // Out-of-order: ts=2000 lands FIRST; a repeat of ts=1000 must merge into
+        // the ts=1000 row — the last-row lookup would insert a duplicate.
+        db.ingest(1, dev("d1"), vec![ev("aw-watcher-window", 2000, 500, r#"{"app":"B"}"#)]).await.unwrap();
+        db.ingest(1, dev("d1"), vec![ev("aw-watcher-window", 1000, 500, r#"{"app":"A"}"#)]).await.unwrap();
+        let (ins, mer, _) = db
+            .ingest(1, dev("d1"), vec![ev("aw-watcher-window", 1000, 900, r#"{"app":"A"}"#)])
+            .await
+            .unwrap();
+        assert_eq!((ins, mer), (0, 1), "repeat of an EARLIER ts merges, not duplicates");
+        let rows = db.events_in_range(1, 0, 10_000, None).unwrap();
+        assert_eq!(rows.len(), 2);
+        let a = rows.iter().find(|r| r.data["app"].as_str() == Some("A")).unwrap();
+        assert_eq!(a.endtime_ms, 1900, "extended to max(existing, incoming)");
+
+        // Same-ts DIFFERENT-data stream: each app's heartbeat merges into ITS
+        // own row (two rows share starttime_ms=1000 on d2).
+        db.ingest(
+            1,
+            dev("d2"),
+            vec![
+                ev("aw-watcher-window", 1000, 100, r#"{"app":"A"}"#),
+                ev("aw-watcher-window", 1000, 100, r#"{"app":"B"}"#),
+            ],
+        )
+        .await
+        .unwrap();
+        let (ins, mer, _) = db
+            .ingest(1, dev("d2"), vec![ev("aw-watcher-window", 1000, 400, r#"{"app":"A"}"#)])
+            .await
+            .unwrap();
+        assert_eq!((ins, mer), (0, 1), "same-ts heartbeat merges into the matching-data row");
+        let d2 = db.events_in_range(1, 0, 10_000, Some("d2")).unwrap();
+        assert_eq!(d2.len(), 2, "no duplicate row");
+        let a2 = d2.iter().find(|r| r.data["app"].as_str() == Some("A")).unwrap();
+        assert_eq!(a2.endtime_ms, 1400);
+
+        remove_db_files(&path);
+    }
+
+    /// §20.1 S11: `browser` (and future enrichment keys) count as detail-like —
+    /// a late browser arrival (stored WITHOUT browser, incoming WITH it) merges
+    /// instead of inserting a duplicate.
+    #[test]
+    fn browser_arrival_counts_as_detail_like_extra() {
+        assert!(data_plus_detail(
+            r#"{"site":"YouTube","url":"https://youtube.com/"}"#,
+            r#"{"browser":"Librewolf","site":"YouTube","url":"https://youtube.com/"}"#
+        ));
+        // A changed stored field still rejects.
+        assert!(!data_plus_detail(
+            r#"{"site":"YouTube"}"#,
+            r#"{"browser":"Librewolf","site":"Other"}"#
+        ));
+        // A non-enrichment extra key still rejects (insert path).
+        assert!(!data_plus_detail(
+            r#"{"site":"YouTube"}"#,
+            r#"{"note":"x","site":"YouTube"}"#
+        ));
+    }
+
+    #[tokio::test]
+    async fn late_browser_arrival_merges_into_one_row() {
+        let (db, path) = test_db("browser-late");
+        db.create_user("u1", "hash", "user").await.unwrap();
+
+        // First arrival WITHOUT browser (older agent / pre-browser extension).
+        let (ins, mer, _) = db
+            .ingest(
+                1,
+                dev("d1"),
+                vec![ev("aw-watcher-web", 1000, 500, r#"{"site":"YouTube","url":"https://youtube.com/"}"#)],
+            )
+            .await
+            .unwrap();
+        assert_eq!((ins, mer), (1, 0));
+
+        // Late browser field at the SAME ts → merge, not duplicate.
+        let (ins, mer, _) = db
+            .ingest(
+                1,
+                dev("d1"),
+                vec![ev(
+                    "aw-watcher-web",
+                    1000,
+                    900,
+                    r#"{"browser":"Librewolf","site":"YouTube","url":"https://youtube.com/"}"#,
+                )],
+            )
+            .await
+            .unwrap();
+        assert_eq!((ins, mer), (0, 1));
+
+        let rows = db.events_in_range(1, 0, 10_000, None).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].endtime_ms, 1900);
+        assert_eq!(rows[0].data["browser"].as_str(), Some("Librewolf"));
+
+        remove_db_files(&path);
+    }
+
+    /// §20.1 S1 support: zero-duration (open-segment) rows are KEPT by the range
+    /// read so analytics can extend them at query time (instead of dropping).
+    #[tokio::test]
+    async fn open_dur0_rows_are_returned_by_range_reads() {
+        let (db, path) = test_db("open-seg");
+        db.create_user("u1", "hash", "user").await.unwrap();
+        db.ingest(1, dev("d1"), vec![ev("aw-watcher-window", 1000, 0, r#"{"app":"Chrome"}"#)]).await.unwrap();
+
+        let rows = db.events_in_range(1, 0, 10_000, None).unwrap();
+        assert_eq!(rows.len(), 1, "dur-0 open segment must not be dropped");
+        assert_eq!(rows[0].starttime_ms, 1000);
+        assert_eq!(rows[0].endtime_ms, 1000);
+
+        remove_db_files(&path);
+    }
+
+    /// §20.1 S6: bounded range reads report exact truncation (limit+1 fetch).
+    #[tokio::test]
+    async fn range_reads_limited_bounds_and_reports_truncation() {
+        let (db, path) = test_db("range-limit");
+        db.create_user("u1", "hash", "user").await.unwrap();
+        for ts in [1000, 2000, 3000] {
+            db.ingest(1, dev("d1"), vec![ev("aw-watcher-window", ts, 100, r#"{"app":"A"}"#)]).await.unwrap();
+        }
+
+        let (rows, truncated) = db.events_in_range_limited(1, 0, 10_000, None, 2).unwrap();
+        assert!(truncated);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].starttime_ms, 1000, "earliest rows kept");
+
+        let (rows2, truncated2) = db.events_in_range_limited(1, 0, 10_000, None, 3).unwrap();
+        assert!(!truncated2);
+        assert_eq!(rows2.len(), 3);
+
+        remove_db_files(&path);
+    }
+
+    /// §20.1 S7: the reader pool serves concurrent reads (WAL) without
+    /// deadlocking — more concurrent readers than pool slots still complete.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn reader_pool_serves_concurrent_reads() {
+        let (db, path) = test_db("pool");
+        db.create_user("u1", "hash", "user").await.unwrap();
+        db.ingest(1, dev("d1"), vec![ev("aw-watcher-window", 1000, 500, r#"{"app":"A"}"#)]).await.unwrap();
+
+        let mut handles = Vec::new();
+        for _ in 0..16 {
+            let db = db.clone();
+            handles.push(tokio::spawn(async move {
+                db.events_in_range(1, 0, 10_000, None).unwrap().len()
+            }));
+        }
+        for h in handles {
+            assert_eq!(h.await.unwrap(), 1);
+        }
+
+        remove_db_files(&path);
+    }
+
+    /// §20.1 S8: table-driven column migrations — a legacy DB whose categories
+    /// table predates `productivity` gets the column added on open.
+    #[tokio::test]
+    async fn migration_adds_productivity_column_to_legacy_categories() {
+        let path = std::env::temp_dir().join(format!(
+            "activity-timer-server-test-migration-cat-{}-{}.db",
+            std::process::id(),
+            COUNTER.fetch_add(1, AtomicOrdering::Relaxed)
+        ));
+        remove_db_files(&path);
+
+        // Simulate a pre-productivity DB: categories table WITHOUT the column.
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE categories ( \
+                    id INTEGER PRIMARY KEY AUTOINCREMENT, \
+                    user_id INTEGER NOT NULL, \
+                    name TEXT NOT NULL, \
+                    color TEXT NOT NULL DEFAULT '#8b5cf6', \
+                    priority INTEGER NOT NULL DEFAULT 0, \
+                    match_field TEXT NOT NULL, \
+                    match_type TEXT NOT NULL, \
+                    pattern TEXT NOT NULL \
+                );",
+            )
+            .unwrap();
+        }
+
+        let db = Db::open(&path).expect("open legacy db");
+        db.create_user("u1", "hash", "user").await.unwrap();
+
+        // A rule WITH productivity round-trips through the migrated column.
+        db.replace_categories(
+            1,
+            vec![CategoryInsert {
+                name: "Focus".into(),
+                color: "#4ade80".into(),
+                priority: 1,
+                match_field: MatchField::Domain,
+                match_type: MatchType::Contains,
+                pattern: "github".into(),
+                productivity: Some("focus".into()),
+            }],
+        )
+        .await
+        .unwrap();
+        let cats = db.list_categories(1).unwrap();
+        assert_eq!(cats.len(), 1);
+        assert_eq!(cats[0].productivity.as_deref(), Some("focus"));
+
+        remove_db_files(&path);
+    }
+
+    /// §20.1 S16: expired sessions are purged (retention-loop hygiene) while
+    /// live sessions survive. (Note: `create_session` also purges expired rows
+    /// first — so the expired row is inserted AFTER the live one to survive
+    /// until the explicit purge.)
+    #[tokio::test]
+    async fn purge_expired_sessions_removes_only_old_tokens() {
+        let (db, path) = test_db("sess-purge");
+        db.create_user("u1", "hash", "user").await.unwrap();
+
+        let now = timeutil::now_ms();
+        db.create_session("live-hash", 1, now, now + 100_000).await.unwrap();
+        db.create_session("expired-hash", 1, now - 10_000, now - 5_000).await.unwrap();
+
+        let purged = db.purge_expired_sessions().await.unwrap();
+        assert_eq!(purged, 1);
+        assert!(db.resolve_session("expired-hash").unwrap().is_none());
+        assert!(db.resolve_session("live-hash").unwrap().is_some());
+
+        remove_db_files(&path);
+    }
+
+    /// §20.1 S3: setting a user's password invalidates that user's sessions.
+    #[tokio::test]
+    async fn password_reset_invalidates_sessions() {
+        let (db, path) = test_db("pw-reset");
+        db.create_user("u1", "hash", "user").await.unwrap();
+        let now = timeutil::now_ms();
+        db.create_session("tok-hash", 1, now, now + 100_000).await.unwrap();
+        assert!(db.resolve_session("tok-hash").unwrap().is_some());
+
+        assert!(db.set_user_password(1, "new-hash").await.unwrap());
+        assert!(db.resolve_session("tok-hash").unwrap().is_none(), "old session must be dead");
 
         remove_db_files(&path);
     }
