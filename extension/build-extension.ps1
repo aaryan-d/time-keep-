@@ -33,4 +33,4 @@ foreach ($t in $targets) {
     Write-Host "Built $dest"
 }
 
-Write-Host "Done. Load extension/firefox in Librewolf and extension/chrome in Opera (see README.md)."
+Write-Host "Done. Load extension/firefox in Librewolf and Zen, extension/chrome in Opera (see README.md)."
