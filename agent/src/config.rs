@@ -202,12 +202,12 @@ pub fn parse_args() -> Result<Args, String> {
             "--server-host" => args.server_host = Some(next_value(&raw, &mut i, "--server-host")?),
             "--server-port" => {
                 let v = next_value(&raw, &mut i, "--server-port")?;
-                args.server_port = Some(v.parse::<u16>().map_err(|_| format!("--server-port must be a number, got '{v}'"))?);
+                args.server_port = Some(parse_port("--server-port", &v)?);
             }
             "--api-key" => args.api_key = Some(next_value(&raw, &mut i, "--api-key")?),
             "--local-port" => {
                 let v = next_value(&raw, &mut i, "--local-port")?;
-                args.local_port = Some(v.parse::<u16>().map_err(|_| format!("--local-port must be a number, got '{v}'"))?);
+                args.local_port = Some(parse_port("--local-port", &v)?);
             }
             "--data-dir" => args.data_dir = Some(PathBuf::from(next_value(&raw, &mut i, "--data-dir")?)),
             "--idle-threshold" => {
@@ -233,6 +233,17 @@ fn next_value(raw: &[String], i: &mut usize, flag: &str) -> Result<String, Strin
     }
     *i += 1;
     Ok(raw[*i].clone())
+}
+
+/// Parse a port flag value: must be a number in 1..=65535. Port 0 is rejected —
+/// it would silently bind an ephemeral local port (extensions can't find the
+/// agent) or target an invalid server port. Pure — unit-tested.
+fn parse_port(flag: &str, value: &str) -> Result<u16, String> {
+    let p: u16 = value.parse().map_err(|_| format!("{flag} must be a number, got '{value}'"))?;
+    if p == 0 {
+        return Err(format!("{flag} must be between 1 and 65535, got 0"));
+    }
+    Ok(p)
 }
 
 // ---------------------------------------------------------------------------
@@ -410,6 +421,20 @@ mod tests {
         assert_eq!(clamp_safety_poll_secs(0), 5);
         assert_eq!(clamp_safety_poll_secs(20), 20);
         assert_eq!(clamp_safety_poll_secs(9_999), 120);
+    }
+
+    #[test]
+    fn port_flags_reject_zero_and_garbage() {
+        // Valid ports pass through.
+        assert_eq!(parse_port("--local-port", "5600").unwrap(), 5600);
+        assert_eq!(parse_port("--server-port", "1").unwrap(), 1);
+        assert_eq!(parse_port("--server-port", "65535").unwrap(), 65535);
+        // Port 0 is rejected (would bind an ephemeral port / invalid target).
+        assert!(parse_port("--local-port", "0").is_err());
+        // Non-numeric and out-of-range values are rejected too.
+        assert!(parse_port("--server-port", "abc").is_err());
+        assert!(parse_port("--server-port", "-1").is_err());
+        assert!(parse_port("--server-port", "70000").is_err());
     }
 
     #[test]

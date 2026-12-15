@@ -13,8 +13,8 @@
  *     previous event is closed (duration = now - start) and a new one opens.
  *     URL changes are debounced ~500 ms to absorb URL-bar typing churn.
  *   - Heartbeats re-send {timestamp_ms: page_start, duration_ms: elapsed,
- *     data:{url,title}} with the SAME timestamp+data, so the agent's merge-on-
- *     ingest folds them into ONE growing event instead of spamming rows. Sent on
+ *     data:{url,title,browser}} with the SAME timestamp+data, so the agent's
+ *     merge-on-ingest folds them into ONE growing event instead of spamming rows. Sent on
  *     state change, on the 60 s alarm, and at most every 30 s while active.
  *   - Only http/https URLs count; about:/chrome:/moz-extension:/file: etc. skipped.
  *   - Events POST to the LOCAL AGENT (activity-timer-agent) at
@@ -33,6 +33,26 @@
 "use strict";
 
 const api = globalThis.browser ?? globalThis.chrome;
+
+// Browser brand, detected once from the user agent so every event carries it —
+// lets the server label browser-directed website time ("Librewolf YouTube", etc.).
+// Order matters: Librewolf/Opera/Zen UAs also contain "Firefox"/"Chrome".
+// Librewolf builds emit the token in varying casing ("LibreWolf/135.0" in official
+// builds, "librewolf/135.0" in some distro builds), so that check is case-insensitive;
+// Zen likewise ships its token with varying casing (and some builds ship a plain
+// Firefox UA with no token at all — those fall through to "Firefox"), so the Zen
+// check is case-insensitive and best-effort. The other tokens ("OPR", "Firefox",
+// "Edg", "Chrome") ship with stable casing.
+const BROWSER_BRAND = (() => {
+  const ua = (typeof navigator !== "undefined" && navigator.userAgent) || "";
+  if (ua.toLowerCase().includes("librewolf")) return "Librewolf";
+  if (ua.includes("Opera") || ua.includes("OPR")) return "Opera";
+  if (ua.toLowerCase().includes("zen")) return "Zen";
+  if (ua.includes("Firefox")) return "Firefox";
+  if (ua.includes("Edg")) return "Edge";
+  if (ua.includes("Chrome")) return "Chrome";
+  return "Browser";
+})();
 
 const DEFAULT_AGENT_PORT = 5600; // agent local_port default (plan §3.2); override via storage.local `agent_port`
 const AGENT_HOST = "127.0.0.1";  // loopback only — the agent binds 127.0.0.1, never a remote host
@@ -176,13 +196,13 @@ function closeCurrent(now) {
   }
   state = null;
   saveState();
-  enqueueEvent({ timestamp_ms: startMs, duration_ms: Math.max(0, end - startMs), data: { url, title } });
+  enqueueEvent({ timestamp_ms: startMs, duration_ms: Math.max(0, end - startMs), data: { url, title, browser: BROWSER_BRAND } });
 }
 
 function openPage(tab, now) {
   state = { tabId: tab.id, url: tab.url, title: tab.title || "", startMs: now, lastSentAt: now };
   saveState();
-  enqueueEvent({ timestamp_ms: now, duration_ms: 0, data: { url: state.url, title: state.title } });
+  enqueueEvent({ timestamp_ms: now, duration_ms: 0, data: { url: state.url, title: state.title, browser: BROWSER_BRAND } });
 }
 
 function maybeHeartbeat(now) {
@@ -193,7 +213,7 @@ function maybeHeartbeat(now) {
   enqueueEvent({
     timestamp_ms: state.startMs,
     duration_ms: now - state.startMs,
-    data: { url: state.url, title: state.title },
+    data: { url: state.url, title: state.title, browser: BROWSER_BRAND },
   });
 }
 

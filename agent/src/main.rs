@@ -37,7 +37,7 @@ const DAY_MS: i64 = 86_400_000;
 /// panic on write failure. Point both at NUL so logging becomes a silent no-op.
 /// When launched from a terminal, the console is inherited — output stays visible.
 fn silence_stdio_without_console() {
-    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
     use windows_sys::Win32::Storage::FileSystem::{CreateFileW, FILE_ATTRIBUTE_NORMAL, OPEN_EXISTING};
     use windows_sys::Win32::System::Console::{GetConsoleWindow, SetStdHandle, STD_ERROR_HANDLE, STD_OUTPUT_HANDLE};
 
@@ -53,7 +53,11 @@ fn silence_stdio_without_console() {
         }
         SetStdHandle(STD_OUTPUT_HANDLE, nul);
         SetStdHandle(STD_ERROR_HANDLE, nul);
-        CloseHandle(nul); // the std-handle table keeps its own reference
+        // SetStdHandle stores the RAW handle — it does NOT duplicate it (verified:
+        // GetStdHandle returns the very same value afterwards). So the NUL handle
+        // must stay open for the process lifetime; closing it here would leave
+        // invalid handles in the std table and every print would fail. One leaked
+        // handle per run is trivial — the OS reclaims it at exit.
     }
 }
 

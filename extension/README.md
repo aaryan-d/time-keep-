@@ -82,9 +82,13 @@ There is **no Zen-specific build** — Zen loads the same `firefox\` folder.
 
 - **Events:** tab state changes are POSTed to
   `http://127.0.0.1:<port>/api/v1/buckets/aw-watcher-web/events` as
-  `{"events":[{"timestamp_ms","duration_ms","data":{"url","title"}}]}` (ActivityWatch
+  `{"events":[{"timestamp_ms","duration_ms","data":{"url","title","browser"}}]}` (ActivityWatch
   `aw-watcher-web` bucket shape). The agent enriches domain/site itself, auto-creates the bucket,
   and queues the batch for server relay.
+- **Browser brand:** every event's `data` carries `browser`, detected from the user agent —
+  one of `Librewolf`, `Opera`, `Firefox`, `Edge`, `Chrome`, or `Browser`. This lets the server label
+  browser-directed website time, so the dashboard can show **"Librewolf · YouTube"** style labels and
+  filter by browser.
 - **Heartbeat merge:** heartbeats re-send the same `timestamp_ms` + `data` with a growing
   `duration_ms`, so the agent's merge-on-ingest folds them into ONE growing event (no row spam).
   Sent on state change, on the 60 s alarm, and at most every 30 s while active.

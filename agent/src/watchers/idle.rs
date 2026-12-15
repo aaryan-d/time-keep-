@@ -135,8 +135,12 @@ async fn run(
     // Seed state from the current idle reading (clamped against cached events).
     let (mut status, mut status_start) = seed_state(&sink, &config);
     let mut was_paused = runtime.paused();
-    let mut was_suspended = false;
-    if !was_paused {
+    // Mirror BOTH gates at startup: launching while paused/suspended (e.g. a
+    // locked session) must not open a segment that would then sit un-closed for
+    // up to one idle cadence (~30 s) before the loop notices. The resume paths
+    // below re-seed + open when either gate clears.
+    let mut was_suspended = runtime.session_suspended();
+    if !was_paused && !was_suspended {
         send_open(&sink, status, status_start);
     }
 
