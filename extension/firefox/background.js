@@ -16,6 +16,13 @@
  *     data:{url,title,browser}} with the SAME timestamp+data, so the agent's
  *     merge-on-ingest folds them into ONE growing event instead of spamming rows. Sent on
  *     state change, on the 60 s alarm, and at most every 30 s while active.
+ *   - DETAIL EXTRACTION (light): youtube.com/watch URLs carry no channel handle, so
+ *     server-side URL enrichment yields site-only there. On tab change for those pages
+ *     the background reads the channel anchor once via tabs.executeScript
+ *     (host_permissions pre-granted in both manifests) and stamps data.detail +
+ *     data.detail_kind on the event — server enrichment passes supplied detail through.
+ *     Every failure falls back to URL-only; no polling. reddit/x/twitch need no DOM read
+ *     — their URLs already parse to channel/subreddit/account. See the extraction section.
  *   - Only http/https URLs count; about:/chrome:/moz-extension:/file: etc. skipped.
  *   - TARGET MODES (plan §19.1; storage.local `target_mode`, default "agent"):
  *       agent  → POST http://127.0.0.1:<agent_port>/api/v1/buckets/aw-watcher-web/events
@@ -76,9 +83,10 @@ const STALE_GAP_MS = 120_000;             // no heartbeat for >2 min => worker/b
 const STALE_TAIL_MS = 60_000;             // ...then don't claim time beyond last-alive + 60 s
 const MAX_QUEUE_LEN = 500;                // buffer cap (agent-down resilience)
 const BATCH_SIZE = 50;                    // events per POST
+const DETAIL_EXTRACT_TIMEOUT_MS = 2_500;  // hard deadline for the one-shot DOM detail read
 
 // --- persistent state (survives MV3 service-worker termination) -------------
-let state = null;      // { tabId, url, title, startMs, lastSentAt } | null
+let state = null;      // { tabId, url, title, startMs, lastSentAt, detail?, detailKind?, pendingDetail?, openSeq? } | null
 let queue = [];        // events awaiting delivery, oldest first
 let sendChain = Promise.resolve(); // serialized POST chain -> order preserved
 let workChain = Promise.resolve(); // serializes event handling (no state races)
@@ -346,15 +354,126 @@ function flushQueue() {
     });
 }
 
+// --- light DOM detail extraction (YouTube /watch has no channel in the URL) -------
+// Server-side URL enrichment yields channel/subreddit/account for known sites, EXCEPT
+// youtube.com/watch… — a /watch URL carries no handle, so it enriches to site-only. For
+// those pages the background reads the channel anchor from the page DOM ONCE per tab
+// change (tabs.executeScript; host_permissions pre-granted in both manifests) and stamps
+// data.detail + data.detail_kind on the event — server enrichment passes supplied detail
+// through untouched (it only fills detail when absent). LIGHT: fires only on page open
+// for listed hosts, no polling, every failure falls back to URL-only. The FIRST event of
+// such a page is held until the read resolves or times out, so all events of the page
+// carry identical data and merge-on-ingest folds them into ONE row (merge compares
+// timestamp AND data — a mid-page data change would insert an overlapping duplicate).
+
+const YT_WATCH_DETAIL_SCRIPT = `(function () {
+  try {
+    var text = function (el) { return el ? (el.textContent || "").trim() : ""; };
+    var handleOf = function (href) {
+      var m = /\\/@([^\\/?#]+)/.exec(href || "");
+      return m ? m[1] : "";
+    };
+    // 1) @handle anchor — owner-area first (sidebar recommendations also carry /@ links).
+    var anchors = [
+      document.querySelector('ytd-watch-metadata a[href*="/@"]'),
+      document.querySelector('#owner a[href*="/@"]'),
+      document.querySelector('a[href*="/@"]')
+    ];
+    for (var i = 0; i < anchors.length; i++) {
+      var a = anchors[i];
+      if (!a) continue;
+      var h = handleOf(a.getAttribute("href"));
+      if (h) return { detail: h, detail_kind: "channel" };
+      var t = text(a);
+      if (t) return { detail: t, detail_kind: "channel" };
+    }
+    // 2) legacy /channel/UC… link.
+    var c = document.querySelector('a[href*="/channel/"]');
+    if (c) {
+      var m = /\\/channel\\/([^\\/?#]+)/.exec(c.getAttribute("href") || "");
+      if (m) return { detail: m[1], detail_kind: "channel" };
+    }
+    // 3) channel-name element (watch metadata / owner panel).
+    var n = document.querySelector('ytd-channel-name') || document.querySelector('#owner-channel-name');
+    var nt = text(n);
+    if (nt) return { detail: nt, detail_kind: "channel" };
+    return null;
+  } catch (e) {
+    return null; // DOM read failed → caller falls back to URL-only
+  }
+})()`;
+
+// Table-driven: an entry fires only when its host matches AND needsDom(pathname).
+// reddit.com (/r/<sub>), x.com / twitter.com (/<handle>) and twitch.tv (/<channel>)
+// already yield detail from URL parsing, so their predicates never fire — the entries
+// exist to keep the mechanism table-driven for future hosts.
+const DOM_DETAIL_SITES = [
+  {
+    matchHost: (h) => h === "youtube.com" || h.endsWith(".youtube.com"),
+    needsDom: (p) => p.startsWith("/watch"),
+    kind: "channel",
+    script: YT_WATCH_DETAIL_SCRIPT,
+  },
+  { matchHost: (h) => h === "reddit.com" || h.endsWith(".reddit.com"), needsDom: () => false, kind: "subreddit", script: null },
+  { matchHost: (h) => h === "x.com" || h === "twitter.com", needsDom: () => false, kind: "account", script: null },
+  { matchHost: (h) => h === "twitch.tv" || h.endsWith(".twitch.tv"), needsDom: () => false, kind: "channel", script: null },
+];
+
+/** Site entry whose host + path need a DOM detail read, or null. */
+function domDetailFor(url) {
+  let u;
+  try {
+    u = new URL(url);
+  } catch (err) {
+    return null;
+  }
+  const host = u.hostname.toLowerCase();
+  for (const site of DOM_DETAIL_SITES) {
+    if (site.matchHost(host) && site.needsDom(u.pathname)) return site;
+  }
+  return null;
+}
+
+/** One-shot DOM read on a tab; resolves to {detail, detail_kind} | null — never rejects.
+ *  Hard deadline: an unresolved/hanging read falls back to URL-only after the timeout. */
+function extractPageDetail(tabId, script) {
+  if (!api.tabs || typeof api.tabs.executeScript !== "function") return Promise.resolve(null);
+  let timer = null;
+  const deadline = new Promise((resolve) => {
+    timer = setTimeout(() => resolve(null), DETAIL_EXTRACT_TIMEOUT_MS);
+  });
+  return Promise.race([
+    Promise.resolve()
+      .then(() => api.tabs.executeScript(tabId, { code: script }))
+      .then((results) => {
+        const r = Array.isArray(results) ? results[0] : results;
+        return r && typeof r === "object" && typeof r.detail === "string" && r.detail.trim().length > 0 ? r : null;
+      })
+      .catch(() => null), // no host permission / page gone / engine error → URL-only
+    deadline,
+  ]).finally(() => clearTimeout(timer));
+}
+
 // --- page state transitions --------------------------------------------------
 
 function isTrackable(url) {
   return typeof url === "string" && /^https?:\/\//i.test(url);
 }
 
+/** Event data for the current state — identical across a page's lifetime so heartbeats
+ *  merge cleanly; detail/detail_kind ride along once known (YouTube /watch DOM read). */
+function eventData(state) {
+  const data = { url: state.url, title: state.title, browser: BROWSER_BRAND };
+  if (state.detail) {
+    data.detail = state.detail;
+    data.detail_kind = state.detailKind || "channel";
+  }
+  return data;
+}
+
 function closeCurrent(now) {
   if (!state || state.startMs == null) return;
-  const { url, title, startMs, lastSentAt } = state;
+  const { startMs, lastSentAt } = state;
   let end = now;
   // If heartbeats stopped a while ago (worker killed / browser closed), don't
   // claim time beyond the last known-alive moment + a small tail.
@@ -362,27 +481,52 @@ function closeCurrent(now) {
   if (now - lastAlive > STALE_GAP_MS) {
     end = Math.min(end, lastAlive + STALE_TAIL_MS);
   }
+  const data = eventData(state); // carries detail when the page had one
   state = null;
   saveState();
-  enqueueEvent({ timestamp_ms: startMs, duration_ms: Math.max(0, end - startMs), data: { url, title, browser: BROWSER_BRAND } });
+  enqueueEvent({ timestamp_ms: startMs, duration_ms: Math.max(0, end - startMs), data });
 }
 
+let openSeq = 0; // monotonic guard — stale async detail reads can't touch newer state
+
 function openPage(tab, now) {
-  state = { tabId: tab.id, url: tab.url, title: tab.title || "", startMs: now, lastSentAt: now };
+  const seq = ++openSeq;
+  state = {
+    tabId: tab.id, url: tab.url, title: tab.title || "", startMs: now, lastSentAt: now,
+    detail: null, detailKind: null, pendingDetail: false, openSeq: seq,
+  };
+  const site = domDetailFor(tab.url);
+  if (!site) {
+    saveState();
+    enqueueEvent({ timestamp_ms: now, duration_ms: 0, data: eventData(state) });
+    return;
+  }
+  // Detail lives in the page DOM (e.g. YouTube /watch): hold the FIRST event until the
+  // read resolves or times out so every event of this page carries identical data and
+  // merge-on-ingest folds them into one row. Heartbeats are suppressed while held; if
+  // the worker dies mid-read, startup clears pendingDetail and handleActiveTab emits
+  // the first event URL-only. extractPageDetail never rejects — the .then always runs.
+  state.pendingDetail = true;
   saveState();
-  enqueueEvent({ timestamp_ms: now, duration_ms: 0, data: { url: state.url, title: state.title, browser: BROWSER_BRAND } });
+  extractPageDetail(tab.id, site.script).then((result) => {
+    if (!state || state.tabId !== tab.id || state.url !== tab.url || state.openSeq !== seq || !state.pendingDetail) return;
+    state.pendingDetail = false;
+    if (result && typeof result.detail === "string" && result.detail.trim().length > 0) {
+      state.detail = result.detail.trim();
+      state.detailKind = typeof result.detail_kind === "string" && result.detail_kind ? result.detail_kind : site.kind;
+    }
+    saveState();
+    enqueueEvent({ timestamp_ms: now, duration_ms: Math.max(0, Date.now() - now), data: eventData(state) });
+  });
 }
 
 function maybeHeartbeat(now) {
   if (!state || state.startMs == null) return;
+  if (state.pendingDetail) return; // first event still held for the DOM detail read
   if (now - state.lastSentAt < HEARTBEAT_MIN_INTERVAL_MS) return; // at most every 30 s
   state.lastSentAt = now;
   saveState();
-  enqueueEvent({
-    timestamp_ms: state.startMs,
-    duration_ms: now - state.startMs,
-    data: { url: state.url, title: state.title, browser: BROWSER_BRAND },
-  });
+  enqueueEvent({ timestamp_ms: state.startMs, duration_ms: now - state.startMs, data: eventData(state) });
 }
 
 /** Single source of truth for "what is the active tab right now". */
@@ -490,6 +634,12 @@ loaded = loadTarget()
   })
   .then(() => loadState())
   .then(() => {
+    // A worker killed mid DOM-detail-read leaves `pendingDetail` persisted: clear it so
+    // handleActiveTab emits the page's first event right away (URL-only fallback).
+    if (state && state.pendingDetail) {
+      state.pendingDetail = false;
+      saveState();
+    }
     api.alarms.create(ALARM_NAME, { periodInMinutes: ALARM_PERIOD_MINUTES });
     startHeartbeatTimer();
     schedule(handleActiveTab); // seed state (or re-sync after worker restart)

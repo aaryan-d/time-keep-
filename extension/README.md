@@ -38,12 +38,12 @@ unchanged. The temporary-add-on restart caveat applies identically (see the Zen 
 
 | File | Purpose |
 |---|---|
-| `background.js` | Shared tracking logic (WebExtension API; `browser ?? chrome`) — posts tab events to the configured target (agent or server) |
+| `background.js` | Shared tracking logic (WebExtension API; `browser ?? chrome`) — posts tab events to the configured target (agent or server); attaches YouTube `/watch` channel detail via a one-shot DOM read |
 | `popup.html` / `popup.js` / `popup.css` | Dark toolbar widget: current activity + today's top sites/apps, read from the configured target |
 | `manifest.firefox.json` | Librewolf **and Zen** manifest (MV3, `background.scripts`, gecko id `time-usage-tracker@local.dev`) |
 | `manifest.chrome.json` | Opera/Chromium manifest (MV3, `service_worker`) |
 | `build-extension.ps1` | Produces loadable `firefox\` and `chrome\` folders |
-| `smoke-test.mjs` | Stubbed-runtime tests for the target modes (`node extension\smoke-test.mjs`) — not shipped in the built folders |
+| `smoke-test.mjs` | Stubbed-runtime tests for the target modes + YouTube `/watch` channel extraction (stubbed `tabs.executeScript`) (`node extension\smoke-test.mjs`) — not shipped in the built folders |
 
 ## Target-mode configuration (storage.local)
 
@@ -135,9 +135,24 @@ startup. Then set the extension's `server_port: 5601` (server mode) — agent mo
 `agent_port: 5600`. The §17 post-setup status page shows the agent's **local_port**, so you know what
 to put in `agent_port`.
 
-**host_permissions caveat (hard):** both manifests declare
-`host_permissions: ["http://localhost:5600/*", "http://127.0.0.1:5600/*"]` — port **5600 only**.
-Any non-default target requires editing `host_permissions` in `manifest.firefox.json` AND
+**host_permissions (pre-granted):** both manifests declare:
+
+```json
+"host_permissions": [
+  "http://localhost:5600/*", "http://127.0.0.1:5600/*",
+  "https://www.youtube.com/*", "https://youtube.com/*",
+  "https://reddit.com/*",
+  "https://x.com/*", "https://twitter.com/*",
+  "https://www.twitch.tv/*", "https://twitch.tv/*"
+]
+```
+
+The detail sites are **pre-granted — no manual permission change needed**: tracking them (and the
+one-shot DOM channel read on YouTube `/watch` pages via `tabs.executeScript`) works out of the box.
+Firefox may show a single install-confirmation listing these sites when the add-on loads; accept it
+once and you never have to touch the permissions UI again (without them, Firefox reports *"can't read
+and change data on this site"* on YouTube). The **port 5600 entries are still the only loopback
+coverage** — any non-default target requires editing `host_permissions` in `manifest.firefox.json` AND
 `manifest.chrome.json`, then re-running `build-extension.ps1` — otherwise the browser blocks the
 requests:
 
@@ -146,11 +161,15 @@ requests:
 - a REMOTE server host → add `http://<server_host>:<port>/*` (and `https://…` if the server is behind
   TLS — note plain `http` to a remote host exposes the API key on the wire; prefer TLS/reverse proxy).
 
-Example addition for a co-located setup:
+Example — for a co-located setup keep ALL shipped entries (loopback + detail sites) and add the 5601
+pair:
 
 ```json
 "host_permissions": [
   "http://localhost:5600/*", "http://127.0.0.1:5600/*",
+  "https://www.youtube.com/*", "https://youtube.com/*",
+  "https://reddit.com/*", "https://x.com/*", "https://twitter.com/*",
+  "https://www.twitch.tv/*", "https://twitch.tv/*",
   "http://localhost:5601/*", "http://127.0.0.1:5601/*"
 ]
 ```
@@ -173,7 +192,7 @@ After code changes, sanity-check without a browser:
 ```powershell
 node --check extension\background.js
 node --check extension\popup.js
-node extension\smoke-test.mjs   # stubbed-runtime target-mode tests
+node extension\smoke-test.mjs   # stubbed-runtime target-mode + channel-extraction tests
 ```
 
 ## How the extension talks to its target
@@ -195,9 +214,20 @@ node extension\smoke-test.mjs   # stubbed-runtime target-mode tests
   `duration_ms`, so merge-on-ingest folds them into ONE growing event (no row spam) — in both modes.
   Sent on state change, on the 60 s alarm, and at most every 30 s while active.
 - **Filtering:** only `http`/`https` URLs are tracked; `about:`, `moz-extension:`, `chrome:`,
-  `file:` etc. are skipped. URL → channel/subreddit/account enrichment is SERVER-SIDE (§19.4) — the
-  extension ships raw `{url, title, browser}` only, so the known-site list grows without an
-  extension update.
+  `file:` etc. are skipped. URL → channel/subreddit/account enrichment is SERVER-SIDE (§19.4) for
+  URL-parseable sites, so the known-site list grows without an extension update — with one exception,
+  see the next bullet.
+- **Channel on `/watch` pages via DOM:** a `youtube.com/watch?v=…` URL carries no channel handle, so
+  URL enrichment yields site-only there. The background script closes that gap LIGHTLY: on tab change
+  for YouTube watch pages it runs one `tabs.executeScript` read (host_permissions pre-granted — no
+  manual permission change) that prefers the owner-area `a[href*="/@"]` handle, then
+  `a[href*="/channel/"]`, then `ytd-channel-name` / `#owner-channel-name` text, and stamps
+  `data.detail` + `data.detail_kind:"channel"` on the event — server enrichment passes supplied detail
+  through untouched. It fires ONLY on tab change for those hosts (no polling); every failure (DOM not
+  ready, read error, 2.5 s deadline) falls back to URL-only. The page's FIRST event is held until the
+  read resolves so all events of the page carry identical data and merge-on-ingest folds them into ONE
+  row — no duplicate/overlapping rows. reddit/x/twitch need no DOM read: their URLs already parse to
+  subreddit/account/channel (the mechanism is table-driven in `background.js` if another host ever needs it).
 - **Buffering:** if the target is down (or paused), events are buffered in `storage.local` (cap 500)
   and retried with exponential backoff (1 s → 60 s cap); delivery order is preserved. Nothing is lost.
   Event-driven only — no polling (§19.4): tab listeners + one 60 s alarm for re-check/retry.
@@ -308,8 +338,9 @@ browser's privacy/allowlist notes for that browser above.
 - Manifests keep the v1 display name ("Time Usage Tracker") and extension id; §19 only adds the
   target-mode settings + port caveat documentation — manifests are otherwise unchanged (§19.5: build
   script output unchanged).
-- `host_permissions` cover port 5600 only — see **Port separation (§19.3)** above before changing
-  ports or targeting a remote host.
+- `host_permissions` pre-grant localhost/127.0.0.1 port 5600 **plus** the detail sites
+  (YouTube/reddit/X/Twitter/Twitch) — no manual permission change is needed for those; see
+  **Port separation (§19.3)** above before changing ports or targeting a remote host.
 - Server-side dedupe is authoritative (§19.2): web (extension) events supersede desktop browser-app
   rows for the same device+interval in summary/timeline/top-apps/daily/trends/sunburst/export, and
   `/current` prefers the web entry — so browser time is never recorded twice when agent + extension

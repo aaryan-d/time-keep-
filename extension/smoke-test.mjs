@@ -10,6 +10,10 @@
  *   3. pause awareness → {paused:true} holds the batch; retried after unpause
  *   4. explicit storage.local device_id wins (never overwritten, no /health read)
  *   5. no agent present → stable generated ext-<brand>-<hex> id, persisted
+ *   6. `mode` alias switches target mode
+ *   7. YouTube /watch channel via DOM: stubbed tabs.executeScript results are attached
+ *      as data.detail + data.detail_kind (exactly ONE event per page — merge-safe);
+ *      failed/empty reads fall back to URL-only; no DOM read for URL-parsed sites.
  * No real network, no browser needed — pure Node.
  */
 
@@ -59,10 +63,10 @@ function check(name, cond, extra) {
 }
 
 /** Fresh stub environment + load background.js once. Returns handles for driving. */
-function loadBackground({ health = null } = {}) {
+function loadBackground({ health = null, dom = null } = {}) {
   const store = {}; // storage.local backing map
-  const st = { health, paused: false }; // mutable server behaviour
-  const calls = { fetch: [], alarms: [] };
+  const st = { health, paused: false, dom }; // mutable server behaviour; `dom` = what the stubbed page DOM yields (null → nothing found)
+  const calls = { fetch: [], alarms: [], executeScript: [] };
   let currentTab = { id: 1, url: "https://example.com/start", title: "Start" };
   const listeners = { onChanged: [], onActivated: [], onUpdated: [], onAlarm: [] };
 
@@ -101,6 +105,12 @@ function loadBackground({ health = null } = {}) {
       query: () => Promise.resolve([currentTab]),
       onActivated: { addListener: (fn) => listeners.onActivated.push(fn) },
       onUpdated: { addListener: (fn) => listeners.onUpdated.push(fn) },
+      // Stubbed page-DOM read: resolves with the scripted result (as executeScript's
+      // per-injection results array), or [] when the DOM yielded nothing.
+      executeScript: (tabId, opts) => {
+        calls.executeScript.push({ tabId, code: String(opts?.code || "") });
+        return Promise.resolve(st.dom ? [st.dom] : []);
+      },
     },
     alarms: {
       create: (name, opts) => calls.alarms.push({ name, opts }),
@@ -266,6 +276,64 @@ console.log(`smoke: background.js target modes (brand=${EXPECTED_BRAND})`);
   const post = posts[posts.length - 1];
   check("alias: bare `mode` key switches to server target", !!post && post.url === "http://127.0.0.1:5600/api/v2/ingest", post?.url);
   check("alias: Bearer key applied", post?.opts?.headers?.Authorization === "Bearer atk_alias");
+}
+
+// 7. YOUTUBE /watch CHANNEL VIA DOM — detail attached, fallback + lightness --------
+{
+  // All events ever POSTed by this environment, flattened.
+  const allEvents = (env) => env.calls.fetch
+    .filter((c) => (c.opts?.method ?? "GET") === "POST")
+    .flatMap((c) => JSON.parse(c.opts.body).events || []);
+
+  // a) Stubbed DOM yields a channel → data.detail + detail_kind ride on the event,
+  //    and the page produces EXACTLY ONE event (merge-on-ingest stays clean).
+  const env = loadBackground({ dom: { detail: "LTT", detail_kind: "channel" } });
+  await sleep(150);
+  env.setTab({ id: 7, url: "https://www.youtube.com/watch?v=dQw4w9WgXcQ", title: "vid" });
+  env.fireActivated();
+  await sleep(250);
+  check("yt: one executeScript read on the watch tab", env.calls.executeScript.length === 1 && env.calls.executeScript[0].tabId === 7,
+    JSON.stringify(env.calls.executeScript.map((c) => c.tabId)));
+  const yt = allEvents(env).filter((e) => String(e.data?.url || "").includes("youtube.com/watch"));
+  check("yt: exactly one event for the watch page (no duplicate rows)", yt.length === 1, `got ${yt.length}`);
+  check("yt: event carries data.detail + detail_kind=channel",
+    yt[0]?.data?.detail === "LTT" && yt[0]?.data?.detail_kind === "channel", JSON.stringify(yt[0]?.data));
+
+  // b) DOM read yields nothing → URL-only fallback, still exactly one event.
+  const env2 = loadBackground({ dom: null });
+  await sleep(150);
+  env2.setTab({ id: 8, url: "https://www.youtube.com/watch?v=abc", title: "v2" });
+  env2.fireActivated();
+  await sleep(250);
+  const yt2 = allEvents(env2).filter((e) => String(e.data?.url || "").includes("youtube.com/watch"));
+  check("yt: empty DOM read falls back to URL-only", yt2.length === 1 && yt2[0]?.data?.detail === undefined && yt2[0]?.data?.detail_kind === undefined,
+    JSON.stringify(yt2.map((e) => e.data)));
+
+  // c) LIGHT: reddit/x/twitch parse from the URL → no executeScript at all.
+  const env3 = loadBackground({ dom: { detail: "rust", detail_kind: "subreddit" } });
+  await sleep(150);
+  env3.setTab({ id: 9, url: "https://reddit.com/r/rust", title: "rust" });
+  env3.fireActivated();
+  await sleep(200);
+  check("yt: no DOM read for URL-parsed sites (reddit)", env3.calls.executeScript.length === 0,
+    JSON.stringify(env3.calls.executeScript.map((c) => c.tabId)));
+
+  // d) The REAL injected script string vs a fake DOM — exercises the selector
+  //    preference order and the regex escaping end-to-end.
+  const el = (href, text) => ({ getAttribute: () => href, textContent: text });
+  const runScript = (code, selectors) =>
+    vm.runInNewContext(code, { document: { querySelector: (sel) => selectors[sel] || null } });
+  const code = env.calls.executeScript[0].code;
+  const r1 = runScript(code, { "ytd-watch-metadata a[href*=\"/@\"]": el("https://www.youtube.com/@LTT", "LTT") });
+  check("yt script: @handle anchor (owner area) → channel handle", r1?.detail === "LTT" && r1?.detail_kind === "channel", JSON.stringify(r1));
+  const r2 = runScript(code, { "a[href*=\"/@\"]": el("/@SomeChannel", "Some Channel") });
+  check("yt script: document-wide @handle fallback", r2?.detail === "SomeChannel" && r2?.detail_kind === "channel", JSON.stringify(r2));
+  const r3 = runScript(code, { "a[href*=\"/channel/\"]": el("/channel/UCX6OQ3DkcsbYNE6H8uQVVA", "legacy") });
+  check("yt script: /channel/UC… fallback", r3?.detail === "UCX6OQ3DkcsbYNE6H8uQVVA" && r3?.detail_kind === "channel", JSON.stringify(r3));
+  const r4 = runScript(code, { "ytd-channel-name": el(null, "  Display Name  ") });
+  check("yt script: ytd-channel-name text fallback (trimmed)", r4?.detail === "Display Name" && r4?.detail_kind === "channel", JSON.stringify(r4));
+  const r5 = runScript(code, {});
+  check("yt script: empty DOM → null (URL-only fallback)", r5 === null, JSON.stringify(r5));
 }
 
 console.log(failures === 0 ? "\nsmoke: ALL PASS" : `\nsmoke: ${failures} FAILURE(S)`);
