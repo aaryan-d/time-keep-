@@ -3,8 +3,10 @@
 //! API key. Failures keep the rows in the persisted `forward_queue` table and
 //! retry with exponential backoff (1 s → 60 s cap); the queue is retried on
 //! startup (first tick fires immediately) and periodically thereafter. A 200
-//! response carrying `device_disabled:true` (§5.6) also HOLDS the queue — an
-//! ignored batch is never deleted, so buffered events survive until re-enable.
+//! response carrying `device_disabled:true` OR `paused:true` (§5.6) also HOLDS
+//! the queue — an ignored batch is never deleted, so buffered events survive
+//! until re-enable/resume; the disabled hold backs off (A11) instead of
+//! re-POSTing every cadence forever.
 //!
 //! Also hosts: the pause poller (GET /api/v2/pause every ~30 s), the pure
 //! backoff/merge helpers (unit-tested), and the `Sink` emit path shared by the
@@ -57,29 +59,36 @@ pub fn flush_cadence(quiet_ms: i64) -> Duration {
 /// Emits events into the local cache + forward queue, and pings the relay task
 /// once ≥ FLUSH_ROW_TRIGGER rows are pending since the last flush attempt.
 /// Also tracks the time of the last emit so the relay can relax its cadence
-/// while everything is quiet (§16.4).
+/// while everything is quiet (§16.4). Failed writes (DB writer gone) are noted
+/// on the runtime flags so `/health` + the tray can surface them (A13).
 #[derive(Clone)]
 pub struct Sink {
     db: Db,
     pending: Arc<AtomicUsize>,
     last_emit_ms: Arc<AtomicU64>,
     notify: mpsc::Sender<()>,
+    runtime: Arc<RuntimeFlags>,
 }
 
 impl Sink {
-    pub fn new(db: Db, notify: mpsc::Sender<()>) -> Self {
+    pub fn new(db: Db, notify: mpsc::Sender<()>, runtime: Arc<RuntimeFlags>) -> Self {
         Self {
             db,
             pending: Arc::new(AtomicUsize::new(0)),
             // "Quiet since agent start" — the first 2 min keep the normal cadence.
             last_emit_ms: Arc::new(AtomicU64::new(win32::now_ms() as u64)),
             notify,
+            runtime,
         }
     }
 
-    /// Fire-and-forget emit (watchers): cache-merge + queue append.
+    /// Fire-and-forget emit (watchers): cache-merge + queue append. A send
+    /// failure (writer thread gone) is counted on the runtime flags — it used
+    /// to be dropped silently (A13).
     pub fn emit(&self, bucket: &str, event: RawEvent) {
-        self.db.record_fire_forget(bucket, event);
+        if !self.db.record_fire_forget(bucket, event) {
+            self.runtime.note_db_write_failure();
+        }
         self.last_emit_ms.store(win32::now_ms() as u64, Ordering::Relaxed);
         self.note_pending(1);
     }
@@ -87,7 +96,13 @@ impl Sink {
     /// Awaited batch emit (extension ingest): returns exact (inserted, merged).
     pub async fn emit_batch(&self, bucket: &str, events: Vec<RawEvent>) -> Result<(usize, usize), String> {
         let n = events.len();
-        let counts = self.db.record(bucket, events).await?;
+        let counts = match self.db.record(bucket, events).await {
+            Ok(c) => c,
+            Err(e) => {
+                self.runtime.note_db_write_failure(); // A13: surface the failure
+                return Err(e);
+            }
+        };
         self.last_emit_ms.store(win32::now_ms() as u64, Ordering::Relaxed);
         self.note_pending(n);
         Ok(counts)
@@ -225,6 +240,9 @@ async fn run_relay(
     let mut backoff_until = Instant::now(); // first attempt is immediate (startup retry)
     let mut shutting_down = false;
     let mut next_flush = Instant::now(); // first cycle fires immediately (startup retry)
+    // A11: consecutive device-disabled holds — the hold backs off like any other
+    // retry instead of re-POSTing the held batch every cadence forever.
+    let mut disabled_holds: u32 = 0;
 
     loop {
         // §16.4 cadence: relax to ~30 s once everything has been quiet for >2 min;
@@ -319,26 +337,48 @@ async fn run_relay(
 
             match attempt {
                 Ok(resp) if resp.status == 200 => {
-                    // Honor the pause flag the server may return (§5.4).
+                    // §5.6 paused ingest: while the server is paused it inserts
+                    // NOTHING and answers `paused:true` — the batch was ignored,
+                    // so HOLD the queue exactly like the disabled-device path (no
+                    // queue_delete) instead of dropping rows silently (A1).
+                    let mut server_paused = false;
                     let mut device_disabled = false;
                     if let Ok(v) = serde_json::from_str::<Value>(&resp.body) {
-                        if v.get("paused").and_then(Value::as_bool) == Some(true) && !runtime.paused() {
-                            runtime.set_paused(true);
-                            println!("[relay] server reports paused — capture suspended");
-                        }
+                        server_paused = v.get("paused").and_then(Value::as_bool) == Some(true);
                         // §5.6: a disabled device's batch is ignored entirely
-                        // (inserted 0, merged 0). HOLD the queue like the paused
-                        // path — skip queue_delete so buffered events survive
-                        // until the device is re-enabled instead of being dropped
-                        // silently (audit finding 11).
+                        // (inserted 0, merged 0). HOLD the queue — skip
+                        // queue_delete so buffered events survive until the
+                        // device is re-enabled instead of being dropped silently
+                        // (audit finding 11).
                         device_disabled = v.get("device_disabled").and_then(Value::as_bool) == Some(true);
                     }
                     runtime.set_server_reachable(true);
-                    if device_disabled {
-                        failures = 0; // the server answered fine — only the DEVICE is disabled
-                        println!("[relay] server reports device disabled — queue held, buffered events retained for retry");
+
+                    if server_paused || device_disabled {
+                        // A5: compare against the SERVER-only flag — a local tray
+                        // pause must not mask the server's pause from being recorded.
+                        if server_paused && !runtime.server_paused() {
+                            runtime.set_paused(true);
+                            println!("[relay] server reports paused — capture suspended");
+                        }
+                        if device_disabled {
+                            // A11: back the hold off like any other retry (1 s → 60 s
+                            // cap) — re-POSTing the held batch every 10 s cadence
+                            // forever wastes wakeups/radio while disabled.
+                            disabled_holds += 1;
+                            failures = 0; // the server answered fine — only the DEVICE is disabled
+                            backoff_until = Instant::now() + backoff_delay(disabled_holds);
+                            println!(
+                                "[relay] server reports device disabled — queue held, buffered events retained (retry in {}s)",
+                                backoff_delay(disabled_holds).as_secs()
+                            );
+                        } else {
+                            println!("[relay] server paused — queue held until resume");
+                        }
                         break; // hold the queue: stop draining this cycle (rows stay queued)
                     }
+
+                    disabled_holds = 0; // batch accepted → clear any disabled-hold backoff
                     let ids: Vec<i64> = rows.iter().map(|r| r.id).collect();
                     if let Err(e) = db.queue_delete(ids).await {
                         eprintln!("[relay] queue delete failed: {e}");
@@ -469,7 +509,10 @@ async fn pause_poll_loop(shared_cfg: SharedConfig, runtime: Arc<RuntimeFlags>) {
                 down_logged = 0;
                 if let Ok(v) = serde_json::from_str::<Value>(&resp.body) {
                     if let Some(paused) = v.get("paused").and_then(Value::as_bool) {
-                        if paused != runtime.paused() {
+                        // A5: compare against the SERVER-only flag — a local tray
+                        // pause must not prevent recording the server's state (and
+                        // vice versa); the effective pause OR-combines both.
+                        if paused != runtime.server_paused() {
                             runtime.set_paused(paused);
                             if paused {
                                 println!("[pause] server says PAUSED — watchers emit nothing, relay holds");
@@ -617,9 +660,9 @@ mod tests {
     }
 
     /// Minimal canned server: every POST /api/v2/ingest answers 200 with the
-    /// §5.6 disabled-device shape (`device_disabled:true`, nothing inserted).
-    /// Counts received ingest requests so tests can wait for the relay attempt.
-    fn spawn_device_disabled_server() -> (String, u16, Arc<AtomicUsize>) {
+    /// given JSON payload. Counts received ingest requests so tests can wait
+    /// for the relay attempt.
+    fn spawn_ingest_server(payload: &'static str) -> (String, u16, Arc<AtomicUsize>) {
         use std::io::{BufRead, BufReader, Read, Write};
 
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind fake server");
@@ -652,7 +695,6 @@ mod tests {
                             let _ = reader.read_exact(&mut body);
                         }
                         hits.fetch_add(1, Ordering::Relaxed);
-                        let payload = r#"{"paused":false,"inserted":0,"merged":0,"rejected":0,"device_disabled":true}"#;
                         let resp = format!(
                             "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
                             payload.len()
@@ -687,35 +729,22 @@ mod tests {
         let _ = std::fs::remove_file(format!("{}-shm", path.display()));
     }
 
-    #[tokio::test]
-    async fn device_disabled_holds_queue_rows() {
-        // Audit finding 11: a 200 with device_disabled:true must NOT delete queue
-        // rows — the server ignored the batch entirely (inserted 0), so deleting
-        // them would silently drop buffered events. The queue is held for retry.
-        let (host, port, hits) = spawn_device_disabled_server();
-        let (db, handle, path) = relay_test_db("disabled");
-        db.record(
-            "aw-watcher-window",
-            vec![RawEvent {
-                timestamp_ms: 1_000,
-                duration_ms: 500,
-                data: r#"{"app":"Chrome","title":"t"}"#.to_string(),
-            }],
-        )
-        .await
-        .unwrap();
-        assert_eq!(db.queue_count(), 1);
+    const DEVICE_DISABLED_PAYLOAD: &str =
+        r#"{"paused":false,"inserted":0,"merged":0,"rejected":0,"device_disabled":true}"#;
+    /// §5.6 paused-ingest shape: the server inserted NOTHING (it honors pause).
+    const PAUSED_PAYLOAD: &str = r#"{"paused":true,"inserted":0,"merged":0,"rejected":0}"#;
 
+    /// Seed one queued row, wire a relay task against the canned server config,
+    /// and return (task, shutdown sender) so tests can end it gracefully.
+    fn spawn_test_relay(db: &Db, host: String, port: u16, runtime: Arc<RuntimeFlags>) -> (tokio::task::JoinHandle<()>, mpsc::Sender<()>) {
         let mut cfg = crate::config::unit_test_config();
         cfg.server_host = host;
         cfg.server_port = port;
         cfg.api_key = "atk-test".to_string();
         let shared_cfg = SharedConfig::new(cfg);
-        let runtime = Arc::new(RuntimeFlags::new());
         let (notify_tx, notify_rx) = mpsc::channel(1);
         let (shutdown_tx, shutdown_rx) = mpsc::channel(1);
-        let sink = Sink::new(db.clone(), notify_tx);
-
+        let sink = Sink::new(db.clone(), notify_tx, runtime.clone());
         let task = tokio::spawn(run_relay(
             db.clone(),
             shared_cfg,
@@ -729,14 +758,42 @@ mod tests {
             notify_rx,
             shutdown_rx,
         ));
+        (task, shutdown_tx)
+    }
 
-        // Wait (bounded) for the relay's first ingest attempt to land.
+    /// Wait (bounded ~5 s) for the canned server to receive ≥1 ingest POST.
+    async fn wait_for_first_post(hits: &AtomicUsize) {
         let mut waited = 0u32;
         while hits.load(Ordering::Relaxed) == 0 && waited < 100 {
             tokio::time::sleep(Duration::from_millis(50)).await;
             waited += 1;
         }
         assert!(hits.load(Ordering::Relaxed) >= 1, "relay never posted to the server");
+    }
+
+    #[tokio::test]
+    async fn device_disabled_holds_queue_rows() {
+        // Audit finding 11: a 200 with device_disabled:true must NOT delete queue
+        // rows — the server ignored the batch entirely (inserted 0), so deleting
+        // them would silently drop buffered events. The queue is held for retry.
+        let (host, port, hits) = spawn_ingest_server(DEVICE_DISABLED_PAYLOAD);
+        let (db, handle, path) = relay_test_db("disabled");
+        db.record(
+            "aw-watcher-window",
+            vec![RawEvent {
+                timestamp_ms: 1_000,
+                duration_ms: 500,
+                data: r#"{"app":"Chrome","title":"t"}"#.to_string(),
+            }],
+        )
+        .await
+        .unwrap();
+        assert_eq!(db.queue_count(), 1);
+
+        let runtime = Arc::new(RuntimeFlags::new());
+        let (task, shutdown_tx) = spawn_test_relay(&db, host, port, runtime.clone());
+
+        wait_for_first_post(&hits).await;
 
         // The queue is HELD: the ignored batch's rows are still queued …
         assert_eq!(db.queue_count(), 1);
@@ -746,6 +803,50 @@ mod tests {
         let _ = task.await;
 
         // … and stay held even after the shutdown flush attempt (also disabled).
+        assert_eq!(db.queue_count(), 1);
+
+        drop(db);
+        let _ = handle.join();
+        cleanup_db_files(&path);
+    }
+
+    #[tokio::test]
+    async fn paused_response_holds_queue_rows() {
+        // A1 (mirror of the device_disabled hold): while the server is paused it
+        // inserts NOTHING and answers `paused:true` — deleting queue rows would
+        // silently drop buffered events. The queue is held until resume, and the
+        // server-driven pause flag is recorded via the SERVER-only comparison (A5).
+        let (host, port, hits) = spawn_ingest_server(PAUSED_PAYLOAD);
+        let (db, handle, path) = relay_test_db("paused");
+        db.record(
+            "aw-watcher-window",
+            vec![RawEvent {
+                timestamp_ms: 1_000,
+                duration_ms: 500,
+                data: r#"{"app":"Chrome","title":"t"}"#.to_string(),
+            }],
+        )
+        .await
+        .unwrap();
+        assert_eq!(db.queue_count(), 1);
+
+        let runtime = Arc::new(RuntimeFlags::new());
+        let (task, shutdown_tx) = spawn_test_relay(&db, host, port, runtime.clone());
+
+        wait_for_first_post(&hits).await;
+
+        // The queue is HELD: the ignored batch's rows are still queued …
+        assert_eq!(db.queue_count(), 1);
+        assert!(runtime.server_reachable());
+        // … and the server pause flag is recorded (server-only getter, A5).
+        assert!(runtime.server_paused());
+        assert!(runtime.paused());
+
+        shutdown_tx.send(()).await.unwrap();
+        let _ = task.await;
+
+        // … still held after shutdown: a paused relay skips the final flush
+        // (the server would ignore it), so rows survive for the next startup.
         assert_eq!(db.queue_count(), 1);
 
         drop(db);

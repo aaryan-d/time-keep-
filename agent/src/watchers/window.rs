@@ -14,11 +14,13 @@
 //!   close the open segment silently.
 //! - While paused or session-suspended: emit nothing; the open segment is closed
 //!   with its exact duration at onset so pause/lock gaps are never merged into
-//!   prior activity nor counted as active time.
+//!   prior activity nor counted as active time. Suspend closes AT the recorded
+//!   onset timestamp (A3) — detection lag never credits sleep to the last app.
 //!
 //! A slow safety poll (default 20 s, `safety_poll_secs`) re-syncs state as a
-//! missed-event backstop. If hook registration fails, the v1-style 1 s polling
-//! loop runs instead (same emission semantics).
+//! missed-event backstop. If hook registration fails — OR the hook thread dies
+//! unexpectedly mid-run (A10) — the v1-style 1 s polling loop runs instead
+//! (same emission semantics), so window capture never stops silently.
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -29,7 +31,7 @@ use serde_json::json;
 use tokio::task::JoinHandle;
 use tokio::time::{interval, MissedTickBehavior};
 
-use crate::config::{Config, RuntimeFlags};
+use crate::config::{Config, RuntimeFlags, suspended_close_end_ms};
 use crate::db::RawEvent;
 use crate::extension;
 use crate::metrics;
@@ -105,7 +107,11 @@ async fn run(
                 "[window] event-driven capture active (WinEventHook + {}s safety poll)",
                 config.safety_poll_secs
             );
-            event_loop(sink, runtime, &config, &shutdown, &mut rx).await;
+            // A10: an UNEXPECTED hook-thread death mid-run falls back to the 1 s
+            // polling loop instead of stopping window capture entirely.
+            if event_loop(&sink, runtime.clone(), &config, &shutdown, &mut rx).await {
+                polling_loop(sink, runtime, shutdown).await;
+            }
         }
         other => {
             // Hook registration failed (or the thread died before reporting):
@@ -121,14 +127,16 @@ async fn run(
     }
 }
 
-/// Event-driven path: debounced tokens + slow safety-poll backstop.
+/// Event-driven path: debounced tokens + slow safety-poll backstop. Returns
+/// `true` when the hook stream died UNEXPECTEDLY and the caller must fall back
+/// to polling (A10); `false` on graceful shutdown (the open segment is closed).
 async fn event_loop(
-    sink: Sink,
+    sink: &Sink,
     runtime: Arc<RuntimeFlags>,
     config: &Config,
     shutdown: &AtomicBool,
     rx: &mut tokio::sync::mpsc::Receiver<HookSignal>,
-) {
+) -> bool {
     let cache = Arc::new(Mutex::new(ExeCache::new()));
     let mut current: Option<CurrentState> = None;
     let mut was_paused = false;
@@ -145,18 +153,22 @@ async fn event_loop(
             maybe = rx.recv() => match maybe {
                 Some(_) => {}
                 None => {
-                    // Hook thread exited. On graceful shutdown that is expected
-                    // (main pokes request_shutdown); otherwise surface it loudly —
-                    // window capture stops here, so silence would hide a real fault.
-                    if !shutdown.load(Ordering::Relaxed) {
-                        eprintln!("[window] hook thread exited unexpectedly — window capture stopped");
+                    if shutdown.load(Ordering::Relaxed) {
+                        break; // graceful shutdown — expected (main pokes request_shutdown)
                     }
-                    break;
+                    // A10: unexpected hook-thread death → close the dangling open
+                    // segment and fall back to polling so capture keeps running
+                    // instead of stopping silently.
+                    eprintln!("[window] hook thread exited unexpectedly — falling back to 1 s polling");
+                    if let Some(state) = current.take() {
+                        close_segment(&sink, &state);
+                    }
+                    return true;
                 }
             },
             _ = safety.tick() => {
                 metrics::bump_window_safety_tick();
-                evaluate(&sink, &cache, &mut current, &runtime, &mut was_paused, &mut was_suspended).await;
+                evaluate(sink, &cache, &mut current, &runtime, &mut was_paused, &mut was_suspended).await;
                 continue;
             }
         }
@@ -164,13 +176,14 @@ async fn event_loop(
         // Debounce: absorb splash/title churn, then evaluate the settled state once.
         tokio::time::sleep(DEBOUNCE).await;
         while rx.try_recv().is_ok() {}
-        evaluate(&sink, &cache, &mut current, &runtime, &mut was_paused, &mut was_suspended).await;
+        evaluate(sink, &cache, &mut current, &runtime, &mut was_paused, &mut was_suspended).await;
     }
 
     // Graceful exit: close the open segment with its exact duration.
     if let Some(state) = current.take() {
         close_segment(&sink, &state);
     }
+    false
 }
 
 /// Fallback path (hook registration failed): v1-style 1 s polling, same
@@ -219,8 +232,12 @@ fn gate(
         // Silent while paused/suspended. Close the open segment with its exact
         // duration so pre-pause/pre-lock activity ends precisely and the gap is
         // never counted as active time (read-side open-segment derivation).
+        // A3: while suspended, close AT the recorded onset — the safety poll can
+        // notice up to `safety_poll_secs` late, and closing at `now` would credit
+        // the sleep/lock gap to the last app.
         if let Some(state) = current.take() {
-            close_segment(sink, &state);
+            let end = suspended_close_end_ms(suspended, runtime.suspend_onset_ms(), win32::now_ms());
+            close_segment_at(sink, &state, end);
         }
         *was_paused = paused;
         *was_suspended = suspended;
@@ -380,10 +397,17 @@ fn send_open(sink: &Sink, state: &CurrentState) {
     );
 }
 
-/// Close the open segment with its EXACT duration. Same timestamp + same data as
-/// the open row → the pinned heartbeat-merge extends it instead of inserting.
+/// Close the open segment with its EXACT duration (ends now). Same timestamp +
+/// same data as the open row → the pinned heartbeat-merge extends it instead of
+/// inserting.
 fn close_segment(sink: &Sink, state: &CurrentState) {
-    let duration_ms = (win32::now_ms() - state.start_ms).max(0);
+    close_segment_at(sink, state, win32::now_ms());
+}
+
+/// Close the open segment ending at `end_ms` — used for suspend onset (A3), where
+/// the end is the recorded onset timestamp rather than the detection-time `now`.
+fn close_segment_at(sink: &Sink, state: &CurrentState, end_ms: i64) {
+    let duration_ms = (end_ms - state.start_ms).max(0);
     sink.emit(
         BUCKET_ID,
         RawEvent {
@@ -517,7 +541,8 @@ mod tests {
         let (db, handle) = Db::open(&path).expect("open test db");
         let (notify_tx, notify_rx) = tokio::sync::mpsc::channel(1);
         drop(notify_rx); // relay not running; Sink pings are no-ops
-        let sink = Sink::new(db.clone(), notify_tx);
+        let runtime = Arc::new(RuntimeFlags::new());
+        let sink = Sink::new(db.clone(), notify_tx, runtime.clone());
 
         let mut current: Option<CurrentState> = None;
         apply_read(&sink, snapshot("Chrome", "t1", "chrome.exe"), &mut current, false);
@@ -562,6 +587,59 @@ mod tests {
         })
     }
 
+    #[tokio::test]
+    async fn suspend_gate_closes_segment_at_onset_not_detection_time() {
+        // A3: while suspended, the open segment closes AT the recorded onset —
+        // detection lag (the safety poll can notice up to safety_poll_secs late)
+        // must not credit sleep/lock time to the last app. Onset backdated 5 s;
+        // segment started 10 s ago → duration ≈ 5 s, NOT ≈ 10 s.
+        let path = std::env::temp_dir().join(format!(
+            "activity-timer-agent-window-onset-{}-{}.db",
+            std::process::id(),
+            COUNTER.fetch_add(1, AtomicOrdering::Relaxed)
+        ));
+        let _ = std::fs::remove_file(&path);
+        let (db, handle) = Db::open(&path).expect("open test db");
+        let (notify_tx, notify_rx) = tokio::sync::mpsc::channel(1);
+        drop(notify_rx);
+        let runtime = Arc::new(RuntimeFlags::new());
+        let sink = Sink::new(db.clone(), notify_tx, runtime.clone());
+
+        // Simulate a suspend that began 5 s ago (test hook backdates the onset).
+        runtime.set_session_suspended(true);
+        runtime.set_suspend_onset_ms_for_test(win32::now_ms() - 5_000);
+
+        let mut current = Some(CurrentState {
+            app: "Chrome".into(),
+            title: "t".into(),
+            exe: "chrome.exe".into(),
+            start_ms: win32::now_ms() - 10_000,
+            data: json!({ "app": "Chrome", "title": "t", "exe": "chrome.exe" }).to_string(),
+        });
+        let mut was_paused = false;
+        let mut was_suspended = false;
+
+        // The gate must skip (silent while suspended) and close at the onset.
+        assert!(!gate(&sink, &runtime, &mut current, &mut was_paused, &mut was_suspended));
+        assert!(current.is_none());
+        db.sync().await.unwrap();
+
+        let last = db.last_event(BUCKET_ID).unwrap().expect("segment closed at onset");
+        // start → ONSET ≈ 5 s; the 5 s between onset and detection is NOT counted.
+        assert!(
+            (4_000..=6_000).contains(&last.duration_ms),
+            "segment should close at the onset (~5 s), got {} ms",
+            last.duration_ms
+        );
+
+        drop(sink);
+        drop(db);
+        let _ = handle.join();
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(format!("{}-wal", path.display()));
+        let _ = std::fs::remove_file(format!("{}-shm", path.display()));
+    }
+
     // -----------------------------------------------------------------------
     // §18 browser cancel-out (extension directs browser time)
     // -----------------------------------------------------------------------
@@ -593,7 +671,8 @@ mod tests {
         let (db, handle) = Db::open(&path).expect("open test db");
         let (notify_tx, notify_rx) = tokio::sync::mpsc::channel(1);
         drop(notify_rx);
-        let sink = Sink::new(db.clone(), notify_tx);
+        let runtime = Arc::new(RuntimeFlags::new());
+        let sink = Sink::new(db.clone(), notify_tx, runtime.clone());
 
         let mut current: Option<CurrentState> = None;
         apply_read(&sink, snapshot("Chrome", "GitHub", "chrome.exe"), &mut current, true);
@@ -621,7 +700,8 @@ mod tests {
         let (db, handle) = Db::open(&path).expect("open test db");
         let (notify_tx, notify_rx) = tokio::sync::mpsc::channel(1);
         drop(notify_rx);
-        let sink = Sink::new(db.clone(), notify_tx);
+        let runtime = Arc::new(RuntimeFlags::new());
+        let sink = Sink::new(db.clone(), notify_tx, runtime.clone());
 
         let mut current: Option<CurrentState> = None;
         apply_read(&sink, snapshot("Chrome", "GitHub", "chrome.exe"), &mut current, false);
@@ -650,7 +730,8 @@ mod tests {
         let (db, handle) = Db::open(&path).expect("open test db");
         let (notify_tx, notify_rx) = tokio::sync::mpsc::channel(1);
         drop(notify_rx);
-        let sink = Sink::new(db.clone(), notify_tx);
+        let runtime = Arc::new(RuntimeFlags::new());
+        let sink = Sink::new(db.clone(), notify_tx, runtime.clone());
 
         let mut current: Option<CurrentState> = None;
         apply_read(&sink, snapshot("Word", "doc", "winword.exe"), &mut current, false);

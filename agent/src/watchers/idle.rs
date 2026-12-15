@@ -12,6 +12,10 @@
 //! - Paused or session-suspended (lock/sleep via WM_POWERBROADCAST / WTS):
 //!   timers suspend, nothing is emitted, and the open segment is closed with its
 //!   exact duration at onset — lock/sleep time is never misattributed as active.
+//!   Suspend closes AT the recorded onset timestamp (A3), so detection lag never
+//!   credits sleep to the last segment. An already-closed segment is NEVER
+//!   re-closed on exit (A2 `open` flag) — that would merge a longer duration and
+//!   credit the pause/sleep gap to the last app.
 //!
 //! Emission: on transition, close the previous segment with its exact duration
 //! (same ts + same data → pinned heartbeat-merge extends it) and open the new one
@@ -27,7 +31,7 @@ use serde_json::json;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
-use crate::config::{Config, RuntimeFlags};
+use crate::config::{Config, RuntimeFlags, suspended_close_end_ms};
 use crate::db::RawEvent;
 use crate::metrics;
 use crate::relay::Sink;
@@ -140,7 +144,11 @@ async fn run(
     // up to one idle cadence (~30 s) before the loop notices. The resume paths
     // below re-seed + open when either gate clears.
     let mut was_suspended = runtime.session_suspended();
-    if !was_paused && !was_suspended {
+    // A2: whether a local OPEN segment exists. Pause/suspend onset closes it;
+    // the graceful exit must NOT re-close an already-closed one (the pinned
+    // heartbeat-merge would extend it by the whole gap).
+    let mut open = !was_paused && !was_suspended;
+    if open {
         send_open(&sink, status, status_start);
     }
 
@@ -169,7 +177,10 @@ async fn run(
         // and re-seed on resume so a long gap isn't back-dated onto prior segments.
         if runtime.paused() {
             if !was_paused {
-                close_segment(&sink, status, status_start, win32::now_ms());
+                if open {
+                    close_segment(&sink, status, status_start, win32::now_ms());
+                    open = false; // A2: never re-close on exit
+                }
                 was_paused = true;
             }
             continue;
@@ -178,6 +189,7 @@ async fn run(
             was_paused = false;
             (status, status_start) = seed_state(&sink, &config);
             send_open(&sink, status, status_start);
+            open = true;
             continue;
         }
 
@@ -186,7 +198,14 @@ async fn run(
         // misattributed as active or idle-observed. Re-seed on resume.
         if runtime.session_suspended() {
             if !was_suspended {
-                close_segment(&sink, status, status_start, win32::now_ms());
+                // A3: close AT the suspend ONSET, not at detection time — the
+                // watcher polls (up to one cadence late), and closing at `now`
+                // would credit the sleep/lock gap to the last segment.
+                let end = suspended_close_end_ms(true, runtime.suspend_onset_ms(), win32::now_ms());
+                if open {
+                    close_segment(&sink, status, status_start, end);
+                    open = false; // A2: never re-close on exit
+                }
                 was_suspended = true;
             }
             continue;
@@ -195,11 +214,13 @@ async fn run(
             was_suspended = false;
             (status, status_start) = seed_state(&sink, &config);
             send_open(&sink, status, status_start);
+            open = true;
             continue;
         }
 
         let idle_ms = win32::idle_ms();
-        // Threshold is read dynamically so config changes apply live.
+        // Read through the atomic each tick — note (A16): no runtime writer exists
+        // today (no PUT /config route), so it is effectively fixed at startup.
         let threshold_ms = config.idle_threshold_secs() * 1000;
         let now = win32::now_ms();
         let desired = if idle_ms >= threshold_ms { Status::Idle } else { Status::NotIdle };
@@ -221,8 +242,12 @@ async fn run(
         }
     }
 
-    // Graceful exit: close the open segment with its exact duration.
-    close_segment(&sink, status, status_start, win32::now_ms());
+    // Graceful exit: close the open segment with its exact duration — but NOT one
+    // already closed at pause/suspend onset (A2): re-closing would merge a longer
+    // duration and credit the whole gap to the last segment.
+    if open {
+        close_segment(&sink, status, status_start, win32::now_ms());
+    }
 }
 
 /// Open a new status segment (duration 0 — the read side derives elapsed time).
@@ -333,5 +358,86 @@ mod tests {
         // Paused/suspended: timers suspend → idle cadence regardless of status.
         let wait = next_wait(1_000, 180_000, Status::NotIdle, true, Duration::from_secs(2), Duration::from_secs(30));
         assert_eq!(wait, Duration::from_secs(30));
+    }
+
+    #[tokio::test]
+    async fn exit_while_paused_does_not_re_extend_the_closed_segment() {
+        // A2: pause onset closes the open segment with its exact duration; exiting
+        // while STILL paused must not re-close it — the pinned heartbeat-merge
+        // would extend the row by the whole pause gap (pause time credited to the
+        // last status segment).
+        use crate::db::Db;
+        use std::sync::atomic::{AtomicU32, Ordering as AtomicOrdering};
+        static COUNTER: AtomicU32 = AtomicU32::new(0);
+
+        let path = std::env::temp_dir().join(format!(
+            "activity-timer-agent-idle-exit-{}-{}.db",
+            std::process::id(),
+            COUNTER.fetch_add(1, AtomicOrdering::Relaxed)
+        ));
+        let _ = std::fs::remove_file(&path);
+        let (db, handle) = Db::open(&path).expect("open test db");
+        let (notify_tx, notify_rx) = mpsc::channel(1);
+        drop(notify_rx); // relay not running; Sink pings are no-ops
+        let runtime = Arc::new(RuntimeFlags::new());
+        let sink = Sink::new(db.clone(), notify_tx, runtime.clone());
+
+        // Fast cadences so the test notices pause onset quickly (clamps 1..60 / 5..300).
+        let mut cfg = crate::config::unit_test_config();
+        cfg.idle_poll_active_secs = 1;
+        cfg.idle_poll_idle_secs = 5;
+        let config = Arc::new(cfg);
+
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let (stop_tx, stop_rx) = mpsc::channel(1);
+        let task = tokio::spawn(run(sink.clone(), runtime.clone(), config, shutdown, stop_rx));
+
+        // Wait for the open segment (duration 0); sync() flushes the writer
+        // buffer so fire-forget emits are visible immediately.
+        let mut waited_ms = 0u32;
+        loop {
+            db.sync().await.unwrap();
+            if db.last_event(BUCKET_ID).unwrap().is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            waited_ms += 100;
+            assert!(waited_ms < 5_000, "open segment never emitted");
+        }
+
+        // Pause → the loop closes the open segment within one cadence.
+        runtime.set_paused(true);
+        let mut closed_dur: Option<i64> = None;
+        waited_ms = 0;
+        while closed_dur.is_none() && waited_ms < 12_000 {
+            db.sync().await.unwrap();
+            if let Some(e) = db.last_event(BUCKET_ID).unwrap() {
+                if e.duration_ms > 0 {
+                    closed_dur = Some(e.duration_ms);
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            waited_ms += 100;
+        }
+        let closed_dur = closed_dur.expect("pause onset must close the open segment");
+
+        // Stay paused for a beat, then exit gracefully.
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        let _ = stop_tx.send(()).await;
+        let _ = tokio::time::timeout(Duration::from_secs(5), task).await.expect("watcher exited promptly");
+
+        // A2: NOT re-closed on exit — still exactly one row, duration unchanged.
+        // (A buggy re-close would merge a longer duration onto the same ts+data.)
+        db.sync().await.unwrap();
+        let rows = db.all_events_in_range(0, i64::MAX).unwrap();
+        assert_eq!(rows.len(), 1, "exit-while-paused must not emit another close");
+        assert_eq!(rows[0].duration_ms, closed_dur);
+
+        drop(sink);
+        drop(db);
+        let _ = handle.join();
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(format!("{}-wal", path.display()));
+        let _ = std::fs::remove_file(format!("{}-shm", path.display()));
     }
 }

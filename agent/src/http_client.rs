@@ -12,6 +12,10 @@ use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
 
+/// Hard cap on response bodies (A8): every endpoint the agent calls answers tiny
+/// JSON — a broken/hostile server claiming a huge body must not OOM the agent.
+pub const MAX_BODY_BYTES: usize = 1024 * 1024; // 1 MB
+
 /// A parsed HTTP response (status + body as UTF-8-lossy text).
 #[derive(Debug, Clone)]
 pub struct Response {
@@ -21,7 +25,8 @@ pub struct Response {
 
 /// Send one request and read the full response. `bearer` adds an
 /// `Authorization: Bearer <token>` header; `body` sets Content-Type JSON +
-/// Content-Length automatically.
+/// Content-Length automatically. The CONNECT is inside the same timeout budget
+/// (A8) — a blackholed address can't wedge the relay/poller outside it.
 pub async fn request(
     method: &str,
     host: &str,
@@ -32,9 +37,12 @@ pub async fn request(
     timeout: Duration,
 ) -> Result<Response, String> {
     let addr_str = format!("{host}:{port}");
-    let connect = TcpStream::connect((host, port))
-        .await
-        .map_err(|e| format!("connect {addr_str}: {e}"))?;
+    // A8: connect INSIDE the timeout — previously an unbounded SYN wait could
+    // block the caller far past the intended leash.
+    let connect = match tokio::time::timeout(timeout, TcpStream::connect((host, port))).await {
+        Ok(r) => r.map_err(|e| format!("connect {addr_str}: {e}"))?,
+        Err(_) => return Err(format!("connect {addr_str} timed out after {}s", timeout.as_secs())),
+    };
     connect.set_nodelay(true).ok();
 
     let mut req = String::with_capacity(256 + body.map_or(0, |b| b.len()));
@@ -85,18 +93,29 @@ async fn exchange(mut stream: TcpStream, req: &str) -> Result<Response, String> 
     let (status, headers) = parse_head(&head)?;
 
     // Body selection: Content-Length → exact read; chunked → decode; else EOF.
+    // A8: every path is capped at MAX_BODY_BYTES — a hostile/buggy server can't
+    // make the agent allocate unbounded memory.
     let body = if let Some(cl) = headers.get("content-length").and_then(|v| v.parse::<usize>().ok()) {
+        if cl > MAX_BODY_BYTES {
+            return Err(format!("response body too large ({cl} bytes, cap {MAX_BODY_BYTES})"));
+        }
         let mut buf = vec![0u8; cl];
         reader.read_exact(&mut buf).await.map_err(|e| format!("read body: {e}"))?;
         buf
     } else if headers.get("transfer-encoding").map(|v| v.to_ascii_lowercase().contains("chunked")).unwrap_or(false) {
         let mut raw = Vec::new();
-        reader.read_to_end(&mut raw).await.map_err(|e| format!("read body: {e}"))?;
-        decode_chunked(&raw)?
-            .into_bytes()
+        // Cap the read itself (+1 so an oversized body is detectable, not truncated).
+        (&mut reader).take(MAX_BODY_BYTES as u64 + 1).read_to_end(&mut raw).await.map_err(|e| format!("read body: {e}"))?;
+        if raw.len() > MAX_BODY_BYTES {
+            return Err(format!("response body too large (cap {MAX_BODY_BYTES})"));
+        }
+        decode_chunked(&raw)?.into_bytes()
     } else {
         let mut raw = Vec::new();
-        reader.read_to_end(&mut raw).await.map_err(|e| format!("read body: {e}"))?;
+        (&mut reader).take(MAX_BODY_BYTES as u64 + 1).read_to_end(&mut raw).await.map_err(|e| format!("read body: {e}"))?;
+        if raw.len() > MAX_BODY_BYTES {
+            return Err(format!("response body too large (cap {MAX_BODY_BYTES})"));
+        }
         raw
     };
 
@@ -208,5 +227,67 @@ mod tests {
     fn decode_chunked_rejects_truncation() {
         assert!(decode_chunked(b"5\r\nab").is_err());
         assert!(decode_chunked(b"zz\r\n").is_err());
+    }
+
+    // -----------------------------------------------------------------------
+    // §20.2 A8: body cap (no unbounded allocation from a hostile server)
+    // -----------------------------------------------------------------------
+
+    #[tokio::test]
+    async fn oversized_content_length_is_rejected_without_reading() {
+        // A server claiming a body larger than the cap must be rejected — no huge
+        // allocation, no read.
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buf = [0u8; 512];
+                let _ = stream.read(&mut buf); // request head — content irrelevant
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    MAX_BODY_BYTES + 1
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+
+        let err = request("GET", "127.0.0.1", port, "/x", None, None, Duration::from_secs(5))
+            .await
+            .expect_err("oversized body must be rejected");
+        assert!(err.contains("too large"), "got: {err}");
+
+        let _ = server.join();
+    }
+
+    #[tokio::test]
+    async fn oversized_eof_body_is_rejected() {
+        // No Content-Length + no chunked → read-to-EOF path; an oversized stream
+        // must be capped and rejected, not buffered whole.
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buf = [0u8; 512];
+                let _ = stream.read(&mut buf);
+                let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n");
+                let chunk = vec![b'x'; 64 * 1024];
+                for _ in 0..(MAX_BODY_BYTES / (64 * 1024) + 2) {
+                    if stream.write_all(&chunk).is_err() {
+                        break; // client stopped reading (cap hit) — done
+                    }
+                }
+                let _ = stream.flush();
+            }
+        });
+
+        let err = request("GET", "127.0.0.1", port, "/x", None, None, Duration::from_secs(10))
+            .await
+            .expect_err("oversized body must be rejected");
+        assert!(err.contains("too large"), "got: {err}");
+
+        let _ = server.join();
     }
 }

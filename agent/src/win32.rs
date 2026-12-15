@@ -275,8 +275,17 @@ fn local_offset_minutes() -> i32 {
         let days = days_from_civil(st.wYear as i32, st.wMonth as u32, st.wDay as u32);
         let local_wall_s = days * 86_400 + st.wHour as i64 * 3600 + st.wMinute as i64 * 60 + st.wSecond as i64;
         let utc_now_s = now_ms() / 1000;
-        ((local_wall_s - utc_now_s) / 60) as i32
+        // A14: round to the NEAREST minute — the two clock reads are a few ms
+        // apart and wSecond truncates, so raw division can land ±1 min off a
+        // true whole-minute boundary (Windows offsets are minute-granular).
+        round_to_nearest_minute(local_wall_s - utc_now_s) as i32
     }
+}
+
+/// Round a UTC↔local SECOND difference to the nearest minute (A14). Pure — tested.
+fn round_to_nearest_minute(diff_s: i64) -> i64 {
+    let sign = if diff_s < 0 { -1 } else { 1 };
+    sign * ((diff_s.abs() + 30) / 60)
 }
 
 /// Windows timezone display name (e.g. "India Standard Time"); None when the
@@ -373,5 +382,19 @@ mod tests {
         assert_eq!(tz_offset_label(0), "UTC+00:00");
         assert_eq!(tz_offset_label(-60), "UTC-01:00");
         assert_eq!(tz_offset_label(840), "UTC+14:00");
+    }
+
+    #[test]
+    fn tz_offset_rounds_to_nearest_minute() {
+        // A14: exact boundaries stay exact …
+        assert_eq!(round_to_nearest_minute(19_800), 330); // IST +05:30
+        assert_eq!(round_to_nearest_minute(-19_800), -330);
+        assert_eq!(round_to_nearest_minute(0), 0);
+        // … and ms-level jitter between the two clock reads can't flip a minute.
+        assert_eq!(round_to_nearest_minute(19_799), 330); // 1 s under the boundary
+        assert_eq!(round_to_nearest_minute(19_801), 330); // 1 s over
+        assert_eq!(round_to_nearest_minute(3_599), 60); // 59:59 → 60 (raw truncation gave 59)
+        assert_eq!(round_to_nearest_minute(-3_599), -60);
+        assert_eq!(round_to_nearest_minute(3_631), 61); // past the half-minute → 61
     }
 }

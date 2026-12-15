@@ -7,7 +7,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 
 pub const DEFAULT_SERVER_HOST: &str = "127.0.0.1";
 pub const DEFAULT_SERVER_PORT: u16 = 5600;
@@ -66,6 +66,11 @@ pub struct Config {
     /// None = auto-generate + persist in agent.db.
     pub device_id: Option<String>,
     pub local_port: u16,
+    /// Idle threshold in seconds. The AtomicU64 mirrors v1's runtime-writable config
+    /// (PUT /api/v1/config) — but the agent has NO such route (§13 gap, §20.2 A16):
+    /// nothing stores into this after construction, so it is effectively fixed at
+    /// startup. A setup save swaps the whole Config for relay/poller consumers; the
+    /// watchers keep their startup Arc. Kept as-is for a future hot-reload writer.
     pub idle_threshold_secs: AtomicU64,
     /// Poll cadences (seconds) — read once at watcher spawn; not hot-reloaded.
     pub idle_poll_active_secs: u64,
@@ -352,10 +357,19 @@ pub struct RuntimeFlags {
     /// thread on WM_POWERBROADCAST / WTS lock). Watchers suspend their timers
     /// and emit nothing while set, so lock/sleep time is never misattributed.
     session_suspended: AtomicBool,
+    /// A3: epoch-ms timestamp of the CURRENT suspend/lock onset (0 = none).
+    /// Recorded when `session_suspended` flips false→true; watchers close their
+    /// open segments AT this instant so sleep/lock time is never credited to
+    /// the last app. Cleared on resume.
+    suspend_onset_ms: AtomicI64,
     /// Sticky LOCAL pause toggled from the system tray (§17): survives the
     /// server pause poller until the user resumes here. A server-side pause
     /// still wins over a local resume (the poller re-asserts it).
     user_paused: AtomicBool,
+    /// A13: count of local-cache writes that failed to reach the DB writer
+    /// thread (writer gone / DB error). Non-zero = events are being dropped;
+    /// surfaced on `/health` and in the tray menu.
+    db_write_failures: AtomicU64,
 }
 
 impl RuntimeFlags {
@@ -371,6 +385,14 @@ impl RuntimeFlags {
     /// Server-driven pause flag (written by the relay + pause poller).
     pub fn set_paused(&self, paused: bool) {
         self.paused.store(paused, Ordering::Relaxed);
+    }
+
+    /// A5: the SERVER-driven pause flag ONLY (ignores the sticky local tray
+    /// pause). The relay and pause poller compare against this — not the
+    /// effective `paused()` — so a local pause can't mask a server pause from
+    /// being recorded, and vice versa.
+    pub fn server_paused(&self) -> bool {
+        self.paused.load(Ordering::Relaxed)
     }
 
     /// Local tray pause toggle (sticky across server polls until resumed here).
@@ -394,8 +416,51 @@ impl RuntimeFlags {
         self.session_suspended.load(Ordering::Relaxed)
     }
 
+    /// A3: flip the suspend flag AND track the onset timestamp. false→true
+    /// records `now` as the onset (watchers close open segments AT it, so
+    /// sleep/lock time is never credited to the last app); true→false clears
+    /// it. Only the hook thread calls this, so no cross-thread onset races.
     pub fn set_session_suspended(&self, suspended: bool) {
+        if suspended && !self.session_suspended.load(Ordering::Relaxed) {
+            self.suspend_onset_ms.store(crate::win32::now_ms(), Ordering::Relaxed);
+        } else if !suspended {
+            self.suspend_onset_ms.store(0, Ordering::Relaxed);
+        }
         self.session_suspended.store(suspended, Ordering::Relaxed);
+    }
+
+    /// A3: epoch-ms of the current suspend/lock onset (0 = none recorded).
+    pub fn suspend_onset_ms(&self) -> i64 {
+        self.suspend_onset_ms.load(Ordering::Relaxed)
+    }
+
+    /// Test hook (A3): backdate the recorded onset to simulate a suspend that
+    /// began before `now`. Production code never calls this.
+    #[cfg(test)]
+    pub fn set_suspend_onset_ms_for_test(&self, ms: i64) {
+        self.suspend_onset_ms.store(ms, Ordering::Relaxed);
+    }
+
+    /// A13: note one failed local-cache write (DB writer send/commit failure).
+    pub fn note_db_write_failure(&self) {
+        self.db_write_failures.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// A13: total failed local-cache writes since start (0 = healthy).
+    pub fn db_write_failures(&self) -> u64 {
+        self.db_write_failures.load(Ordering::Relaxed)
+    }
+}
+
+/// End timestamp for closing an open segment while the session is suspended
+/// (A3): the suspend ONSET — sleep/lock time is never credited to the last app.
+/// Falls back to `now_ms` when no onset was recorded or the gate is a plain
+/// pause. Pure — unit-tested.
+pub fn suspended_close_end_ms(suspended: bool, onset_ms: i64, now_ms: i64) -> i64 {
+    if suspended && onset_ms > 0 {
+        onset_ms
+    } else {
+        now_ms
     }
 }
 
@@ -494,6 +559,55 @@ mod tests {
         assert!(rt.paused());
         assert!(rt.server_reachable());
         assert!(rt.session_suspended());
+    }
+
+    #[test]
+    fn server_paused_flag_is_independent_of_local_pause() {
+        // A5: the server-driven flag and the sticky local pause are tracked
+        // separately — `paused()` OR-combines them, `server_paused()` does not.
+        let rt = RuntimeFlags::new();
+        rt.set_user_paused(true);
+        assert!(rt.paused()); // effective pause via the local toggle …
+        assert!(!rt.server_paused()); // … but the server flag is still false
+        rt.set_paused(true);
+        assert!(rt.server_paused());
+        rt.set_paused(false);
+        assert!(!rt.server_paused());
+        assert!(rt.paused()); // local pause still holds
+    }
+
+    #[test]
+    fn suspend_onset_is_recorded_and_cleared() {
+        // A3: onset timestamp rides with the suspend flag.
+        let rt = RuntimeFlags::new();
+        assert_eq!(rt.suspend_onset_ms(), 0);
+        let before = crate::win32::now_ms();
+        rt.set_session_suspended(true);
+        let onset = rt.suspend_onset_ms();
+        assert!(onset >= before && onset <= crate::win32::now_ms());
+        // A repeat true while already suspended must NOT move the onset.
+        rt.set_session_suspended(true);
+        assert_eq!(rt.suspend_onset_ms(), onset);
+        rt.set_session_suspended(false);
+        assert_eq!(rt.suspend_onset_ms(), 0);
+    }
+
+    #[test]
+    fn suspended_close_end_uses_onset_when_present() {
+        // A3: while suspended with a recorded onset, segments close AT the
+        // onset (sleep not credited to the last app); otherwise they close now.
+        assert_eq!(suspended_close_end_ms(true, 5_000, 9_000), 5_000);
+        assert_eq!(suspended_close_end_ms(true, 0, 9_000), 9_000); // no onset → now
+        assert_eq!(suspended_close_end_ms(false, 5_000, 9_000), 9_000); // plain pause → now
+    }
+
+    #[test]
+    fn db_write_failure_counter_accumulates() {
+        let rt = RuntimeFlags::new();
+        assert_eq!(rt.db_write_failures(), 0);
+        rt.note_db_write_failure();
+        rt.note_db_write_failure();
+        assert_eq!(rt.db_write_failures(), 2);
     }
 
     #[test]

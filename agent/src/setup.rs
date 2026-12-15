@@ -42,6 +42,10 @@ pub struct SetupState {
     pub done: Arc<AtomicBool>,
     /// Machine hostname — used for the auto-created key name `agent-<hostname>`.
     pub hostname: String,
+    /// Per-run CSRF nonce (§20.2 A6): embedded as a hidden field in the setup
+    /// form; POST /setup (first-run AND re-setup alike) rejects anything that
+    /// cannot echo it back. Unique per process — see [`generate_nonce`].
+    pub nonce: String,
     /// Sliding-window limiter on POST /setup (loopback-only, but cheap insurance).
     pub limiter: RateLimiter,
     /// Where agent.toml is written on save: next to the executable (§17.2 —
@@ -62,12 +66,65 @@ impl SetupState {
             shared_cfg,
             done: Arc::new(AtomicBool::new(done)),
             hostname,
+            nonce: generate_nonce(),
             limiter: RateLimiter::new(SETUP_RATE_LIMIT, SETUP_RATE_WINDOW),
             config_path,
             notify: None,
             autostart: false,
         }
     }
+}
+
+/// Per-run CSRF nonce (§20.2 A6): 32 hex chars of OS randomness, unique per
+/// process. The setup form embeds it as a hidden field; POST /setup rejects
+/// anything that cannot echo it back — a foreign page cannot read it (same-origin
+/// policy) or forge it.
+pub fn generate_nonce() -> String {
+    let mut bytes = [0u8; 16];
+    if getrandom::getrandom(&mut bytes).is_err() {
+        // Extremely unlikely fallback: time + pid entropy.
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+        bytes[..8].copy_from_slice(&nanos.to_le_bytes());
+        bytes[8..12].copy_from_slice(&std::process::id().to_le_bytes());
+    }
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Validate a POST /setup request (§20.2 A6 CSRF gate — applies to first-run AND
+/// re-setup alike, so reconfiguration can't be driven from a foreign page):
+/// 1. the per-run nonce must match exactly;
+/// 2. when an Origin/Referer header IS present, its host must be loopback —
+///    anything else is a cross-site POST attempt. Headerless clients (curl) pass
+///    on the nonce alone. Pure — unit-tested.
+pub fn check_setup_csrf(form_nonce: Option<&str>, expected: &str, origin: Option<&str>, referer: Option<&str>) -> Result<(), String> {
+    match form_nonce.map(str::trim) {
+        Some(n) if n == expected => {}
+        _ => return Err("setup request rejected — reload /setup and submit again".to_string()),
+    }
+    for header in [origin, referer].into_iter().flatten() {
+        if !is_loopback_origin(header) {
+            return Err(format!("setup request rejected — cross-site origin '{header}'"));
+        }
+    }
+    Ok(())
+}
+
+/// True when an Origin/Referer URL points at a loopback host (127.0.0.1, ::1,
+/// localhost) — the only origins allowed to POST /setup (§20.2 A6). Pure — tested.
+pub fn is_loopback_origin(value: &str) -> bool {
+    let v = value.trim();
+    // Strip the scheme when present ("http://host[:port]/path").
+    let rest = match v.find("://") {
+        Some(i) => &v[i + 3..],
+        None => v,
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host_port = authority.rsplit('@').next().unwrap_or(authority); // strip userinfo
+    let host = match host_port.rfind(':') {
+        Some(i) => &host_port[..i],
+        None => host_port,
+    };
+    matches!(host.to_ascii_lowercase().as_str(), "127.0.0.1" | "[::1]" | "::1" | "localhost")
 }
 
 /// Sliding-window attempt limiter (pure std; critical section is trivial).
@@ -216,8 +273,10 @@ pub async fn validate_setup(input: &SetupInput, hostname: &str) -> Result<SetupO
 
     // Auto-create: shown ONCE by the server; captured here and persisted to
     // agent.toml only — never echoed back to the browser (§17.2).
-    let mut name = format!("agent-{hostname}");
-    name.truncate(64); // server caps key names at 64 chars
+    // A7: char-safe truncate — String::truncate panics mid-char (fatal under
+    // panic=abort) and a multi-byte hostname can land on a boundary; the server
+    // caps names at 64 BYTES, so cut on a char boundary within 64 bytes.
+    let name = truncate_bytes(&format!("agent-{hostname}"), 64);
     let create_body = json!({ "name": name }).to_string();
     let created = http_client::request("POST", host, port, "/api/v2/keys", Some(token), Some(&create_body), KEYS_TIMEOUT)
         .await
@@ -285,6 +344,20 @@ pub fn write_agent_toml(path: &Path, cfg: &Config) -> Result<(), String> {
         }
     }
     std::fs::write(path, config_toml(cfg)).map_err(|e| format!("write {}: {e}", path.display()))
+}
+
+/// Truncate to at most `max` bytes WITHOUT splitting a UTF-8 char (A7 — the
+/// release profile is panic=abort, so a mid-char `String::truncate` would kill
+/// the whole agent during setup). Pure — tested.
+pub fn truncate_bytes(s: &str, max: usize) -> String {
+    if s.len() <= max {
+        return s.to_string();
+    }
+    let mut end = max;
+    while !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    s[..end].to_string()
 }
 
 /// Minimal TOML string escaping (keys/values here are simple, but be safe).
@@ -367,6 +440,7 @@ code{background:#0d1120;border:1px solid #232a3d;border-radius:4px;padding:1px 5
 <p class="sub">Connect this PC to your Activity Timer server. Everything is stored on YOUR server — under the account you log in with.</p>
 __ERROR__
 <form method="post" action="/setup">
+<input type="hidden" name="csrf" value="__NONCE__">
 <div class="sec">Server</div>
 <label>Server host<input name="server_host" value="__HOST__" placeholder="127.0.0.1" required></label>
 <label>Server port<input name="server_port" type="number" min="1" max="65535" value="__PORT__" required></label>
@@ -413,8 +487,9 @@ __KEYNOTE__
 "#;
 
 /// The setup form page. `error` renders a failure banner; host/port are
-/// re-populated after a failed submit (password/API key never are).
-pub fn setup_page(error: Option<&str>, host: &str, port: &str) -> String {
+/// re-populated after a failed submit (password/API key never are). The per-run
+/// CSRF nonce rides as a hidden field (§20.2 A6).
+pub fn setup_page(error: Option<&str>, host: &str, port: &str, nonce: &str) -> String {
     let error_block = match error {
         Some(msg) => format!(r#"<div class="err">{}</div>"#, html_escape(msg)),
         None => String::new(),
@@ -423,6 +498,7 @@ pub fn setup_page(error: Option<&str>, host: &str, port: &str) -> String {
         .replace("__ERROR__", &error_block)
         .replace("__HOST__", &html_escape(host))
         .replace("__PORT__", &html_escape(port))
+        .replace("__NONCE__", &html_escape(nonce))
 }
 
 /// Post-save confirmation. Shows WHO owns the data + whether a key was
@@ -775,10 +851,84 @@ mod tests {
 
     #[test]
     fn html_escaping_is_applied_to_user_visible_text() {
-        let page = setup_page(Some("<script>alert(1)</script>"), "\"quoted\"", "5600");
+        let page = setup_page(Some("<script>alert(1)</script>"), "\"quoted\"", "5600", "nonce123");
         assert!(!page.contains("<script>alert(1)</script>"));
         assert!(page.contains("&lt;script&gt;"));
         assert!(page.contains("&quot;quoted&quot;"));
+    }
+
+    // -----------------------------------------------------------------------
+    // §20.2 A6: setup CSRF gate + nonce
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn nonce_is_32_hex_chars_and_unique_per_run() {
+        let a = generate_nonce();
+        let b = generate_nonce();
+        assert_eq!(a.len(), 32);
+        assert!(a.chars().all(|c| c.is_ascii_hexdigit()));
+        assert_ne!(a, b);
+    }
+
+    #[test]
+    fn csrf_gate_accepts_matching_nonce_and_loopback_origins() {
+        let nonce = generate_nonce();
+        // Browser form POST from our own page (Origin present, loopback).
+        assert!(check_setup_csrf(Some(&nonce), &nonce, Some("http://127.0.0.1:5600"), None).is_ok());
+        assert!(check_setup_csrf(Some(&nonce), &nonce, None, Some("http://localhost:5600/setup")).is_ok());
+        // Headerless client (curl): the nonce alone gates.
+        assert!(check_setup_csrf(Some(&nonce), &nonce, None, None).is_ok());
+    }
+
+    #[test]
+    fn csrf_gate_rejects_wrong_or_missing_nonce() {
+        let nonce = generate_nonce();
+        assert!(check_setup_csrf(None, &nonce, None, None).is_err(), "missing nonce must be rejected");
+        assert!(check_setup_csrf(Some("forged"), &nonce, None, None).is_err());
+    }
+
+    #[test]
+    fn csrf_gate_rejects_cross_site_origins() {
+        let nonce = generate_nonce();
+        assert!(check_setup_csrf(Some(&nonce), &nonce, Some("http://evil.example"), None).is_err());
+        assert!(check_setup_csrf(Some(&nonce), &nonce, None, Some("http://localhost.evil.example/setup")).is_err());
+    }
+
+    #[test]
+    fn loopback_origin_detection() {
+        assert!(is_loopback_origin("http://127.0.0.1:5600"));
+        assert!(is_loopback_origin("http://localhost:5600/setup"));
+        assert!(is_loopback_origin("http://[::1]:5600"));
+        assert!(!is_loopback_origin("http://evil.example"));
+        assert!(!is_loopback_origin("http://localhost.evil.example"));
+        assert!(!is_loopback_origin("http://127.0.0.1.evil.example"));
+        assert!(!is_loopback_origin("null"), "sandboxed-iframe origin must not pass");
+    }
+
+    #[test]
+    fn setup_form_embeds_the_csrf_nonce() {
+        let page = setup_page(None, "127.0.0.1", "5600", "abc123");
+        assert!(page.contains(r#"name="csrf" value="abc123""#));
+    }
+
+    // -----------------------------------------------------------------------
+    // §20.2 A7: char-safe truncate (panic=abort safety)
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn truncate_bytes_never_splits_a_char() {
+        assert_eq!(truncate_bytes("abc", 64), "abc"); // under the cap → unchanged
+        // 3-byte chars: byte 64 lands MID-char (boundaries at 6+3i → 63, 66 …).
+        // String::truncate would panic here (fatal under panic=abort); the helper
+        // must walk back to the last boundary (63) instead.
+        let tricky = format!("agent-{}", "会".repeat(30)); // 6 + 90 bytes total
+        let t = truncate_bytes(&tricky, 64);
+        assert_eq!(t.len(), 63, "must cut at the last char boundary ≤ 64");
+        assert!(std::str::from_utf8(t.as_bytes()).is_ok());
+        // 2-byte chars: byte 64 happens to be a boundary — still valid output.
+        let two_byte = format!("agent-{}", "é".repeat(40));
+        let t2 = truncate_bytes(&two_byte, 64);
+        assert!(t2.len() <= 64 && std::str::from_utf8(t2.as_bytes()).is_ok());
     }
 
     #[test]

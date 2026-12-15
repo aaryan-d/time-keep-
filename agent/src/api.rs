@@ -14,6 +14,25 @@
 //! - GET  / and /status              — minimal status page after setup (§17.4).
 //!
 //! CORS is permissive on everything (safe: loopback-bound, no UI served).
+//!
+//! §13 contract coverage + documented deviations (§20.2 A16/A17):
+//! - IMPLEMENTED v1 routes: POST /api/v1/buckets/:id/events, GET /api/v1/current,
+//!   GET /api/v1/summary, GET /api/v1/health — everything the shipped extensions use.
+//! - MISSING vs §13 (answered 404): GET /api/v1/buckets, GET + DELETE
+//!   /api/v1/buckets/:id/events, GET /api/v1/info, PUT /api/v1/config. The agent is
+//!   a cache-only relay: no bucket registry, no event read/delete API, and no runtime
+//!   config writer (see `config.rs` — `idle_threshold_secs` has no live writer).
+//! - 503-while-paused DEVIATION (A16): v1 ACCEPTED ingest while paused; the agent
+//!   refuses it with 503 so extensions keep their own buffer and retry after resume.
+//!   (Server v2 differs again: 200 + `paused:true`, batch ignored.) Intentional — §16
+//!   captures nothing while paused — documented here because §13 doesn't pin pause behavior.
+//! - Idle-overlap DIVERGENCE (A17): `/current`'s idle-wins check derives EFFECTIVE ends
+//!   for open (duration-0) segments on both sides — an open idle segment counts up to
+//!   now, and so does an open activity segment — while the server compares raw stored
+//!   `endtime_ms`. For OPEN segments the two can therefore disagree; the agent's
+//!   derivation is the §16.2 read-side model (more accurate), and aligning the server
+//!   is a server-side concern. The agent additionally ORs the overlap check across BOTH
+//!   latest window/web rows (the server checks only its selected active row).
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -131,17 +150,25 @@ fn status_or_setup_redirect(state: &AppState) -> Response {
 }
 
 /// GET /setup — the one-page form (§17.2). Host/port are pre-filled from the
-/// current config (handy for re-running setup); credentials never are.
+/// current config (handy for re-running setup); credentials never are. The
+/// per-run CSRF nonce rides as a hidden field (§20.2 A6).
 async fn setup_form(State(state): State<AppState>) -> Html<String> {
     let cfg = state.setup.shared_cfg.get();
-    Html(setup::setup_page(None, &cfg.server_host, &cfg.server_port.to_string()))
+    Html(setup::setup_page(None, &cfg.server_host, &cfg.server_port.to_string(), &state.setup.nonce))
 }
 
 /// POST /setup — validate against the REAL server contract (health → login →
 /// me → API key, auto-created when the field is empty), then save agent.toml
 /// next to the exe + a setup_done marker in agent.db meta, and apply the
 /// config in-process (§17.2). The API key is never echoed back to the page.
-async fn setup_submit(State(state): State<AppState>, Form(form): Form<HashMap<String, String>>) -> Response {
+/// CSRF-gated (§20.2 A6): per-run nonce + loopback Origin/Referer check — this
+/// gates FIRST-RUN and RE-SETUP alike, so a foreign page can't re-point the
+/// agent at an attacker-controlled server.
+async fn setup_submit(
+    State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
+    Form(form): Form<HashMap<String, String>>,
+) -> Response {
     // Loopback-only + rate-limited (§17.2 security): 10 attempts/minute.
     if !state.setup.limiter.allow() {
         return (
@@ -149,6 +176,13 @@ async fn setup_submit(State(state): State<AppState>, Form(form): Form<HashMap<St
             Html(setup::message_page("Too many setup attempts — wait a minute, then reload /setup.")),
         )
             .into_response();
+    }
+
+    // §20.2 A6 CSRF gate: nonce match + loopback Origin/Referer (when present).
+    let origin = headers.get("origin").and_then(|v| v.to_str().ok());
+    let referer = headers.get("referer").and_then(|v| v.to_str().ok());
+    if let Err(msg) = setup::check_setup_csrf(form.get("csrf").map(|s| s.as_str()), &state.setup.nonce, origin, referer) {
+        return (axum::http::StatusCode::FORBIDDEN, Html(setup::message_page(&msg))).into_response();
     }
 
     let host = form.get("server_host").map(|s| s.trim()).unwrap_or("").to_string();
@@ -159,13 +193,14 @@ async fn setup_submit(State(state): State<AppState>, Form(form): Form<HashMap<St
 
     let port: u16 = match port_raw.parse() {
         Ok(p) if p > 0 => p,
-        _ => return setup_error(&host, &port_raw, "server port must be a number between 1 and 65535"),
+        _ => return setup_error(&state.setup.nonce, &host, &port_raw, "server port must be a number between 1 and 65535"),
     };
     if host.is_empty() {
-        return setup_error("", &port_raw, "server host is required");
+        return setup_error(&state.setup.nonce, "", &port_raw, "server host is required");
     }
     if username.is_empty() || password.is_empty() {
         return setup_error(
+            &state.setup.nonce,
             &host,
             &port.to_string(),
             "username and password are required — the agent logs in so you can see who owns the data",
@@ -181,7 +216,7 @@ async fn setup_submit(State(state): State<AppState>, Form(form): Form<HashMap<St
     };
 
     match setup::validate_setup(&input, &state.setup.hostname).await {
-        Err(f) => setup_error(&input.server_host, &input.server_port.to_string(), &f.message),
+        Err(f) => setup_error(&state.setup.nonce, &input.server_host, &input.server_port.to_string(), &f.message),
         Ok(outcome) => {
             // Build the resolved config: server/key from the form; device id,
             // local port and cadence keys carry over from the running config.
@@ -244,11 +279,11 @@ async fn setup_submit(State(state): State<AppState>, Form(form): Form<HashMap<St
 }
 
 /// Re-render the setup form with an error banner (host/port re-populated;
-/// password/API key never are).
-fn setup_error(host: &str, port: &str, message: &str) -> Response {
+/// password/API key never are). The CSRF nonce rides along so a retry keeps it.
+fn setup_error(nonce: &str, host: &str, port: &str, message: &str) -> Response {
     (
         axum::http::StatusCode::BAD_REQUEST,
-        Html(setup::setup_page(Some(message), host, port)),
+        Html(setup::setup_page(Some(message), host, port, nonce)),
     )
         .into_response()
 }
@@ -288,6 +323,9 @@ async fn health(State(state): State<AppState>) -> Json<Value> {
         // §18: browser extension currently posting web events (drives the
         // window-watcher cancel-out; also useful for live verification).
         "extension_active": extension::extension_active(),
+        // A13: local-cache write failures (DB writer gone) — non-zero means
+        // events are being dropped; the tray menu flags it too.
+        "db_write_failures": state.runtime.db_write_failures(),
     }))
 }
 
@@ -450,12 +488,19 @@ async fn current(State(state): State<AppState>) -> Response {
         return Json(out).into_response();
     }
 
-    // §19 mirror of the server's preferred_active: a browser-app window row is
-    // SUPERSEDED by an overlapping web row even when it started LATER — the raw
-    // timestamp comparison would otherwise let a stale browser window row outrank
-    // the authoritative web entry (audit finding 1).
+    // §19/A4 mirror of the server's /current selection: recent_events orders by
+    // `starttime_ms DESC, id DESC`, so the LATEST-STARTED active row wins first —
+    // then the browser-overlap supersede applies on top (audit finding 1): a
+    // browser-app window row is SUPERSEDED by an overlapping web row even when it
+    // started LATER. A non-browser app row that started EARLIER than a newer web
+    // row therefore loses to the web entry, exactly like the server. Tie-break on
+    // equal timestamps: larger id (inserted later) wins — same ordering as the
+    // server's single events table.
     let prefer_window = match (&window, &web) {
-        (Some(w), Some(b)) => !web_supersedes_window(w, b, now),
+        (Some(w), Some(b)) => {
+            let window_first = w.timestamp_ms > b.timestamp_ms || (w.timestamp_ms == b.timestamp_ms && w.id > b.id);
+            window_first && !web_supersedes_window(w, b, now)
+        }
         (Some(_), None) => true,
         _ => false,
     };
@@ -741,7 +786,7 @@ mod tests {
         );
         let state = AppState {
             db: db.clone(),
-            sink: Sink::new(db, notify_tx),
+            sink: Sink::new(db, notify_tx, runtime.clone()),
             runtime,
             device_id: "test-device".to_string(),
             hostname: "TEST-PC".to_string(),
@@ -784,17 +829,20 @@ mod tests {
     }
 
     /// A urlencoded POST /setup like the browser form sends (test values are
-    /// plain ASCII — no percent-encoding needed).
-    fn post_setup_req(host: &str, port: u16, username: &str, password: &str, api_key: &str) -> axum::http::Request<Body> {
+    /// plain ASCII — no percent-encoding needed). Carries the per-run CSRF
+    /// nonce (§20.2 A6); `origin` optionally simulates a browser Origin header.
+    fn post_setup_req(host: &str, port: u16, username: &str, password: &str, api_key: &str, nonce: &str, origin: Option<&str>) -> axum::http::Request<Body> {
         let body = format!(
-            "server_host={host}&server_port={port}&api_key={api_key}&username={username}&password={password}"
+            "server_host={host}&server_port={port}&api_key={api_key}&username={username}&password={password}&csrf={nonce}"
         );
-        axum::http::Request::builder()
+        let mut builder = axum::http::Request::builder()
             .method("POST")
             .uri("/setup")
-            .header("content-type", "application/x-www-form-urlencoded")
-            .body(Body::from(body))
-            .unwrap()
+            .header("content-type", "application/x-www-form-urlencoded");
+        if let Some(origin) = origin {
+            builder = builder.header("origin", origin);
+        }
+        builder.body(Body::from(body)).unwrap()
     }
 
     /// Bind + drop a listener to grab a definitely-closed port.
@@ -1101,6 +1149,56 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn current_prefers_latest_started_web_row_over_older_app_window_row() {
+        // A4 mirror of the server's recent_events ordering (`starttime DESC, id
+        // DESC`): the LATEST-STARTED active row wins first. A web row that started
+        // LATER than an older non-browser app window row therefore wins — the old
+        // "always prefer window unless browser-overlap" rule diverged from the
+        // server here (audit finding: /current latest-start-first).
+        let (state, handle, path) = test_state("lateststart");
+        let app = router(state.clone());
+
+        // Older Word window segment [10_000..20_000] …
+        let req = post_events_req(
+            BUCKET_WINDOW,
+            json!({ "events": [{ "timestamp_ms": 10_000, "duration_ms": 10_000, "data": { "app": "Word", "exe": "winword.exe" } }] }),
+        );
+        app.clone().oneshot(req).await.unwrap();
+
+        // … newer web segment [15_000..20_000] that started LATER.
+        let req = post_events_req(
+            BUCKET_WEB,
+            json!({ "events": [{ "timestamp_ms": 15_000, "duration_ms": 5_000, "data": { "url": "https://youtube.com/watch?v=x" } }] }),
+        );
+        app.clone().oneshot(req).await.unwrap();
+
+        let cur = body_json(app.clone().oneshot(get_req("/api/v1/current")).await.unwrap()).await;
+        assert_eq!(cur["type"].as_str(), Some("browser"));
+        assert_eq!(cur["since_ms"].as_i64(), Some(15_000));
+
+        // Tie-break: equal timestamps → larger id (inserted later) wins, matching
+        // the server's `starttime DESC, id DESC` ordering on its single events table.
+        let req = post_events_req(
+            BUCKET_WINDOW,
+            json!({ "events": [{ "timestamp_ms": 50_000, "duration_ms": 1_000, "data": { "app": "Word", "exe": "winword.exe" } }] }),
+        );
+        app.clone().oneshot(req).await.unwrap();
+        let req = post_events_req(
+            BUCKET_WEB,
+            json!({ "events": [{ "timestamp_ms": 50_000, "duration_ms": 1_000, "data": { "url": "https://example.com/" } }] }),
+        );
+        app.clone().oneshot(req).await.unwrap();
+
+        let cur = body_json(app.clone().oneshot(get_req("/api/v1/current")).await.unwrap()).await;
+        assert_eq!(cur["type"].as_str(), Some("browser"), "equal ts → the later-inserted (web) row wins");
+
+        drop(app);
+        drop(state);
+        let _ = handle.join();
+        cleanup(&path);
+    }
+
+    #[tokio::test]
     async fn web_ingest_marks_extension_active_and_health_reports_it() {
         let (state, handle, path) = test_state("extactive");
         // NOTE: LAST_WEB_EVENT_MS is process-global and other tests may ingest
@@ -1152,6 +1250,8 @@ mod tests {
         let rss = h["rss_kb"].as_u64().expect("rss_kb present");
         assert!(rss > 1_024, "rss_kb looks bogus: {rss}");
         assert!(h.get("cpu_ms_last_min").is_some());
+        // A13: DB-writer health field (0 = healthy in a fresh test state).
+        assert_eq!(h["db_write_failures"].as_u64(), Some(0));
         assert!(h.get("wakeups_last_min").is_some());
 
         // §17.4 status-page fields (additive; extension consumers unaffected).
@@ -1232,7 +1332,7 @@ mod tests {
 
         let resp = app
             .clone()
-            .oneshot(post_setup_req("127.0.0.1", closed_port(), "admin", "admin", ""))
+            .oneshot(post_setup_req("127.0.0.1", closed_port(), "admin", "admin", "", &state.setup.nonce, None))
             .await
             .unwrap();
         assert_eq!(resp.status(), 400);
@@ -1240,6 +1340,33 @@ mod tests {
         assert!(html.contains("not reachable"), "error page should say the server is unreachable");
 
         // Nothing was saved: no config file, done flag still false.
+        assert!(!state.setup.config_path.exists());
+        assert!(!state.setup.done.load(Ordering::Relaxed));
+
+        drop(app);
+        drop(state);
+        let _ = handle.join();
+        cleanup(&path);
+    }
+
+    #[tokio::test]
+    async fn setup_submit_rejects_foreign_csrf_requests() {
+        // §20.2 A6: POST /setup (first-run AND re-setup alike) is CSRF-gated —
+        // a foreign page cannot drive reconfiguration of the agent.
+        let (state, handle, path) = test_state("setupcsrf");
+        let app = router(state.clone());
+
+        // No nonce (a foreign page's form POST can't read it) → 403.
+        let req = post_setup_req("127.0.0.1", closed_port(), "admin", "admin", "", "wrong-nonce", None);
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), 403);
+
+        // Correct nonce but a cross-site Origin → 403 (defense in depth).
+        let req = post_setup_req("127.0.0.1", closed_port(), "admin", "admin", "", &state.setup.nonce, Some("http://evil.example"));
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), 403);
+
+        // Nothing was saved in either case: no config file, done flag still false.
         assert!(!state.setup.config_path.exists());
         assert!(!state.setup.done.load(Ordering::Relaxed));
 
@@ -1259,7 +1386,7 @@ mod tests {
         // Empty API key field → the agent auto-creates one via the login session.
         let resp = app
             .clone()
-            .oneshot(post_setup_req(&host, port, "admin", "admin", ""))
+            .oneshot(post_setup_req(&host, port, "admin", "admin", "", &state.setup.nonce, Some(&format!("http://127.0.0.1:{port}"))))
             .await
             .unwrap();
         assert_eq!(resp.status(), 200);

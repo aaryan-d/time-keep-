@@ -19,7 +19,12 @@
 //! Shutdown: `HookController::request_shutdown()` signals an event that wakes
 //! `MsgWaitForMultipleObjectsEx`; the thread then unhooks (must happen on the
 //! installing thread), unregisters WTS, destroys its window, and exits — which
-//! drops the channel sender and lets the worker task finish promptly.
+//! drops the channel sender and lets the worker task finish promptly. The
+//! controller OWNS the shutdown-event handle and closes it exactly once on drop
+//! (A15) — the hook thread never closes it, so a late `request_shutdown()` after
+//! an unexpected thread death stays safe. The message drain re-checks the
+//! shutdown event before EVERY queued message (A9, PeekMessage loop), so an
+//! alt-tab storm can't delay exit.
 
 use std::cell::RefCell;
 use std::sync::Arc;
@@ -29,13 +34,13 @@ use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM, LRESULT,
 use windows_sys::Win32::System::RemoteDesktop::{
     WTSRegisterSessionNotification, WTSUnRegisterSessionNotification, NOTIFY_FOR_THIS_SESSION,
 };
-use windows_sys::Win32::System::Threading::{CreateEventW, SetEvent, INFINITE};
+use windows_sys::Win32::System::Threading::{CreateEventW, SetEvent, WaitForSingleObject, INFINITE};
 use windows_sys::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetForegroundWindow, GetMessageW,
-    MsgWaitForMultipleObjectsEx, RegisterClassW, TranslateMessage, EVENT_OBJECT_NAMECHANGE,
-    EVENT_SYSTEM_FOREGROUND, MSG, MWMO_ALERTABLE, OBJID_WINDOW, QS_ALLINPUT, WNDCLASSW, WS_POPUP,
-    WM_POWERBROADCAST, WM_WTSSESSION_CHANGE, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetForegroundWindow,
+    MsgWaitForMultipleObjectsEx, PeekMessageW, RegisterClassW, TranslateMessage, EVENT_OBJECT_NAMECHANGE,
+    EVENT_SYSTEM_FOREGROUND, MSG, MWMO_ALERTABLE, OBJID_WINDOW, PM_REMOVE, QS_ALLINPUT, WNDCLASSW, WM_QUIT,
+    WS_POPUP, WM_POWERBROADCAST, WM_WTSSESSION_CHANGE, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS,
 };
 
 use crate::config::RuntimeFlags;
@@ -67,6 +72,10 @@ pub enum HookSignal {
 }
 
 /// Handle for asking the hook thread to shut down (safe from any thread).
+/// A15 closed-handle hygiene: the controller OWNS the event handle — the hook
+/// thread never closes it, so `request_shutdown()` after the thread has already
+/// exited (e.g. an unexpected death) signals a still-valid handle instead of a
+/// recycled one. The handle is closed exactly once, here on drop.
 pub struct HookController {
     shutdown_evt: isize, // HANDLE as isize; 0 = none installed
 }
@@ -78,6 +87,17 @@ impl HookController {
             unsafe {
                 SetEvent(self.shutdown_evt as *mut std::ffi::c_void);
             }
+        }
+    }
+}
+
+impl Drop for HookController {
+    fn drop(&mut self) {
+        if self.shutdown_evt != 0 {
+            unsafe {
+                CloseHandle(self.shutdown_evt as *mut std::ffi::c_void);
+            }
+            self.shutdown_evt = 0;
         }
     }
 }
@@ -110,6 +130,7 @@ pub fn start(runtime: Arc<RuntimeFlags>) -> (HookController, mpsc::Receiver<Hook
     let controller = HookController { shutdown_evt: shutdown_evt as isize };
     // HANDLE (*mut c_void) is not Send — hand the event over to the thread as an
     // integer and cast it back inside (the handle is only ever used on that thread).
+    // A15: the thread borrows it; the CONTROLLER owns it and closes it on drop.
     let evt_for_thread = shutdown_evt as isize;
     let tx_for_thread = tx.clone();
     let spawned = std::thread::Builder::new()
@@ -119,14 +140,17 @@ pub fn start(runtime: Arc<RuntimeFlags>) -> (HookController, mpsc::Receiver<Hook
     if spawned.is_err() {
         let _ = tx.try_send(HookSignal::Failed("failed to spawn hook thread".to_string()));
         drop(tx);
-        unsafe { CloseHandle(shutdown_evt) };
-        return (HookController { shutdown_evt: 0 }, rx);
+        // A15: hand back the OWNING controller — its Drop closes the handle
+        // exactly once (no manual CloseHandle here, no double-close).
+        return (controller, rx);
     }
 
     (controller, rx)
 }
 
 fn hook_thread(tx: mpsc::Sender<HookSignal>, shutdown_evt_isize: isize, runtime: Arc<RuntimeFlags>) {
+    // A15: the event handle is BORROWED here — HookController owns it and closes
+    // it on drop. This thread never calls CloseHandle on it.
     let shutdown_evt = shutdown_evt_isize as HANDLE;
     TOKEN_TX.with(|t| *t.borrow_mut() = Some(tx.clone()));
     RUNTIME.with(|r| *r.borrow_mut() = Some(runtime));
@@ -139,7 +163,6 @@ fn hook_thread(tx: mpsc::Sender<HookSignal>, shutdown_evt_isize: isize, runtime:
             "CreateWindowExW/RegisterClassW failed: {}",
             std::io::Error::last_os_error()
         )));
-        unsafe { CloseHandle(shutdown_evt) };
         return;
     }
 
@@ -164,7 +187,6 @@ fn hook_thread(tx: mpsc::Sender<HookSignal>, shutdown_evt_isize: isize, runtime:
         )));
         unsafe {
             DestroyWindow(hwnd);
-            CloseHandle(shutdown_evt);
         }
         return;
     }
@@ -202,12 +224,21 @@ fn hook_thread(tx: mpsc::Sender<HookSignal>, shutdown_evt_isize: isize, runtime:
         if wait_result != WAIT_OBJECT_0 + 1 {
             break; // unexpected (INFINITE ⇒ no timeout); treat as fatal
         }
+        // A9: drain queued messages ONE AT A TIME with PeekMessage, re-checking
+        // the shutdown event before EVERY message — an alt-tab storm must not
+        // delay exit (the old blind GetMessage loop drained the whole queue).
         let mut quit = false;
         while !quit {
+            if unsafe { WaitForSingleObject(shutdown_evt, 0) } == WAIT_OBJECT_0 {
+                break; // shutdown signaled mid-drain
+            }
             let mut msg: MSG = unsafe { std::mem::zeroed() };
-            let got = unsafe { GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) };
-            if got <= 0 {
-                quit = true; // WM_QUIT (0) or error (-1)
+            let got = unsafe { PeekMessageW(&mut msg, std::ptr::null_mut(), 0, 0, PM_REMOVE) };
+            if got == 0 {
+                break; // queue drained (or error) → back to MsgWaitForMultipleObjectsEx
+            }
+            if msg.message == WM_QUIT {
+                quit = true; // GetMessageW-equivalent semantics: WM_QUIT ends the pump
                 break;
             }
             unsafe {
@@ -221,6 +252,8 @@ fn hook_thread(tx: mpsc::Sender<HookSignal>, shutdown_evt_isize: isize, runtime:
     }
 
     // 5. Cleanup ON THE INSTALLING THREAD (UnhookWinEvent must run here).
+    //    A15: the shutdown-event handle is NOT closed here — HookController owns
+    //    it and closes it exactly once on drop.
     unsafe {
         if !fg_hook.is_null() {
             UnhookWinEvent(fg_hook);
@@ -232,7 +265,6 @@ fn hook_thread(tx: mpsc::Sender<HookSignal>, shutdown_evt_isize: isize, runtime:
             WTSUnRegisterSessionNotification(hwnd);
         }
         DestroyWindow(hwnd);
-        CloseHandle(shutdown_evt);
     }
 }
 
@@ -290,7 +322,13 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
 fn handle_power(wparam: u32) {
     match wparam {
         PBT_APMQUERYSUSPEND => {} // advisory — suspend proceeds regardless
-        PBT_APMSUSPEND | PBT_APMSTANDBY => set_suspended(true),
+        // A3: onset token — nudge watchers NOW so they close the open segment AT
+        // the recorded onset instead of waiting for the next safety poll (up to
+        // safety_poll_secs late; sleep would otherwise be credited to the last app).
+        PBT_APMSUSPEND | PBT_APMSTANDBY => {
+            set_suspended(true);
+            send_token(0);
+        }
         // RESUMEAUTOMATIC is sent on EVERY resume; the others cover input-driven
         // and critical-stop resumes. Battery/power-status events are ignored so a
         // status change can't falsely clear the suspended flag during a lock.
@@ -304,7 +342,11 @@ fn handle_power(wparam: u32) {
 
 fn handle_session(lparam: u32) {
     match lparam {
-        WTS_SESSION_LOCK => set_suspended(true),
+        // A3: onset token — same rationale as PBT_APMSUSPEND above.
+        WTS_SESSION_LOCK => {
+            set_suspended(true);
+            send_token(0);
+        }
         WTS_SESSION_UNLOCK => {
             set_suspended(false);
             send_token(0); // re-sync promptly after unlock

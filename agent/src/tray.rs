@@ -22,7 +22,7 @@ use windows_sys::Win32::UI::Shell::{
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreateMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow, DispatchMessageW,
     GWLP_USERDATA, GetCursorPos, GetMessageW, GetWindowLongPtrW, HWND_MESSAGE, IDI_APPLICATION, LoadIconW,
-    MF_SEPARATOR, MF_STRING, MSG, PostMessageW, PostQuitMessage, PostThreadMessageW, RegisterClassExW,
+    MF_GRAYED, MF_SEPARATOR, MF_STRING, MSG, PostMessageW, PostQuitMessage, PostThreadMessageW, RegisterClassExW,
     SetForegroundWindow, SetWindowLongPtrW, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TrackPopupMenu, TranslateMessage,
     UnregisterClassW, WNDCLASSEXW, WM_APP, WM_NULL, WM_QUIT, WS_OVERLAPPED,
 };
@@ -173,6 +173,13 @@ unsafe fn show_menu(hwnd: HWND) {
     let menu = CreateMenu();
     if menu.is_null() {
         return;
+    }
+
+    // A13: surface local-cache write failures (DB writer gone) — a grayed info
+    // item so the user sees events are being dropped and should restart.
+    if ctx.runtime.db_write_failures() > 0 {
+        AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, wide("Cache writes failing — restart agent").as_ptr());
+        AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
     }
 
     AppendMenuW(menu, MF_STRING, ID_OPEN as usize, wide("Open status page").as_ptr());

@@ -32,6 +32,29 @@ use activity_timer_agent::win32;
 const CACHE_RING_DAYS: i64 = 7;
 const DAY_MS: i64 = 86_400_000;
 
+/// Fatal startup error (§20.2 A12): in GUI launches (windows subsystem, no
+/// console) stderr is silenced to NUL, so `eprintln!` alone would hide the
+/// failure — show it in a MessageBox instead (a double-clicked agent that can't
+/// start otherwise looks like "nothing happened"). Terminal launches keep normal
+/// stderr output and skip the dialog. Never returns.
+fn fatal_startup_error(msg: &str) -> ! {
+    eprintln!("{msg}");
+    unsafe {
+        use windows_sys::Win32::System::Console::GetConsoleWindow;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK};
+        if GetConsoleWindow() == std::ptr::null_mut() {
+            let text = wide(msg);
+            let caption = wide("Activity Timer");
+            MessageBoxW(std::ptr::null_mut(), text.as_ptr(), caption.as_ptr(), MB_OK | MB_ICONERROR);
+        }
+    }
+    std::process::exit(1);
+}
+
+fn wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
 /// GUI subsystem (§17.5): when launched WITHOUT a console (double-click /
 /// autostart), the stdio handles are invalid and `println!`/`eprintln!` would
 /// panic on write failure. Point both at NUL so logging becomes a silent no-op.
@@ -123,10 +146,7 @@ async fn main() {
 
     let (db, writer_handle) = match Db::open(&db_path) {
         Ok(pair) => pair,
-        Err(e) => {
-            eprintln!("failed to open database {}: {e}", db_path.display());
-            std::process::exit(1);
-        }
+        Err(e) => fatal_startup_error(&format!("failed to open database {}: {e}", db_path.display())),
     };
 
     // device_id: explicit from config, or auto-generated once + persisted.
@@ -134,10 +154,7 @@ async fn main() {
         Some(id) => id,
         None => match resolve_auto_device_id(&db).await {
             Ok(id) => id,
-            Err(e) => {
-                eprintln!("device_id resolution failed: {e}");
-                std::process::exit(1);
-            }
+            Err(e) => fatal_startup_error(&format!("device_id resolution failed: {e}")),
         },
     };
     let hostname = win32::computer_name();
@@ -152,7 +169,7 @@ async fn main() {
     // The setup handler keeps a clone so saving a key wakes the relay at once.
     let (notify_tx, notify_rx) = mpsc::channel(1);
     let setup_notify_tx = notify_tx.clone();
-    let sink = Sink::new(db.clone(), notify_tx);
+    let sink = Sink::new(db.clone(), notify_tx, runtime.clone());
 
     // Watchers (§16 rework): event-driven window capture (WinEventHook thread +
     // debounced worker + slow safety poll; 1 s polling fallback if hooks fail) and
@@ -192,17 +209,12 @@ async fn main() {
         shared_cfg: shared_cfg.clone(),
         done: Arc::new(AtomicBool::new(!setup_mode)),
         hostname: hostname.clone(),
+        nonce: setup::generate_nonce(), // per-run CSRF nonce (§20.2 A6)
         limiter: setup::RateLimiter::new(setup::SETUP_RATE_LIMIT, setup::SETUP_RATE_WINDOW),
         config_path: setup::agent_toml_path(),
         notify: Some(setup_notify_tx),
         autostart: true, // real agent: register HKCU Run on a successful save (§17.5)
     };
-
-    // System tray (§17): hidden message window on its own thread (zero idle
-    // cost — it blocks in GetMessageW). Quit feeds the same graceful-shutdown
-    // path as Ctrl+C; Pause/Resume toggles the sticky local pause flag.
-    let (quit_tx, mut quit_rx) = mpsc::channel(1);
-    let tray_handle = tray::spawn(cfg.local_port, runtime.clone(), quit_tx);
 
     // Local HTTP server for extensions + health (loopback only).
     let state = api::AppState {
@@ -220,14 +232,19 @@ async fn main() {
     let app = api::router(state);
 
     // Loopback-bound only (plan §3.2): never expose the agent externally.
+    // A12: bind BEFORE spawning the tray — a failed bind must not leave a ghost
+    // tray icon behind (the process exits without removing it).
     let addr = SocketAddr::from(([127, 0, 0, 1], cfg.local_port));
     let listener = match tokio::net::TcpListener::bind(addr).await {
         Ok(l) => l,
-        Err(e) => {
-            eprintln!("failed to bind 127.0.0.1:{}: {e}", cfg.local_port);
-            std::process::exit(1);
-        }
+        Err(e) => fatal_startup_error(&format!("failed to bind 127.0.0.1:{}: {e}", cfg.local_port)),
     };
+
+    // System tray (§17): hidden message window on its own thread (zero idle
+    // cost — it blocks in GetMessageW). Quit feeds the same graceful-shutdown
+    // path as Ctrl+C; Pause/Resume toggles the sticky local pause flag.
+    let (quit_tx, mut quit_rx) = mpsc::channel(1);
+    let tray_handle = tray::spawn(cfg.local_port, runtime.clone(), quit_tx);
 
     println!("Activity Timer agent v{} listening on http://{addr}", api::VERSION);
     println!("  data dir  : {}", db_path.display());
@@ -258,8 +275,7 @@ async fn main() {
         })
         .await
     {
-        eprintln!("agent server error: {e}");
-        std::process::exit(1);
+        fatal_startup_error(&format!("agent server error: {e}")); // A12: visible in GUI mode too
     }
 
     // Graceful shutdown: stop watchers, one final best-effort relay flush, then
