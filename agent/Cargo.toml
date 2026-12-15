@@ -1,0 +1,47 @@
+[package]
+name = "activity-timer-agent"
+version = "2.0.0"
+edition = "2021"
+description = "Activity Timer local agent: Win32 watchers + local SQLite cache + offline forward queue + relay to the main server (plan.md v2 §3.2/§6)"
+
+# Standalone workspace root so this package is fully independent of the
+# server/ and v1 root packages.
+[workspace]
+
+[[bin]]
+name = "activity-timer-agent"
+path = "src/main.rs"
+
+[lib]
+name = "activity_timer_agent"
+path = "src/lib.rs"
+
+[dependencies]
+axum = "0.7"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync", "signal", "io-util"] }
+rusqlite = { version = "0.32", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "0.8"
+tower-http = { version = "0.5", features = ["cors"] }
+getrandom = "0.2"
+# The agent is Windows-only by design (Win32 watchers), so windows-sys is a
+# plain dependency like the v1 root package — not cfg-gated.
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",                 # BOOL, CloseHandle, HWND
+    "Win32_UI_WindowsAndMessaging",     # GetForegroundWindow, EnumChildWindows, ...
+    "Win32_UI_Input_KeyboardAndMouse",  # GetLastInputInfo / LASTINPUTINFO
+    "Win32_System_Threading",           # OpenProcess, QueryFullProcessImageNameW
+    "Win32_System_SystemInformation",   # GetTickCount64
+    "Win32_System_WindowsProgramming",  # GetComputerNameW (hostname)
+] }
+
+[dev-dependencies]
+tower = "0.5"
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"

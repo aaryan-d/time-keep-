@@ -1,0 +1,582 @@
+//! §5.6 Categories / tags / goals / pause / settings — user-scoped CRUD.
+//! Category rules are applied at QUERY time (retroactive for free); pause is
+//! honored by ingest (§5.4).
+
+use axum::extract::{Extension, Path, Query, State};
+use axum::http::StatusCode;
+use axum::Json;
+use serde::Deserialize;
+use serde_json::{json, Value};
+
+use crate::api::read_json;
+use crate::auth::Principal;
+use crate::categories::{categorize, CategoryRule, MatchField, MatchType};
+use crate::db::{CategoryInsert, GoalInsert, GoalUpdate};
+use crate::error::AppError;
+use crate::state::AppState;
+use crate::timeutil;
+
+// ---------------------------------------------------------------------------
+// Categories (§5.6: GET/PUT — PUT replaces the rule set)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Deserialize)]
+struct CategoryIn {
+    name: String,
+    #[serde(default)]
+    color: Option<String>,
+    #[serde(default)]
+    priority: Option<i64>,
+    match_field: String,
+    match_type: String,
+    pattern: String,
+    #[serde(default)]
+    productivity: Option<String>,
+}
+
+fn category_to_json(r: &CategoryRule) -> Value {
+    json!({
+        "id": r.id,
+        "name": r.name,
+        "color": r.color,
+        "priority": r.priority,
+        "match_field": r.match_field.as_str(),
+        "match_type": r.match_type.as_str(),
+        "pattern": r.pattern,
+        "productivity": r.productivity,
+    })
+}
+
+/// GET /api/v2/categories — the user's rule set in priority order.
+pub async fn get_categories(
+    State(state): State<AppState>,
+    Extension(principal): Extension<Principal>,
+) -> Result<Json<Value>, AppError> {
+    let rows = state.db.list_categories(principal.user_id)?;
+    let mut rules = Vec::new();
+    for r in rows {
+        if let (Some(f), Some(m)) = (MatchField::parse(&r.match_field), MatchType::parse(&r.match_type)) {
+            if let Ok(rule) = CategoryRule::new(r.id, &r.name, &r.color, r.priority, f, m, &r.pattern, r.productivity) {
+                rules.push(rule);
+            }
+        }
+    }
+    rules.sort_by(|a, b| a.priority.cmp(&b.priority).then(a.id.cmp(&b.id)));
+    Ok(Json(json!({ "categories": rules.iter().map(category_to_json).collect::<Vec<_>>() })))
+}
+
+/// PUT /api/v2/categories — replace the whole rule set. Accepts either
+/// `{"categories":[...]}` or a bare `[...]` array. Invalid regex/field/type → 400.
+pub async fn put_categories(
+    State(state): State<AppState>,
+    Extension(principal): Extension<Principal>,
+    req: axum::extract::Request,
+) -> Result<Json<Value>, AppError> {
+    let raw: Value = read_json(req).await?;
+    let list: &[Value] = match raw {
+        Value::Array(ref arr) => arr,
+        Value::Object(ref obj) => obj
+            .get("categories")
+            .and_then(Value::as_array)
+            .ok_or_else(|| AppError::bad_request("expected {\"categories\": [...]} or a bare array"))?,
+        _ => return Err(AppError::bad_request("expected {\"categories\": [...]} or a bare array")),
+    };
+
+    let mut inserts = Vec::with_capacity(list.len());
+    for (i, item) in list.iter().enumerate() {
+        let c: CategoryIn = serde_json::from_value(item.clone())
+            .map_err(|e| AppError::bad_request(format!("category #{i}: invalid shape: {e}")))?;
+        let field = MatchField::parse(&c.match_field)
+            .ok_or_else(|| AppError::bad_request(format!("category #{i}: match_field must be app|exe|title|domain|url_path")))?;
+        let mtype = MatchType::parse(&c.match_type)
+            .ok_or_else(|| AppError::bad_request(format!("category #{i}: match_type must be exact|contains|regex")))?;
+        // CategoryRule::new validates name/pattern/regex/productivity (400s).
+        let rule = CategoryRule::new(
+            0, // id assigned by DB; 0 is fine for validation-only use
+            &c.name,
+            c.color.as_deref().unwrap_or("#8b5cf6"),
+            c.priority.unwrap_or(0),
+            field,
+            mtype,
+            &c.pattern,
+            c.productivity.clone(),
+        )?;
+        inserts.push(CategoryInsert {
+            name: rule.name.clone(),
+            color: rule.color.clone(),
+            priority: rule.priority,
+            match_field: field,
+            match_type: mtype,
+            pattern: rule.pattern.clone(),
+            productivity: rule.productivity.clone(),
+        });
+    }
+
+    state.db.replace_categories(principal.user_id, inserts).await?;
+
+    // Echo the stored rule set back (with real ids).
+    let rows = state.db.list_categories(principal.user_id)?;
+    let mut rules = Vec::new();
+    for r in rows {
+        if let (Some(f), Some(m)) = (MatchField::parse(&r.match_field), MatchType::parse(&r.match_type)) {
+            if let Ok(rule) = CategoryRule::new(r.id, &r.name, &r.color, r.priority, f, m, &r.pattern, r.productivity) {
+                rules.push(rule);
+            }
+        }
+    }
+    rules.sort_by(|a, b| a.priority.cmp(&b.priority).then(a.id.cmp(&b.id)));
+    Ok(Json(json!({ "categories": rules.iter().map(category_to_json).collect::<Vec<_>>() })))
+}
+
+// ---------------------------------------------------------------------------
+// Tags (§5.6)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Deserialize)]
+struct TagIn {
+    name: String,
+    #[serde(default)]
+    color: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct AttachTagIn {
+    tag_id: i64,
+}
+
+/// GET /api/v2/tags
+pub async fn list_tags(
+    State(state): State<AppState>,
+    Extension(principal): Extension<Principal>,
+) -> Result<Json<Value>, AppError> {
+    let rows = state.db.list_tags(principal.user_id)?;
+    let out: Vec<Value> = rows
+        .iter()
+        .map(|t| json!({ "id": t.id, "name": t.name, "color": t.color }))
+        .collect();
+    Ok(Json(json!({ "tags": out })))
+}
+
+/// POST /api/v2/tags — create a manual tag.
+pub async fn create_tag(
+    State(state): State<AppState>,
+    Extension(principal): Extension<Principal>,
+    req: axum::extract::Request,
+) -> Result<(StatusCode, Json<Value>), AppError> {
+    let body: TagIn = read_json(req).await?;
+    let name = body.name.trim().to_string();
+    if name.is_empty() || name.len() > 64 {
+        return Err(AppError::bad_request("tag name must be 1-64 characters"));
+    }
+    let id = state.db.create_tag(principal.user_id, &name, body.color.as_deref()).await?;
+    Ok((StatusCode::CREATED, Json(json!({ "tag": { "id": id, "name": name, "color": body.color } }))))
+}
+
+/// DELETE /api/v2/tags/:id — 404 when the tag isn yours.
+pub async fn delete_tag(
+    State(state): State<AppState>,
+    Extension(principal): Extension<Principal>,
+    Path(id): Path<i64>,
+) -> Result<Json<Value>, AppError> {
+    let deleted = state.db.delete_tag(principal.user_id, id).await?;
+    if !deleted {
+        return Err(AppError::not_found("tag not found"));
+    }
+    Ok(Json(json!({ "deleted": true })))
+}
+
+/// POST /api/v2/events/:id/tags — attach a tag to one of YOUR events.
+pub async fn attach_tag(
+    State(state): State<AppState>,
+    Extension(principal): Extension<Principal>,
+    Path(event_id): Path<i64>,
+    req: axum::extract::Request,
+) -> Result<Json<Value>, AppError> {
+    let body: AttachTagIn = read_json(req).await?;
+    // Ownership checks — a tag can only be attached to your own event.
+    if !state.db.event_belongs_to_user(event_id, principal.user_id)? {
+        return Err(AppError::not_found("event not found"));
+    }
+    if !state.db.tag_belongs_to_user(body.tag_id, principal.user_id)? {
+        return Err(AppError::not_found("tag not found"));
+    }
+    state.db.attach_event_tag(event_id, body.tag_id).await?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+// ---------------------------------------------------------------------------
+// Goals (§5.6) + progress
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Deserialize)]
+struct GoalIn {
+    name: String,
+    direction: String,
+    target_ms: i64,
+    target_kind: String,
+    #[serde(default)]
+    target_ref: Option<String>,
+    #[serde(default)]
+    schedule: Option<Value>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GoalUpdateIn {
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    direction: Option<String>,
+    #[serde(default)]
+    target_ms: Option<i64>,
+    #[serde(default)]
+    target_kind: Option<String>,
+    #[serde(default)]
+    target_ref: Option<String>,
+    #[serde(default)]
+    schedule: Option<Value>,
+}
+
+const GOAL_DIRECTIONS: &[&str] = &["more", "less"];
+const GOAL_KINDS: &[&str] = &["category", "app", "site", "total"];
+
+fn validate_goal_in(name: &str, direction: &str, target_ms: i64, kind: &str, schedule: Option<&Value>) -> Result<(), AppError> {
+    if name.trim().is_empty() || name.len() > 128 {
+        return Err(AppError::bad_request("goal name must be 1-128 characters"));
+    }
+    if !GOAL_DIRECTIONS.contains(&direction) {
+        return Err(AppError::bad_request("direction must be 'more' or 'less'"));
+    }
+    if target_ms < 0 {
+        return Err(AppError::bad_request("target_ms must be >= 0"));
+    }
+    if !GOAL_KINDS.contains(&kind) {
+        return Err(AppError::bad_request("target_kind must be category|app|site|total"));
+    }
+    // target_ref presence is checked by callers (they have the merged value).
+    if let Some(s) = schedule {
+        // schedule must be a JSON object when present (days/hours shape is free-form).
+        if !s.is_object() {
+            return Err(AppError::bad_request("schedule must be a JSON object"));
+        }
+    }
+    Ok(())
+}
+
+fn goal_to_json(g: &crate::db::GoalRow) -> Value {
+    json!({
+        "id": g.id,
+        "name": g.name,
+        "direction": g.direction,
+        "target_ms": g.target_ms,
+        "target_kind": g.target_kind,
+        "target_ref": g.target_ref,
+        "schedule": g.schedule.as_deref().and_then(|s| serde_json::from_str::<Value>(s).ok()),
+        "created_ms": g.created_ms,
+    })
+}
+
+/// GET /api/v2/goals
+pub async fn list_goals(
+    State(state): State<AppState>,
+    Extension(principal): Extension<Principal>,
+) -> Result<Json<Value>, AppError> {
+    let rows = state.db.list_goals(principal.user_id)?;
+    Ok(Json(json!({ "goals": rows.iter().map(goal_to_json).collect::<Vec<_>>() })))
+}
+
+/// POST /api/v2/goals
+pub async fn create_goal(
+    State(state): State<AppState>,
+    Extension(principal): Extension<Principal>,
+    req: axum::extract::Request,
+) -> Result<(StatusCode, Json<Value>), AppError> {
+    let body: GoalIn = read_json(req).await?;
+    validate_goal_in(&body.name, &body.direction, body.target_ms, &body.target_kind, body.schedule.as_ref())?;
+    if body.target_ref.is_none() && body.target_kind != "total" {
+        return Err(AppError::bad_request(format!("target_ref is required for '{}' goals", body.target_kind)));
+    }
+
+    let schedule_str = body.schedule.as_ref().map(|s| s.to_string());
+    let goal = GoalInsert {
+        name: body.name.trim().to_string(),
+        direction: body.direction.clone(),
+        target_ms: body.target_ms,
+        target_kind: body.target_kind.clone(),
+        target_ref: body.target_ref.clone(),
+        schedule: schedule_str,
+    };
+    let id = state.db.create_goal(principal.user_id, goal).await?;
+
+    let rows = state.db.list_goals(principal.user_id)?;
+    let created = rows.into_iter().find(|g| g.id == id).map(|g| goal_to_json(&g));
+    Ok((StatusCode::CREATED, Json(json!({ "goal": created }))))
+}
+
+/// PUT /api/v2/goals/:id — partial update.
+pub async fn update_goal(
+    State(state): State<AppState>,
+    Extension(principal): Extension<Principal>,
+    Path(id): Path<i64>,
+    req: axum::extract::Request,
+) -> Result<Json<Value>, AppError> {
+    let body: GoalUpdateIn = read_json(req).await?;
+
+    // Validate the merged result against existing values.
+    let rows = state.db.list_goals(principal.user_id)?;
+    let existing = rows.into_iter().find(|g| g.id == id).ok_or_else(|| AppError::not_found("goal not found"))?;
+
+    let name = body.name.clone().unwrap_or(existing.name.clone());
+    let direction = body.direction.clone().unwrap_or(existing.direction.clone());
+    let target_ms = body.target_ms.unwrap_or(existing.target_ms);
+    let kind = body.target_kind.clone().unwrap_or(existing.target_kind.clone());
+    let target_ref = body.target_ref.clone().or(existing.target_ref.clone());
+    validate_goal_in(&name, &direction, target_ms, &kind, body.schedule.as_ref())?;
+    if target_ref.is_none() && kind != "total" {
+        return Err(AppError::bad_request(format!("target_ref is required for '{kind}' goals")));
+    }
+
+    let schedule_str = body.schedule.as_ref().map(|s| s.to_string());
+    let update = GoalUpdate {
+        name: body.name.map(|n| n.trim().to_string()),
+        direction: body.direction,
+        target_ms: body.target_ms,
+        target_kind: body.target_kind,
+        target_ref: body.target_ref,
+        schedule: schedule_str,
+    };
+    let existed = state.db.update_goal(principal.user_id, id, update).await?;
+    if !existed {
+        return Err(AppError::not_found("goal not found"));
+    }
+
+    let rows = state.db.list_goals(principal.user_id)?;
+    let updated = rows.into_iter().find(|g| g.id == id).map(|g| goal_to_json(&g));
+    Ok(Json(json!({ "goal": updated })))
+}
+
+/// DELETE /api/v2/goals/:id
+pub async fn delete_goal(
+    State(state): State<AppState>,
+    Extension(principal): Extension<Principal>,
+    Path(id): Path<i64>,
+) -> Result<Json<Value>, AppError> {
+    let deleted = state.db.delete_goal(principal.user_id, id).await?;
+    if !deleted {
+        return Err(AppError::not_found("goal not found"));
+    }
+    Ok(Json(json!({ "deleted": true })))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ProgressQuery {
+    pub start_ms: Option<i64>,
+    pub end_ms: Option<i64>,
+}
+
+/// GET /api/v2/goals/progress — evaluate every goal over [start,end] (default: today).
+pub async fn goals_progress(
+    State(state): State<AppState>,
+    Extension(principal): Extension<Principal>,
+    Query(q): Query<ProgressQuery>,
+) -> Result<Json<Value>, AppError> {
+    let settings = state.db.get_settings(principal.user_id)?;
+    let (start, end) = crate::api::resolve_range(q.start_ms, q.end_ms, settings.day_start_hour)?;
+
+    let goals = state.db.list_goals(principal.user_id)?;
+    if goals.is_empty() {
+        return Ok(Json(json!({ "start_ms": start, "end_ms": end, "progress": [] })));
+    }
+
+    // One row fetch serves all goals.
+    let rows = state.db.events_in_range(principal.user_id, start, end, None)?;
+    let rules = crate::api::analytics::load_rules(&state.db, principal.user_id)?;
+
+    let mut out = Vec::with_capacity(goals.len());
+    for g in &goals {
+        let current_ms = goal_current_ms(&rows, &rules, g);
+        let pct = if g.target_ms > 0 { (current_ms as f64 / g.target_ms as f64) * 100.0 } else { 0.0 };
+        let hit = if g.direction == "more" { current_ms >= g.target_ms } else { current_ms <= g.target_ms };
+        out.push(json!({
+            "goal": goal_to_json(g),
+            "current_ms": current_ms,
+            "pct": (pct * 10.0).round() / 10.0,
+            "hit": hit,
+        }));
+    }
+
+    Ok(Json(json!({ "start_ms": start, "end_ms": end, "progress": out })))
+}
+
+/// Current ms for one goal over the fetched (already clipped) rows.
+fn goal_current_ms(rows: &[crate::db::EventRow], rules: &[CategoryRule], g: &crate::db::GoalRow) -> i64 {
+    let mut total = 0i64;
+    for row in rows {
+        let dur = row.endtime_ms - row.starttime_ms;
+        if dur <= 0 {
+            continue;
+        }
+        let is_idle = row.bucket_id == crate::BUCKET_AFK && row.data.get("status").and_then(Value::as_str) == Some("idle");
+        if is_idle {
+            continue; // goals track active time only
+        }
+        match g.target_kind.as_str() {
+            "total" => total += dur,
+            "category" => {
+                let ref_name = g.target_ref.as_deref().unwrap_or("");
+                // target_ref may be a category name (or numeric id).
+                let matched = categorize(rules, &row.data).is_some_and(|r| {
+                    r.name.eq_ignore_ascii_case(ref_name) || r.id.to_string() == ref_name
+                });
+                if matched {
+                    total += dur;
+                }
+            }
+            "app" => {
+                let app = row.data.get("app").and_then(Value::as_str).unwrap_or("");
+                if app.eq_ignore_ascii_case(g.target_ref.as_deref().unwrap_or("")) && row.bucket_id == crate::BUCKET_WINDOW {
+                    total += dur;
+                }
+            }
+            "site" => {
+                let site = row.data.get("site").and_then(Value::as_str).unwrap_or("");
+                let domain = row.data.get("domain").and_then(Value::as_str).unwrap_or("");
+                let want = g.target_ref.as_deref().unwrap_or("");
+                if row.bucket_id == crate::BUCKET_WEB && (site.eq_ignore_ascii_case(want) || domain.eq_ignore_ascii_case(want)) {
+                    total += dur;
+                }
+            }
+            _ => {}
+        }
+    }
+    total
+}
+
+// ---------------------------------------------------------------------------
+// Pause (§5.6 — honored by ingest §5.4)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Deserialize)]
+pub struct PauseIn {
+    pub paused: bool,
+    #[serde(default)]
+    pub until_ms: Option<i64>,
+}
+
+fn pause_state_json(paused: bool, until_ms: i64) -> Value {
+    json!({
+        "paused": paused,
+        "until_ms": if paused && until_ms > 0 { json!(until_ms) } else { Value::Null },
+    })
+}
+
+/// GET /api/v2/pause — effective pause state (expiry-aware).
+pub async fn get_pause(
+    State(state): State<AppState>,
+    Extension(principal): Extension<Principal>,
+) -> Result<Json<Value>, AppError> {
+    let settings = state.db.get_settings(principal.user_id)?;
+    let now = timeutil::now_ms();
+    Ok(Json(pause_state_json(settings.is_paused_at(now), settings.pause_until_ms)))
+}
+
+/// PUT /api/v2/pause — `{paused: bool, until_ms?}`. `until_ms` omitted/0 =
+/// paused indefinitely; a past timestamp is rejected.
+pub async fn put_pause(
+    State(state): State<AppState>,
+    Extension(principal): Extension<Principal>,
+    req: axum::extract::Request,
+) -> Result<Json<Value>, AppError> {
+    let body: PauseIn = read_json(req).await?;
+    let now = timeutil::now_ms();
+
+    let mut until = 0i64;
+    if body.paused {
+        until = body.until_ms.unwrap_or(0);
+        if until != 0 && until <= now {
+            return Err(AppError::bad_request("until_ms must be in the future (or omitted for an indefinite pause)"));
+        }
+    }
+
+    state.db
+        .upsert_settings(
+            principal.user_id,
+            vec![
+                ("paused".to_string(), body.paused.to_string()),
+                ("pause_until_ms".to_string(), until.to_string()),
+            ],
+            None,
+        )
+        .await
+        ?;
+
+    Ok(Json(pause_state_json(body.paused, until)))
+}
+
+// ---------------------------------------------------------------------------
+// Settings (§5.6)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Deserialize)]
+pub struct SettingsIn {
+    #[serde(default)]
+    pub retention_days: Option<i64>,
+    #[serde(default)]
+    pub idle_threshold_secs: Option<i64>,
+    #[serde(default)]
+    pub day_start_hour: Option<u32>,
+}
+
+fn settings_json(s: &crate::db::UserSettings) -> Value {
+    json!({
+        "retention_days": s.retention_days,
+        "idle_threshold_secs": s.idle_threshold_secs,
+        "day_start_hour": s.day_start_hour,
+    })
+}
+
+/// GET /api/v2/settings
+pub async fn get_settings(
+    State(state): State<AppState>,
+    Extension(principal): Extension<Principal>,
+) -> Result<Json<Value>, AppError> {
+    let s = state.db.get_settings(principal.user_id)?;
+    Ok(Json(settings_json(&s)))
+}
+
+/// PUT /api/v2/settings — partial update with range validation.
+pub async fn put_settings(
+    State(state): State<AppState>,
+    Extension(principal): Extension<Principal>,
+    req: axum::extract::Request,
+) -> Result<Json<Value>, AppError> {
+    let body: SettingsIn = read_json(req).await?;
+
+    if let Some(d) = body.retention_days {
+        if !(1..=3650).contains(&d) {
+            return Err(AppError::bad_request("retention_days must be between 1 and 3650"));
+        }
+    }
+    if let Some(s) = body.idle_threshold_secs {
+        if !(60..=600).contains(&s) {
+            return Err(AppError::bad_request("idle_threshold_secs must be between 60 and 600"));
+        }
+    }
+    if let Some(h) = body.day_start_hour {
+        if h > 23 {
+            return Err(AppError::bad_request("day_start_hour must be between 0 and 23"));
+        }
+    }
+
+    let mut pairs = Vec::new();
+    if let Some(s) = body.idle_threshold_secs {
+        pairs.push(("idle_threshold_secs".to_string(), s.to_string()));
+    }
+    if let Some(h) = body.day_start_hour {
+        pairs.push(("day_start_hour".to_string(), h.to_string()));
+    }
+
+    state.db.upsert_settings(principal.user_id, pairs, body.retention_days).await?;
+
+    let s = state.db.get_settings(principal.user_id)?;
+    Ok(Json(settings_json(&s)))
+}

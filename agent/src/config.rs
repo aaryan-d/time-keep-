@@ -1,0 +1,316 @@
+//! Agent configuration: `agent.toml` (gitignored) + CLI flag overrides, plus
+//! the small shared runtime state (paused / server-reachable flags).
+//!
+//! Precedence: CLI flag > agent.toml > built-in default. The config file is
+//! searched in the CWD, then next to the executable, then two levels up from
+//! it (so a binary at `agent/target/release/` finds `agent/agent.toml`).
+
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+pub const DEFAULT_SERVER_HOST: &str = "127.0.0.1";
+pub const DEFAULT_SERVER_PORT: u16 = 5600;
+pub const DEFAULT_LOCAL_PORT: u16 = 5600;
+pub const DEFAULT_IDLE_THRESHOLD_SECS: u64 = 180;
+pub const IDLE_THRESHOLD_MIN_SECS: u64 = 60;
+pub const IDLE_THRESHOLD_MAX_SECS: u64 = 600;
+
+/// Clamp helper shared by CLI parsing and config loading.
+pub fn clamp_idle_threshold(secs: u64) -> u64 {
+    secs.clamp(IDLE_THRESHOLD_MIN_SECS, IDLE_THRESHOLD_MAX_SECS)
+}
+
+// ---------------------------------------------------------------------------
+// agent.toml
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Default, serde::Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct FileConfig {
+    pub server_host: Option<String>,
+    pub server_port: Option<u16>,
+    pub api_key: Option<String>,
+    /// "auto" (default) or an explicit stable device id.
+    pub device_id: Option<String>,
+    pub local_port: Option<u16>,
+    pub idle_threshold_secs: Option<u64>,
+}
+
+/// Fully resolved configuration (CLI flags already applied).
+#[derive(Debug)]
+pub struct Config {
+    pub server_host: String,
+    pub server_port: u16,
+    pub api_key: String,
+    /// None = auto-generate + persist in agent.db.
+    pub device_id: Option<String>,
+    pub local_port: u16,
+    pub idle_threshold_secs: AtomicU64,
+}
+
+impl Clone for Config {
+    fn clone(&self) -> Self {
+        Self {
+            server_host: self.server_host.clone(),
+            server_port: self.server_port,
+            api_key: self.api_key.clone(),
+            device_id: self.device_id.clone(),
+            local_port: self.local_port,
+            idle_threshold_secs: AtomicU64::new(self.idle_threshold_secs.load(Ordering::Relaxed)),
+        }
+    }
+}
+
+impl Config {
+    pub fn idle_threshold_secs(&self) -> u64 {
+        self.idle_threshold_secs.load(Ordering::Relaxed)
+    }
+
+    /// Base URL of the main server (no trailing slash).
+    pub fn server_base(&self) -> String {
+        format!("http://{}:{}", self.server_host, self.server_port)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// CLI arguments
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Default)]
+pub struct Args {
+    pub server_host: Option<String>,
+    pub server_port: Option<u16>,
+    pub api_key: Option<String>,
+    pub local_port: Option<u16>,
+    pub data_dir: Option<PathBuf>,
+    pub idle_threshold: Option<u64>,
+}
+
+pub fn usage() -> &'static str {
+    "activity-timer-agent [options]\n\
+     --server-host <host>       main server host (default 127.0.0.1)\n\
+     --server-port <port>       main server port (default 5600)\n\
+     --api-key <key>            per-user API key from the server UI\n\
+     --local-port <port>        local agent HTTP port (default 5600)\n\
+     --data-dir <dir>           SQLite data directory (default <config dir>/db → agent.db)\n\
+     --idle-threshold <secs>    idle threshold in seconds, 60-600 (default 180)\n\
+     -h, --help                 show this help\n\
+     \n\
+     Config file: agent.toml is searched in the CWD, next to the executable,\n\
+     and two levels up from it. CLI flags override file values."
+}
+
+pub fn parse_args() -> Result<Args, String> {
+    let mut args = Args::default();
+    let raw: Vec<String> = std::env::args().skip(1).collect();
+    let mut i = 0;
+    while i < raw.len() {
+        match raw[i].as_str() {
+            "--server-host" => args.server_host = Some(next_value(&raw, &mut i, "--server-host")?),
+            "--server-port" => {
+                let v = next_value(&raw, &mut i, "--server-port")?;
+                args.server_port = Some(v.parse::<u16>().map_err(|_| format!("--server-port must be a number, got '{v}'"))?);
+            }
+            "--api-key" => args.api_key = Some(next_value(&raw, &mut i, "--api-key")?),
+            "--local-port" => {
+                let v = next_value(&raw, &mut i, "--local-port")?;
+                args.local_port = Some(v.parse::<u16>().map_err(|_| format!("--local-port must be a number, got '{v}'"))?);
+            }
+            "--data-dir" => args.data_dir = Some(PathBuf::from(next_value(&raw, &mut i, "--data-dir")?)),
+            "--idle-threshold" => {
+                let v = next_value(&raw, &mut i, "--idle-threshold")?;
+                args.idle_threshold = Some(v.parse::<u64>().map_err(|_| format!("--idle-threshold must be a number, got '{v}'"))?);
+            }
+            "-h" | "--help" => {
+                println!("{}", usage());
+                std::process::exit(0);
+            }
+            other => return Err(format!("unknown argument '{other}'\n\n{}", usage())),
+        }
+        i += 1;
+    }
+    Ok(args)
+}
+
+fn next_value(raw: &[String], i: &mut usize, flag: &str) -> Result<String, String> {
+    if *i + 1 >= raw.len() {
+        return Err(format!("{flag} requires a value"));
+    }
+    *i += 1;
+    Ok(raw[*i].clone())
+}
+
+// ---------------------------------------------------------------------------
+// Config file discovery + resolution
+// ---------------------------------------------------------------------------
+
+/// Locate agent.toml: CWD → exe dir → exe dir two levels up (dev layout
+/// `agent/target/release/` finds `agent/agent.toml`). Returns (path, dir).
+pub fn find_config_file() -> Option<(PathBuf, PathBuf)> {
+    let exe_dir = std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.to_path_buf()));
+    let mut candidates: Vec<PathBuf> = vec![PathBuf::from("agent.toml")];
+    if let Some(dir) = &exe_dir {
+        candidates.push(dir.join("agent.toml"));
+        if let Some(up2) = dir.parent().and_then(Path::parent) {
+            candidates.push(up2.join("agent.toml"));
+        }
+    }
+    for path in candidates {
+        if path.is_file() {
+            let dir = path.parent().unwrap_or(Path::new(".")).to_path_buf();
+            return Some((path, dir));
+        }
+    }
+    None
+}
+
+pub fn load_file_config(path: &Path) -> Result<FileConfig, String> {
+    let text = std::fs::read_to_string(path).map_err(|e| format!("read {}: {e}", path.display()))?;
+    toml::from_str(&text).map_err(|e| format!("parse {}: {e}", path.display()))
+}
+
+/// Resolve the effective config: file values, then CLI overrides, then defaults.
+pub fn resolve(args: &Args) -> (Config, Option<PathBuf>) {
+    let found = find_config_file();
+    let file = match &found {
+        Some((path, _)) => match load_file_config(path) {
+            Ok(f) => f,
+            Err(e) => {
+                eprintln!("[config] {e} — falling back to defaults/CLI");
+                FileConfig::default()
+            }
+        },
+        None => FileConfig::default(),
+    };
+
+    // Resolve the device id BEFORE moving any `file` fields into the config.
+    let device_id = resolve_device_id(&file);
+    let cfg = Config {
+        server_host: args
+            .server_host
+            .clone()
+            .or(file.server_host)
+            .unwrap_or_else(|| DEFAULT_SERVER_HOST.to_string()),
+        server_port: args.server_port.or(file.server_port).unwrap_or(DEFAULT_SERVER_PORT),
+        api_key: args.api_key.clone().or(file.api_key).unwrap_or_default(),
+        device_id,
+        local_port: args.local_port.or(file.local_port).unwrap_or(DEFAULT_LOCAL_PORT),
+        idle_threshold_secs: AtomicU64::new(clamp_idle_threshold(
+            args.idle_threshold.or(file.idle_threshold_secs).unwrap_or(DEFAULT_IDLE_THRESHOLD_SECS),
+        )),
+    };
+    let config_dir = found.map(|(_, dir)| dir);
+    (cfg, config_dir)
+}
+
+fn resolve_device_id(file: &FileConfig) -> Option<String> {
+    // CLI has no device-id flag per the plan; file value decides. "auto" or
+    // absent → None (generate + persist in agent.db).
+    let raw = file.device_id.as_deref().map(str::trim);
+    match raw {
+        None | Some("") | Some("auto") => None,
+        Some(id) => Some(id.to_string()),
+    }
+}
+
+/// Default data directory: `<config dir>/db` when a config file was found,
+/// else `<exe dir>/db`. The `--data-dir` flag overrides (applied by caller).
+pub fn default_data_dir(config_dir: Option<&Path>) -> PathBuf {
+    if let Some(dir) = config_dir {
+        return dir.join("db");
+    }
+    std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.join("db")))
+        .unwrap_or_else(|| PathBuf::from("db"))
+}
+
+// ---------------------------------------------------------------------------
+// Runtime flags (shared with handlers + background loops)
+// ---------------------------------------------------------------------------
+
+/// Mutable runtime state read by HTTP handlers and written by the pause poller
+/// and the relay. Atomics so reads never lock.
+#[derive(Debug, Default)]
+pub struct RuntimeFlags {
+    paused: AtomicBool,
+    server_reachable: AtomicBool,
+}
+
+impl RuntimeFlags {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn paused(&self) -> bool {
+        self.paused.load(Ordering::Relaxed)
+    }
+
+    pub fn set_paused(&self, paused: bool) {
+        self.paused.store(paused, Ordering::Relaxed);
+    }
+
+    pub fn server_reachable(&self) -> bool {
+        self.server_reachable.load(Ordering::Relaxed)
+    }
+
+    pub fn set_server_reachable(&self, reachable: bool) {
+        self.server_reachable.store(reachable, Ordering::Relaxed);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clamp_works() {
+        assert_eq!(clamp_idle_threshold(10), 60);
+        assert_eq!(clamp_idle_threshold(180), 180);
+        assert_eq!(clamp_idle_threshold(5000), 600);
+    }
+
+    #[test]
+    fn file_config_parses_all_fields() {
+        let text = r#"
+            server_host = "my.server.example"
+            server_port = 5700
+            api_key = "atk_abc"
+            device_id = "auto"
+            local_port = 5601
+            idle_threshold_secs = 120
+        "#;
+        let f: FileConfig = toml::from_str(text).unwrap();
+        assert_eq!(f.server_host.as_deref(), Some("my.server.example"));
+        assert_eq!(f.server_port, Some(5700));
+        assert_eq!(f.api_key.as_deref(), Some("atk_abc"));
+        assert_eq!(f.device_id.as_deref(), Some("auto"));
+        assert_eq!(f.local_port, Some(5601));
+        assert_eq!(f.idle_threshold_secs, Some(120));
+    }
+
+    #[test]
+    fn unknown_field_is_rejected() {
+        let f: Result<FileConfig, _> = toml::from_str("bogus_key = 1");
+        assert!(f.is_err());
+    }
+
+    #[test]
+    fn runtime_flags_roundtrip() {
+        let rt = RuntimeFlags::new();
+        assert!(!rt.paused());
+        assert!(!rt.server_reachable());
+        rt.set_paused(true);
+        rt.set_server_reachable(true);
+        assert!(rt.paused());
+        assert!(rt.server_reachable());
+    }
+
+    #[test]
+    fn device_id_auto_variants_map_to_none() {
+        let file = FileConfig { device_id: Some("auto".into()), ..Default::default() };
+        assert!(resolve_device_id(&file).is_none());
+        let explicit = FileConfig { device_id: Some("  my-dev  ".into()), ..Default::default() };
+        assert_eq!(resolve_device_id(&explicit).as_deref(), Some("my-dev"));
+    }
+}

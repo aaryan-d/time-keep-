@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>Activity Timer</title>
+  <link rel="stylesheet" href="popup.css" />
+</head>
+<body>
+  <header>
+    <span id="status-dot" class="dot offline" title="Agent status"></span>
+    <h1>Activity Timer</h1>
+    <button id="refresh" type="button" title="Refresh">&#8635;</button>
+  </header>
+
+  <section class="card">
+    <div class="label">Current</div>
+    <div id="current-name" class="current-name">&mdash;</div>
+    <div id="current-title" class="current-title muted"></div>
+    <div id="current-duration" class="duration"></div>
+  </section>
+
+  <section class="card">
+    <div class="label">Today</div>
+    <div id="today-total" class="muted">Loading&hellip;</div>
+    <div id="today-bars"></div>
+  </section>
+
+  <p id="offline-note" class="offline-note hidden">Agent offline &mdash; start activity-timer-agent (127.0.0.1:5600) to see data.</p>
+
+  <script src="popup.js"></script>
+</body>
+</html>

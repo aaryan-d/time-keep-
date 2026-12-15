@@ -1,0 +1,27 @@
+/target/
+/data/
+
+# Agent runtime artifacts (plan §11)
+/agent/target/
+/agent/db/
+agent.db
+*.db
+*.db-wal
+*.db-shm
+*.log
+
+# Agent config holds the API key — ship agent.example.toml instead.
+agent.toml
+
+# Server runtime artifacts
+/server/target/
+/server/data/
+
+# Cloned reference repos (nested .git) — do not commit
+/research/activitywatch/
+/research/aw-webui/
+/research/aw-watcher-web/
+
+# OS / editor noise
+Thumbs.db
+Desktop.ini

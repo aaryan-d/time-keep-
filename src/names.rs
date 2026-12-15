@@ -1,0 +1,209 @@
+//! Friendly-name mapping: exe basename → app name, domain → site brand.
+//! Both maps are case-insensitive (keys stored lowercase).
+
+use std::collections::HashMap;
+use std::sync::OnceLock;
+
+fn exe_map() -> &'static HashMap<&'static str, &'static str> {
+    static MAP: OnceLock<HashMap<&'static str, &'static str>> = OnceLock::new();
+    MAP.get_or_init(|| {
+        HashMap::from([
+            ("chrome.exe", "Chrome"),
+            ("msedge.exe", "Microsoft Edge"),
+            ("firefox.exe", "Firefox"),
+            ("librewolf.exe", "Librewolf"),
+            ("opera.exe", "Opera"),
+            ("brave.exe", "Brave"),
+            ("explorer.exe", "Explorer"),
+            ("code.exe", "Visual Studio Code"),
+            ("windowsterminal.exe", "Windows Terminal"),
+            ("wt.exe", "Windows Terminal"),
+            ("powershell.exe", "PowerShell"),
+            ("pwsh.exe", "PowerShell"),
+            ("cmd.exe", "Command Prompt"),
+            ("photoshop.exe", "Adobe Photoshop"),
+            ("winword.exe", "Word"),
+            ("excel.exe", "Excel"),
+            ("powerpnt.exe", "PowerPoint"),
+            ("outlook.exe", "Outlook"),
+            ("notepad.exe", "Notepad"),
+            ("spotify.exe", "Spotify"),
+            ("discord.exe", "Discord"),
+            ("slack.exe", "Slack"),
+            ("steam.exe", "Steam"),
+            ("obs64.exe", "OBS"),
+            ("obs32.exe", "OBS"),
+            ("blender.exe", "Blender"),
+            ("idea64.exe", "IntelliJ IDEA"),
+            ("pycharm64.exe", "PyCharm"),
+            ("devenv.exe", "Visual Studio"),
+            ("acrord32.exe", "Adobe Acrobat"),
+            ("chromeproxy.exe", "Chrome"),
+        ])
+    })
+}
+
+fn domain_map() -> &'static HashMap<&'static str, &'static str> {
+    static MAP: OnceLock<HashMap<&'static str, &'static str>> = OnceLock::new();
+    MAP.get_or_init(|| {
+        HashMap::from([
+            ("github.com", "GitHub"),
+            ("gitlab.com", "GitLab"),
+            ("youtube.com", "YouTube"),
+            ("google.com", "Google"),
+            ("wikipedia.org", "Wikipedia"),
+            ("reddit.com", "Reddit"),
+            ("stackoverflow.com", "Stack Overflow"),
+            ("stackexchange.com", "Stack Exchange"),
+            ("x.com", "X"),
+            ("twitter.com", "X"),
+            ("linkedin.com", "LinkedIn"),
+            ("amazon.com", "Amazon"),
+            ("netflix.com", "Netflix"),
+            ("facebook.com", "Facebook"),
+            ("instagram.com", "Instagram"),
+            ("chatgpt.com", "ChatGPT"),
+            ("claude.ai", "Claude"),
+            ("npmjs.com", "npm"),
+            ("crates.io", "crates.io"),
+            ("docs.rs", "docs.rs"),
+            ("microsoft.com", "Microsoft"),
+            ("localhost", "Localhost"),
+        ])
+    })
+}
+
+/// Friendly app name for an exe path or basename. Falls back to the basename
+/// without its extension (e.g. `C:\Tools\Foo Bar\foo-bar.exe` → `Foo Bar`).
+pub fn app_from_exe(exe: &str) -> String {
+    let base = exe_rsplit_basename(exe).to_ascii_lowercase();
+    if let Some(name) = exe_map().get(base.as_str()) {
+        return (*name).to_string();
+    }
+    // Strip the extension for the fallback label.
+    match base.rfind('.') {
+        Some(dot) if dot > 0 => title_case_fallback(&base[..dot]),
+        _ => title_case_fallback(&base),
+    }
+}
+
+/// Site brand name for a domain (e.g. `github.com` → `GitHub`). Falls back to
+/// the first domain label with its first letter capitalized.
+pub fn site_from_domain(domain: &str) -> String {
+    let d = domain.trim().to_ascii_lowercase();
+    if let Some(site) = domain_map().get(d.as_str()) {
+        return (*site).to_string();
+    }
+    let first_label = d.split('.').next().unwrap_or("");
+    title_case_fallback(first_label)
+}
+
+/// Extract a lowercase host from a URL: strips scheme, userinfo, port and a
+/// leading `www.`. Returns None when nothing usable is found.
+pub fn domain_from_url(url: &str) -> Option<String> {
+    let url = url.trim();
+    if url.is_empty() {
+        return None;
+    }
+    // Skip the scheme if present.
+    let rest = match url.find("://") {
+        Some(i) => &url[i + 3..],
+        None => url,
+    };
+    // Cut at the first path/query/fragment delimiter.
+    let host_port = rest
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or("")
+        .trim();
+    if host_port.is_empty() {
+        return None;
+    }
+    // Strip userinfo (last '@' before any port).
+    let after_at = match host_port.rfind('@') {
+        Some(i) => &host_port[i + 1..],
+        None => host_port,
+    };
+    // Strip the port (only when what follows is all digits).
+    let host = match after_at.find(':') {
+        Some(i) if after_at[i + 1..].chars().all(|c| c.is_ascii_digit()) && !after_at[i + 1..].is_empty() => {
+            &after_at[..i]
+        }
+        _ => after_at,
+    };
+    let host = host.to_ascii_lowercase();
+    let host = host.strip_prefix("www.").unwrap_or(&host).to_string();
+    if host.is_empty() || !host.contains('.') {
+        // Keep bare hosts like `localhost` usable.
+        if host == "localhost" {
+            return Some(host);
+        }
+        return None;
+    }
+    Some(host)
+}
+
+fn exe_rsplit_basename(path: &str) -> &str {
+    path.rsplit(['\\', '/']).next().unwrap_or(path)
+}
+
+/// Capitalize the first character, leave the rest as-is (`foo bar` → `Foo bar`).
+fn title_case_fallback(s: &str) -> String {
+    let mut chars = s.chars();
+    match chars.next() {
+        Some(c) => c.to_uppercase().collect::<String>() + chars.as_str(),
+        None => String::new(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn exe_map_hits_are_case_insensitive() {
+        assert_eq!(app_from_exe("chrome.exe"), "Chrome");
+        assert_eq!(app_from_exe("CHROME.EXE"), "Chrome");
+        assert_eq!(app_from_exe(r"C:\Program Files\Google\Chrome\Application\chrome.exe"), "Chrome");
+        assert_eq!(app_from_exe("Code.exe"), "Visual Studio Code");
+        assert_eq!(app_from_exe("winword.exe"), "Word");
+        assert_eq!(app_from_exe("obs64.exe"), "OBS");
+    }
+
+    #[test]
+    fn exe_map_fallback_strips_extension() {
+        assert_eq!(app_from_exe("foobar.exe"), "Foobar");
+        assert_eq!(app_from_exe(r"C:\Games\Some Game\somegame.exe"), "Somegame");
+        assert_eq!(app_from_exe("noext"), "Noext");
+    }
+
+    #[test]
+    fn domain_map_hits() {
+        assert_eq!(site_from_domain("github.com"), "GitHub");
+        assert_eq!(site_from_domain("GITHUB.COM"), "GitHub");
+        assert_eq!(site_from_domain("x.com"), "X");
+        assert_eq!(site_from_domain("twitter.com"), "X");
+        assert_eq!(site_from_domain("stackoverflow.com"), "Stack Overflow");
+    }
+
+    #[test]
+    fn domain_fallback_capitalizes_first_label() {
+        assert_eq!(site_from_domain("someblog.io"), "Someblog");
+        assert_eq!(site_from_domain("abc.def.ghi"), "Abc");
+    }
+
+    #[test]
+    fn url_host_extraction() {
+        assert_eq!(domain_from_url("https://github.com/org/repo").as_deref(), Some("github.com"));
+        assert_eq!(domain_from_url("http://WWW.Example.COM:8080/path?q=1").as_deref(), Some("example.com"));
+        assert_eq!(domain_from_url("https://user@sub.domain.co.uk/x").as_deref(), Some("sub.domain.co.uk"));
+        assert_eq!(domain_from_url("not a url at all").is_none(), true);
+        assert_eq!(domain_from_url("").is_none(), true);
+    }
+
+    #[test]
+    fn enrichment_pairing() {
+        let domain = domain_from_url("https://reddit.com/r/rust").unwrap();
+        assert_eq!(site_from_domain(&domain), "Reddit");
+    }
+}

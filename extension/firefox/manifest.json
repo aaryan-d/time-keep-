@@ -1,0 +1,21 @@
+{
+  "manifest_version": 3,
+  "name": "Time Usage Tracker",
+  "version": "0.1.0",
+  "description": "Tracks website activity and feeds it to the local Time Usage Tracker server (127.0.0.1:5600).",
+  "background": {
+    "scripts": ["background.js"]
+  },
+  "permissions": ["tabs", "alarms", "storage"],
+  "host_permissions": ["http://localhost:5600/*", "http://127.0.0.1:5600/*"],
+  "action": {
+    "default_title": "Time Usage Tracker",
+    "default_popup": "popup.html"
+  },
+  "browser_specific_settings": {
+    "gecko": {
+      "id": "time-usage-tracker@local.dev",
+      "strict_min_version": "115.0"
+    }
+  }
+}

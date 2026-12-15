@@ -1,0 +1,29 @@
+# Activity Timer — local agent configuration (TEMPLATE)
+#
+# Copy this file to `agent/agent.toml` and fill in the values. The real
+# agent.toml is GITIGNORED because it contains your API key.
+#
+# Every field below is optional — CLI flags override file values, and anything
+# left unset falls back to the built-in default shown in each comment.
+# Search order: CWD → next to the executable → two levels up from it (so a
+# binary at agent/target/release/ finds agent/agent.toml).
+
+# Main server host the agent relays events to.            (default 127.0.0.1)
+# server_host = "my.server.example"
+
+# Main server port.                                        (default 5600)
+# server_port = 5600
+
+# Per-user API key from the server UI (Settings → API keys). Required for
+# relay + pause polling; without it the agent only caches locally.
+# api_key = "atk_..."
+
+# Device identity sent on ingest. "auto" generates + persists a stable id in
+# agent.db; or set an explicit string.                     (default "auto")
+# device_id = "auto"
+
+# Local HTTP port the agent serves extensions on (loopback only). (default 5600)
+# local_port = 5600
+
+# Idle threshold in seconds (60-600).                       (default 180)
+# idle_threshold_secs = 180

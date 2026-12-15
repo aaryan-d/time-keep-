@@ -1,0 +1,875 @@
+//! Local SQLite cache (`agent.db`): WAL mode, batched writes on a dedicated
+//! writer thread, separate reader connection so queries never block ingests.
+//!
+//! Three tables:
+//! - `events`         — recent-activity ring (7 days) backing `/current` and
+//!                     `/summary` instantly, WITHOUT any server round-trip.
+//! - `forward_queue`  — every recorded event also lands here until the relay
+//!                     successfully POSTs it to the main server (offline-safe).
+//! - `meta`           — key/value state (persisted auto-generated device_id).
+//!
+//! Heartbeat merge (pinned v1 semantics, plan §13): on ingest, if the bucket's
+//! last event has the same `timestamp_ms` AND the exact same `data` JSON string
+//! → extend it (`duration_ms = max(existing, incoming)`) and count as merged;
+//! otherwise insert a new row. Cache writes and queue appends happen in ONE
+//! transaction per flush, so nothing is ever cached-but-not-queued (or vice
+//! versa).
+
+use std::fs;
+use std::path::Path;
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::Arc;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+use rusqlite::{params, Connection, OptionalExtension};
+use serde_json::Value;
+use tokio::sync::oneshot;
+
+/// Flush cadence for the write buffer. Kept short (2 s) because extension
+/// ingests await exact counts; volume is low (~1-2 rows/s from watchers).
+const FLUSH_INTERVAL: Duration = Duration::from_secs(2);
+/// Flush as soon as this many rows are buffered.
+const FLUSH_ROW_LIMIT: usize = 100;
+
+/// A raw event as accepted from watchers / extensions (before enrichment).
+#[derive(Debug, Clone)]
+pub struct RawEvent {
+    pub timestamp_ms: i64,
+    pub duration_ms: i64,
+    /// Serialized JSON object — stored verbatim; merge compares this string.
+    pub data: String,
+}
+
+/// An event as read back from the cache (data parsed).
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct EventRow {
+    pub id: i64,
+    pub bucket_id: String,
+    pub timestamp_ms: i64,
+    pub duration_ms: i64,
+    pub data: Value,
+}
+
+/// A row of the offline forward queue (data kept as the raw JSON string).
+#[derive(Debug, Clone)]
+pub struct QueuedEvent {
+    pub id: i64,
+    pub bucket: String,
+    pub timestamp_ms: i64,
+    pub duration_ms: i64,
+    pub data: String,
+}
+
+/// Messages sent to the writer thread. Ops that carry a reply channel let the
+/// caller get exact counts (or an error) once its work is committed; watcher
+/// emits pass `None` and are fire-and-forget.
+enum WriteOp {
+    /// Cache-merge into `events` AND append raw rows to `forward_queue`.
+    Record {
+        bucket_id: String,
+        events: Vec<RawEvent>,
+        reply: Option<oneshot::Sender<Result<(usize, usize), String>>>,
+    },
+    QueueDelete {
+        ids: Vec<i64>,
+        reply: oneshot::Sender<Result<usize, String>>,
+    },
+    /// Retention purge of the events ring (cache only; queue is never purged).
+    Purge {
+        before_ms: i64,
+        reply: Option<oneshot::Sender<Result<usize, String>>>,
+    },
+    SetMeta {
+        key: String,
+        value: String,
+        reply: Option<oneshot::Sender<Result<(), String>>>,
+    },
+    /// Awaited no-op that forces the writer to commit all buffered ops. The
+    /// relay calls it before peeking the queue so a flush sees every committed
+    /// row (no residue left behind between cycles).
+    Sync {
+        reply: oneshot::Sender<Result<(), String>>,
+    },
+}
+
+/// Prepared statements owned by the writer thread (prepared once, reused).
+struct WriteStmts<'c> {
+    event_insert: rusqlite::Statement<'c>,
+    last_event: rusqlite::Statement<'c>,
+    event_extend: rusqlite::Statement<'c>,
+    queue_insert: rusqlite::Statement<'c>,
+    queue_delete: rusqlite::Statement<'c>,
+    purge_events: rusqlite::Statement<'c>,
+    meta_upsert: rusqlite::Statement<'c>,
+}
+
+/// Handle shared across the app: reader connection + writer channel.
+#[derive(Clone)]
+pub struct Db {
+    reader: Arc<Mutex<Connection>>,
+    writer_tx: Sender<WriteOp>,
+}
+
+impl Db {
+    /// Open (or create) the DB at `path`, run pragmas + schema, and spawn the
+    /// writer thread. The returned tuple keeps the join handle so callers can
+    /// shut the writer down cleanly on exit.
+    pub fn open(path: &Path) -> Result<(Db, std::thread::JoinHandle<()>), String> {
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent).map_err(|e| format!("create data dir: {e}"))?;
+            }
+        }
+
+        // Reader connection (queries only).
+        let reader = Connection::open(path).map_err(|e| e.to_string())?;
+        apply_pragmas(&reader).map_err(|e| e.to_string())?;
+        init_schema(&reader).map_err(|e| e.to_string())?;
+
+        // Writer connection on its own thread.
+        let writer_path = path.to_path_buf();
+        let (tx, rx) = mpsc::channel::<WriteOp>();
+        let handle = std::thread::Builder::new()
+            .name("agent-db-writer".into())
+            .spawn(move || match open_writer(&writer_path) {
+                Ok(conn) => writer_loop(conn, rx),
+                Err(e) => eprintln!("[db] writer thread failed to open DB: {e}"),
+            })
+            .map_err(|e| format!("spawn writer thread: {e}"))?;
+
+        Ok((Db { reader: Arc::new(Mutex::new(reader)), writer_tx: tx }, handle))
+    }
+
+    // ------------------------------------------------------------------
+    // Write path (through the writer thread)
+    // ------------------------------------------------------------------
+
+    /// Cache-merge + queue a batch of events into `bucket_id`. Returns
+    /// (inserted, merged). Awaits the flush, so counts are exact.
+    pub async fn record(&self, bucket_id: &str, events: Vec<RawEvent>) -> Result<(usize, usize), String> {
+        if events.is_empty() {
+            return Ok((0, 0));
+        }
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.writer_tx
+            .send(WriteOp::Record { bucket_id: bucket_id.to_string(), events, reply: Some(reply_tx) })
+            .map_err(|_| "writer thread is gone".to_string())?;
+        reply_rx.await.map_err(|_| "writer thread dropped the reply".to_string())?
+    }
+
+    /// Fire-and-forget record for watchers: ordering is preserved by the
+    /// single writer channel; no reply is awaited (counts aren't needed).
+    pub fn record_fire_forget(&self, bucket_id: &str, event: RawEvent) -> bool {
+        self.writer_tx
+            .send(WriteOp::Record {
+                bucket_id: bucket_id.to_string(),
+                events: vec![event],
+                reply: None,
+            })
+            .is_ok()
+    }
+
+    /// Delete forwarded queue rows by id (after a successful relay POST).
+    pub async fn queue_delete(&self, ids: Vec<i64>) -> Result<usize, String> {
+        if ids.is_empty() {
+            return Ok(0);
+        }
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.writer_tx
+            .send(WriteOp::QueueDelete { ids, reply: reply_tx })
+            .map_err(|_| "writer thread is gone".to_string())?;
+        reply_rx.await.map_err(|_| "writer thread dropped the reply".to_string())?
+    }
+
+    /// Retention purge of the events ring (cache only). Fire-and-forget.
+    pub fn purge_fire_forget(&self, before_ms: i64) -> bool {
+        self.writer_tx.send(WriteOp::Purge { before_ms, reply: None }).is_ok()
+    }
+
+    /// Retention purge that awaits the flush; returns the deleted count.
+    pub async fn purge(&self, before_ms: i64) -> Result<usize, String> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.writer_tx
+            .send(WriteOp::Purge { before_ms, reply: Some(reply_tx) })
+            .map_err(|_| "writer thread is gone".to_string())?;
+        reply_rx.await.map_err(|_| "writer thread dropped the reply".to_string())?
+    }
+
+    /// Persist one meta value (used for the auto-generated device_id).
+    pub async fn set_meta(&self, key: &str, value: &str) -> Result<(), String> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.writer_tx
+            .send(WriteOp::SetMeta { key: key.to_string(), value: value.to_string(), reply: Some(reply_tx) })
+            .map_err(|_| "writer thread is gone".to_string())?;
+        reply_rx.await.map_err(|_| "writer thread dropped the reply".to_string())?
+    }
+
+    /// Force the writer thread to commit all buffered ops and await the commit.
+    /// Used by the relay before peeking the queue so every flush drains fully.
+    pub async fn sync(&self) -> Result<(), String> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.writer_tx
+            .send(WriteOp::Sync { reply: reply_tx })
+            .map_err(|_| "writer thread is gone".to_string())?;
+        reply_rx.await.map_err(|_| "writer thread dropped the reply".to_string())?
+    }
+
+    // ------------------------------------------------------------------
+    // Read path (separate connection — never blocks writes)
+    // ------------------------------------------------------------------
+
+    fn with_reader<F, T>(&self, f: F) -> Result<T, String>
+    where
+        F: FnOnce(&Connection) -> rusqlite::Result<T>,
+    {
+        let conn = self.reader.lock().map_err(|_| "reader connection poisoned".to_string())?;
+        f(&conn).map_err(|e| e.to_string())
+    }
+
+    /// Number of events waiting in the offline forward queue.
+    pub fn queue_count(&self) -> i64 {
+        self.with_reader(|conn| {
+            let mut stmt = conn.prepare("SELECT COUNT(*) FROM forward_queue")?;
+            stmt.query_row([], |r| r.get::<_, i64>(0))
+        })
+        .unwrap_or(0)
+    }
+
+    /// Oldest N queue rows (peek — rows stay until `queue_delete` confirms a
+    /// successful relay POST).
+    pub fn peek_queue(&self, limit: i64) -> Result<Vec<QueuedEvent>, String> {
+        self.with_reader(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT id, bucket, timestamp_ms, duration_ms, data FROM forward_queue \
+                 ORDER BY id ASC LIMIT ?1",
+            )?;
+            let rows = stmt
+                .query_map(params![limit], |r| {
+                    Ok(QueuedEvent {
+                        id: r.get::<_, i64>(0)?,
+                        bucket: r.get::<_, String>(1)?,
+                        timestamp_ms: r.get::<_, i64>(2)?,
+                        duration_ms: r.get::<_, i64>(3)?,
+                        data: r.get::<_, String>(4)?,
+                    })
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(rows)
+        })
+    }
+
+    pub fn get_meta(&self, key: &str) -> Result<Option<String>, String> {
+        self.with_reader(|conn| {
+            let mut stmt = conn.prepare("SELECT value FROM meta WHERE key = ?1")?;
+            stmt.query_row(params![key], |r| r.get::<_, String>(0)).optional()
+        })
+    }
+
+    /// Latest event of a bucket (by timestamp, then id).
+    pub fn last_event(&self, bucket_id: &str) -> Result<Option<EventRow>, String> {
+        self.with_reader(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT id, bucket_id, timestamp_ms, duration_ms, data FROM events \
+                 WHERE bucket_id = ?1 ORDER BY timestamp_ms DESC, id DESC LIMIT 1",
+            )?;
+            stmt.query_row(params![bucket_id], |r| Ok(row_to_event(r)?)).optional()
+        })
+    }
+
+    /// All cached events overlapping [start_ms, end_ms] across every bucket.
+    pub fn all_events_in_range(&self, start_ms: i64, end_ms: i64) -> Result<Vec<EventRow>, String> {
+        self.with_reader(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT id, bucket_id, timestamp_ms, duration_ms, data FROM events \
+                 WHERE timestamp_ms <= ?1 AND timestamp_ms + duration_ms >= ?2 \
+                 ORDER BY timestamp_ms ASC, id ASC",
+            )?;
+            let rows = stmt
+                .query_map(params![end_ms, start_ms], |r| Ok(row_to_event(r)?))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(rows)
+        })
+    }
+}
+
+fn row_to_event(r: &rusqlite::Row) -> rusqlite::Result<EventRow> {
+    let data_str: String = r.get(4)?;
+    let data: Value = serde_json::from_str(&data_str).unwrap_or(Value::Null);
+    Ok(EventRow {
+        id: r.get(0)?,
+        bucket_id: r.get(1)?,
+        timestamp_ms: r.get(2)?,
+        duration_ms: r.get(3)?,
+        data,
+    })
+}
+
+fn apply_pragmas(conn: &Connection) -> rusqlite::Result<()> {
+    conn.execute_batch(
+        "PRAGMA journal_mode = WAL; \
+         PRAGMA synchronous = NORMAL; \
+         PRAGMA cache_size = -4000;", // ~4 MB page cache, modest footprint
+    )?;
+    Ok(())
+}
+
+fn init_schema(conn: &Connection) -> rusqlite::Result<()> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS events ( \
+             id INTEGER PRIMARY KEY AUTOINCREMENT, \
+             bucket_id TEXT NOT NULL, \
+             timestamp_ms INTEGER NOT NULL, \
+             duration_ms INTEGER NOT NULL, \
+             data TEXT NOT NULL \
+         ); \
+         CREATE INDEX IF NOT EXISTS idx_events_bucket_ts ON events(bucket_id, timestamp_ms); \
+         CREATE TABLE IF NOT EXISTS forward_queue ( \
+             id INTEGER PRIMARY KEY AUTOINCREMENT, \
+             bucket TEXT NOT NULL, \
+             timestamp_ms INTEGER NOT NULL, \
+             duration_ms INTEGER NOT NULL, \
+             data TEXT NOT NULL, \
+             created_ms INTEGER NOT NULL \
+         ); \
+         CREATE TABLE IF NOT EXISTS meta ( \
+             key TEXT PRIMARY KEY, \
+             value TEXT NOT NULL \
+         );",
+    )?;
+    Ok(())
+}
+
+fn open_writer(path: &Path) -> rusqlite::Result<Connection> {
+    let conn = Connection::open(path)?;
+    apply_pragmas(&conn)?;
+    init_schema(&conn)?;
+    conn.busy_timeout(Duration::from_secs(10))?;
+    Ok(conn)
+}
+
+/// Writer thread main loop: buffer ops, flush in one transaction every ~2 s or
+/// at 100 buffered rows.
+fn writer_loop(conn: Connection, rx: Receiver<WriteOp>) {
+    let mut stmts = match prepare_writer_stmts(&conn) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("[db] failed to prepare writer statements: {e}");
+            return;
+        }
+    };
+
+    loop {
+        let mut batch: Vec<WriteOp> = Vec::new();
+        let mut rows = 0usize;
+        let started = Instant::now();
+        let mut disconnected = false;
+
+        // Collect ops until the row limit or the flush interval elapses. Ops
+        // that await a reply force an immediate flush so callers (extension
+        // ingest, queue deletes) never wait for the batch window; watcher
+        // fire-and-forget ops keep batching over the interval / row limit.
+        while rows < FLUSH_ROW_LIMIT && started.elapsed() < FLUSH_INTERVAL {
+            let wait = FLUSH_INTERVAL.saturating_sub(started.elapsed());
+            match rx.recv_timeout(wait) {
+                Ok(op) => {
+                    rows += op_row_count(&op);
+                    let forces_flush = op_needs_reply(&op);
+                    batch.push(op);
+                    if forces_flush {
+                        break;
+                    }
+                }
+                Err(_) => {
+                    // Timeout or disconnect — distinguish with a non-blocking check.
+                    if matches!(rx.try_recv(), Err(mpsc::TryRecvError::Disconnected)) {
+                        disconnected = true;
+                    }
+                    break;
+                }
+            }
+        }
+
+        if !batch.is_empty() {
+            flush_batch(&mut stmts, &conn, batch);
+            // Keep the WAL small (passive, never blocks writers).
+            let _ = conn.execute("PRAGMA wal_checkpoint(PASSIVE)", []);
+        }
+
+        if disconnected {
+            break;
+        }
+    }
+
+    // Drain anything still queued so senders get an error instead of hanging.
+    for op in rx.try_iter() {
+        fail_op(op, "writer thread shutting down");
+    }
+}
+
+fn flush_batch<'c>(stmts: &mut WriteStmts<'c>, conn: &Connection, batch: Vec<WriteOp>) {
+    if let Err(e) = conn.execute("BEGIN IMMEDIATE", []) {
+        eprintln!("[db] BEGIN failed: {e}");
+        for op in batch {
+            fail_op(op, &format!("transaction start failed: {e}"));
+        }
+        return;
+    }
+
+    let mut deferred: Vec<(Option<DeferredReply>, OpResult)> = Vec::new();
+    let mut tx_failed: Option<String> = None;
+    for op in batch {
+        if tx_failed.is_some() {
+            fail_op(op, tx_failed.as_deref().unwrap_or("transaction aborted"));
+            continue;
+        }
+        tx_failed = run_op(stmts, op, &mut deferred);
+    }
+
+    match tx_failed {
+        Some(msg) => {
+            if let Err(e) = conn.execute("ROLLBACK", []) {
+                eprintln!("[db] ROLLBACK failed: {e}");
+            }
+            for (reply, _) in deferred {
+                deliver(reply, OpResult::Err(msg.clone()));
+            }
+        }
+        None => match conn.execute("COMMIT", []) {
+            Ok(_) => {
+                // Replies go out only after the commit lands, so callers never
+                // observe a "successful" write that isn't visible yet.
+                for (reply, result) in deferred {
+                    deliver(reply, result);
+                }
+            }
+            Err(e) => {
+                eprintln!("[db] COMMIT failed: {e}");
+                if let Err(e2) = conn.execute("ROLLBACK", []) {
+                    eprintln!("[db] ROLLBACK after failed COMMIT: {e2}");
+                }
+                for (reply, _) in deferred {
+                    deliver(reply, OpResult::Err(format!("commit failed: {e}")));
+                }
+            }
+        },
+    }
+}
+
+/// A reply held back until the batch transaction commits (or rolls back).
+enum DeferredReply {
+    Record(oneshot::Sender<Result<(usize, usize), String>>),
+    Count(oneshot::Sender<Result<usize, String>>),
+    Unit(oneshot::Sender<Result<(), String>>),
+}
+
+/// Outcome of one op, delivered to its caller after commit.
+enum OpResult {
+    InsertedMerge { inserted: usize, merged: usize },
+    Count(usize),
+    Unit,
+    Err(String),
+}
+
+fn deliver(reply: Option<DeferredReply>, result: OpResult) {
+    let Some(reply) = reply else { return }; // fire-and-forget ops
+    match (reply, result) {
+        (DeferredReply::Record(tx), OpResult::InsertedMerge { inserted, merged }) => {
+            let _ = tx.send(Ok((inserted, merged)));
+        }
+        (DeferredReply::Count(tx), OpResult::Count(n)) => {
+            let _ = tx.send(Ok(n));
+        }
+        (DeferredReply::Unit(tx), OpResult::Unit) => {
+            let _ = tx.send(Ok(()));
+        }
+        // Errors (or any shape mismatch) → send the error on whatever channel we have.
+        (tx, other) => {
+            let msg = match other {
+                OpResult::Err(m) => m,
+                _ => "internal error: unexpected op result".to_string(),
+            };
+            match tx {
+                DeferredReply::Record(t) => {
+                    let _ = t.send(Err(msg));
+                }
+                DeferredReply::Count(t) => {
+                    let _ = t.send(Err(msg));
+                }
+                DeferredReply::Unit(t) => {
+                    let _ = t.send(Err(msg));
+                }
+            }
+        }
+    }
+}
+
+fn op_row_count(op: &WriteOp) -> usize {
+    match op {
+        WriteOp::Record { events, .. } => events.len(),
+        _ => 1,
+    }
+}
+
+/// True when the caller awaits a reply — such ops flush immediately instead of
+/// waiting for the batch window.
+fn op_needs_reply(op: &WriteOp) -> bool {
+    match op {
+        WriteOp::Record { reply, .. } => reply.is_some(),
+        WriteOp::Purge { reply, .. } => reply.is_some(),
+        WriteOp::QueueDelete { .. } | WriteOp::SetMeta { .. } | WriteOp::Sync { .. } => true, // always awaited
+    }
+}
+
+/// Reply to an op that never got executed (pre-transaction failure or abort).
+fn fail_op(op: WriteOp, msg: &str) {
+    match op {
+        WriteOp::Record { reply, .. } => {
+            if let Some(reply) = reply {
+                let _ = reply.send(Err(msg.to_string()));
+            }
+        }
+        WriteOp::QueueDelete { reply, .. } => {
+            let _ = reply.send(Err(msg.to_string()));
+        }
+        WriteOp::Purge { reply, .. } => {
+            if let Some(reply) = reply {
+                let _ = reply.send(Err(msg.to_string()));
+            }
+        }
+        WriteOp::SetMeta { reply, .. } => {
+            if let Some(reply) = reply {
+                let _ = reply.send(Err(msg.to_string()));
+            }
+        }
+        WriteOp::Sync { reply, .. } => {
+            let _ = reply.send(Err(msg.to_string()));
+        }
+    }
+}
+
+fn prepare_writer_stmts<'c>(conn: &'c Connection) -> rusqlite::Result<WriteStmts<'c>> {
+    Ok(WriteStmts {
+        event_insert: conn.prepare(
+            "INSERT INTO events(bucket_id, timestamp_ms, duration_ms, data) VALUES(?1, ?2, ?3, ?4)",
+        )?,
+        last_event: conn.prepare(
+            "SELECT id, timestamp_ms, duration_ms, data FROM events \
+             WHERE bucket_id = ?1 ORDER BY timestamp_ms DESC, id DESC LIMIT 1",
+        )?,
+        event_extend: conn.prepare("UPDATE events SET duration_ms = MAX(duration_ms, ?2) WHERE id = ?1")?,
+        queue_insert: conn.prepare(
+            "INSERT INTO forward_queue(bucket, timestamp_ms, duration_ms, data, created_ms) \
+             VALUES(?1, ?2, ?3, ?4, ?5)",
+        )?,
+        queue_delete: conn.prepare("DELETE FROM forward_queue WHERE id = ?1")?,
+        purge_events: conn.prepare("DELETE FROM events WHERE timestamp_ms < ?1")?,
+        meta_upsert: conn.prepare(
+            "INSERT INTO meta(key, value) VALUES(?1, ?2) \
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        )?,
+    })
+}
+
+/// Run one op inside the open transaction. The reply is deferred until commit;
+/// returns `Some(error)` when the batch must be rolled back.
+fn run_op<'c>(
+    stmts: &mut WriteStmts<'c>,
+    op: WriteOp,
+    out: &mut Vec<(Option<DeferredReply>, OpResult)>,
+) -> Option<String> {
+    match op {
+        WriteOp::Record { bucket_id, events, reply } => match record_events(stmts, &bucket_id, &events) {
+            Ok((inserted, merged)) => {
+                out.push((reply.map(DeferredReply::Record), OpResult::InsertedMerge { inserted, merged }));
+                None
+            }
+            Err(e) => {
+                let msg = e.to_string();
+                out.push((reply.map(DeferredReply::Record), OpResult::Err(msg.clone())));
+                Some(msg)
+            }
+        },
+        WriteOp::QueueDelete { ids, reply } => {
+            let mut deleted = 0usize;
+            for id in &ids {
+                match stmts.queue_delete.execute(params![id]) {
+                    Ok(n) => deleted += n,
+                    Err(e) => {
+                        let msg = e.to_string();
+                        out.push((Some(DeferredReply::Count(reply)), OpResult::Err(msg.clone())));
+                        return Some(msg);
+                    }
+                }
+            }
+            out.push((Some(DeferredReply::Count(reply)), OpResult::Count(deleted)));
+            None
+        }
+        WriteOp::Purge { before_ms, reply } => match stmts.purge_events.execute(params![before_ms]) {
+            Ok(n) => {
+                out.push((reply.map(DeferredReply::Count), OpResult::Count(n)));
+                None
+            }
+            Err(e) => {
+                let msg = e.to_string();
+                out.push((reply.map(DeferredReply::Count), OpResult::Err(msg.clone())));
+                Some(msg)
+            }
+        },
+        WriteOp::SetMeta { key, value, reply } => match stmts.meta_upsert.execute(params![key, value]) {
+            Ok(_) => {
+                out.push((reply.map(DeferredReply::Unit), OpResult::Unit));
+                None
+            }
+            Err(e) => {
+                let msg = e.to_string();
+                out.push((reply.map(DeferredReply::Unit), OpResult::Err(msg.clone())));
+                Some(msg)
+            }
+        },
+        // No-op inside the transaction — its only job is to force the batch
+        // (buffered ops collected before it) to commit.
+        WriteOp::Sync { reply } => {
+            out.push((Some(DeferredReply::Unit(reply)), OpResult::Unit));
+            None
+        }
+    }
+}
+
+/// Heartbeat-merge ingest into the cache + raw append to the forward queue:
+/// same bucket last event with identical timestamp_ms and identical data JSON
+/// string → extend duration (max), count as merged; otherwise insert. Every
+/// event also gets a queue row (the server re-merges on its side). Returns
+/// (inserted, merged).
+fn record_events<'c>(
+    stmts: &mut WriteStmts<'c>,
+    bucket_id: &str,
+    events: &[RawEvent],
+) -> Result<(usize, usize), rusqlite::Error> {
+    let mut inserted = 0usize;
+    let mut merged = 0usize;
+
+    for ev in events {
+        let last: Option<(i64, i64, String)> = stmts
+            .last_event
+            .query_row(params![bucket_id], |r| {
+                // Columns: id, timestamp_ms, duration_ms, data
+                Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, String>(3)?))
+            })
+            .optional()?;
+
+        match last {
+            Some((last_id, last_ts, last_data)) if last_ts == ev.timestamp_ms && last_data == ev.data => {
+                stmts.event_extend.execute(params![last_id, ev.duration_ms])?;
+                merged += 1;
+            }
+            _ => {
+                stmts.event_insert.execute(params![bucket_id, ev.timestamp_ms, ev.duration_ms, ev.data])?;
+                inserted += 1;
+            }
+        }
+
+        // Raw row for the forward queue (server-side merge handles duplicates).
+        stmts.queue_insert.execute(params![bucket_id, ev.timestamp_ms, ev.duration_ms, ev.data, now_ms()])?;
+    }
+
+    Ok((inserted, merged))
+}
+
+fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+// ---------------------------------------------------------------------------
+// Tests: heartbeat merge, queue enqueue/dequeue, meta persistence, purge
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU32, Ordering as AtomicOrdering};
+
+    static COUNTER: AtomicU32 = AtomicU32::new(0);
+
+    /// Open a uniquely-named temp DB; returns (db handle, join handle, path).
+    fn test_db(name: &str) -> (Db, std::thread::JoinHandle<()>, std::path::PathBuf) {
+        let path = std::env::temp_dir().join(format!(
+            "activity-timer-agent-test-{}-{}-{}.db",
+            name,
+            std::process::id(),
+            COUNTER.fetch_add(1, AtomicOrdering::Relaxed)
+        ));
+        remove_db_files(&path);
+        let (db, handle) = Db::open(&path).expect("open test db");
+        (db, handle, path)
+    }
+
+    fn remove_db_files(path: &Path) {
+        let _ = fs::remove_file(path);
+        let _ = fs::remove_file(format!("{}-wal", path.display()));
+        let _ = fs::remove_file(format!("{}-shm", path.display()));
+    }
+
+    fn ev(ts: i64, dur: i64, data: &str) -> RawEvent {
+        RawEvent { timestamp_ms: ts, duration_ms: dur, data: data.to_string() }
+    }
+
+    #[tokio::test]
+    async fn heartbeat_merge_extends_last_event_and_queues_raw_rows() {
+        let (db, handle, path) = test_db("merge");
+
+        // First event: inserted into cache AND queued.
+        let (ins, mer) = db
+            .record("aw-watcher-window", vec![ev(1000, 500, r#"{"app":"Chrome","title":"t"}"#)])
+            .await
+            .unwrap();
+        assert_eq!((ins, mer), (1, 0));
+
+        // Same ts + same data, longer duration → merged, duration extended.
+        let (ins, mer) = db
+            .record("aw-watcher-window", vec![ev(1000, 2500, r#"{"app":"Chrome","title":"t"}"#)])
+            .await
+            .unwrap();
+        assert_eq!((ins, mer), (0, 1));
+
+        // Same ts + same data, SHORTER duration → merged but duration keeps max.
+        let (ins, mer) = db
+            .record("aw-watcher-window", vec![ev(1000, 100, r#"{"app":"Chrome","title":"t"}"#)])
+            .await
+            .unwrap();
+        assert_eq!((ins, mer), (0, 1));
+
+        let last = db.last_event("aw-watcher-window").unwrap().unwrap();
+        assert_eq!(last.timestamp_ms, 1000);
+        assert_eq!(last.duration_ms, 2500);
+
+        // Cache holds ONE merged row; the queue holds ALL THREE raw rows.
+        let cached = db.all_events_in_range(0, 10_000).unwrap();
+        assert_eq!(cached.len(), 1);
+        assert_eq!(db.queue_count(), 3);
+
+        // Different data at same ts → new cache row inserted (queue grows too).
+        let (ins, mer) = db
+            .record("aw-watcher-window", vec![ev(1000, 300, r#"{"app":"Firefox","title":"t"}"#)])
+            .await
+            .unwrap();
+        assert_eq!((ins, mer), (1, 0));
+        assert_eq!(db.queue_count(), 4);
+
+        drop(db);
+        let _ = handle.join();
+        remove_db_files(&path);
+    }
+
+    #[tokio::test]
+    async fn queue_enqueue_dequeue_roundtrip() {
+        let (db, handle, path) = test_db("queue");
+
+        db.record(
+            "aw-watcher-web",
+            vec![ev(100, 50, r#"{"url":"https://a.com"}"#), ev(200, 60, r#"{"url":"https://b.com"}"#)],
+        )
+        .await
+        .unwrap();
+        assert_eq!(db.queue_count(), 2);
+
+        // Peek returns oldest-first with ids; rows stay until confirmed deleted.
+        let peeked = db.peek_queue(10).unwrap();
+        assert_eq!(peeked.len(), 2);
+        assert_eq!(peeked[0].bucket, "aw-watcher-web");
+        assert_eq!(peeked[0].timestamp_ms, 100);
+        assert_eq!(db.queue_count(), 2); // peek does not dequeue
+
+        let deleted = db.queue_delete(vec![peeked[0].id]).await.unwrap();
+        assert_eq!(deleted, 1);
+        assert_eq!(db.queue_count(), 1);
+
+        let rest = db.peek_queue(10).unwrap();
+        assert_eq!(rest.len(), 1);
+        assert_eq!(rest[0].timestamp_ms, 200);
+
+        drop(db);
+        let _ = handle.join();
+        remove_db_files(&path);
+    }
+
+    #[tokio::test]
+    async fn meta_persistence_roundtrip() {
+        let (db, handle, path) = test_db("meta");
+
+        assert!(db.get_meta("device_id").unwrap().is_none());
+        db.set_meta("device_id", "dev-abc123").await.unwrap();
+        assert_eq!(db.get_meta("device_id").unwrap().as_deref(), Some("dev-abc123"));
+
+        // Overwrite (upsert) works.
+        db.set_meta("device_id", "dev-xyz789").await.unwrap();
+        assert_eq!(db.get_meta("device_id").unwrap().as_deref(), Some("dev-xyz789"));
+
+        drop(db);
+        let _ = handle.join();
+        remove_db_files(&path);
+    }
+
+    #[tokio::test]
+    async fn purge_only_touches_cache_ring_not_queue() {
+        let (db, handle, path) = test_db("purge");
+
+        db.record(
+            "aw-watcher-afk",
+            vec![ev(1_000, 500, r#"{"status":"idle"}"#), ev(9_000, 500, r#"{"status":"not-idle"}"#)],
+        )
+        .await
+        .unwrap();
+
+        // Purge cutoff above the first event removes it from the cache only.
+        let purged = db.purge(5_000).await.unwrap();
+        assert_eq!(purged, 1);
+
+        let remaining = db.all_events_in_range(0, 100_000).unwrap();
+        assert_eq!(remaining.len(), 1);
+        // Queue untouched — offline events must survive retention purges.
+        assert_eq!(db.queue_count(), 2);
+
+        drop(db);
+        let _ = handle.join();
+        remove_db_files(&path);
+    }
+
+    #[tokio::test]
+    async fn sync_makes_fire_forget_rows_visible_immediately() {
+        let (db, handle, path) = test_db("sync");
+
+        // Fire-and-forget rows are buffered; without a flush they stay invisible.
+        assert!(db.record_fire_forget("aw-watcher-window", ev(10, 5, r#"{"app":"A"}"#)));
+        assert!(db.record_fire_forget("aw-watcher-window", ev(20, 5, r#"{"app":"B"}"#)));
+
+        // sync() forces the buffered ops to commit — visible right away, no
+        // waiting for the 2 s flush window.
+        db.sync().await.unwrap();
+        assert_eq!(db.queue_count(), 2);
+        let peeked = db.peek_queue(10).unwrap();
+        assert_eq!(peeked.len(), 2);
+
+        drop(db);
+        let _ = handle.join();
+        remove_db_files(&path);
+    }
+
+    #[tokio::test]
+    async fn fire_forget_record_works() {
+        let (db, handle, path) = test_db("ff");
+        assert!(db.record_fire_forget("aw-watcher-window", ev(10, 5, r#"{"app":"A"}"#)));
+        // Give the writer thread a moment to flush (cadence is 2 s).
+        tokio::time::sleep(Duration::from_millis(3_500)).await;
+        assert_eq!(db.queue_count(), 1);
+        let last = db.last_event("aw-watcher-window").unwrap();
+        assert!(last.is_some());
+
+        drop(db);
+        let _ = handle.join();
+        remove_db_files(&path);
+    }
+}

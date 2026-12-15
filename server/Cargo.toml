@@ -1,0 +1,49 @@
+[package]
+name = "activity-timer-server"
+version = "2.0.0"
+edition = "2021"
+description = "Activity Timer main server: multi-user activity tracking, auth, ingest relay, analytics (plan.md v2 §5)"
+
+# Standalone workspace root so this package is fully independent of the v1
+# root package (Phase 2 will restructure the repo into a workspace).
+[workspace]
+
+[[bin]]
+name = "activity-timer-server"
+path = "src/main.rs"
+
+[lib]
+name = "activity_timer_server"
+path = "src/lib.rs"
+
+[dependencies]
+axum = "0.7"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync", "signal"] }
+rusqlite = { version = "0.32", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+http-body-util = "0.1"
+# rust-argon2's lib target is named `argon2` — rename so `use argon2::…` reads naturally.
+argon2 = { package = "rust-argon2", version = "3.0" }
+tower-http = { version = "0.5", features = ["cors"] }
+getrandom = "0.2"
+sha2 = "0.11"
+regex = "1"
+# Embeds the repo-root ui/ folder into the binary (single-file distribution).
+rust-embed = "8"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",                 # SYSTEMTIME
+    "Win32_System_SystemInformation",   # GetLocalTime (local-midnight derivation)
+] }
+
+[dev-dependencies]
+tower = "0.5"
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"
