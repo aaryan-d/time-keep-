@@ -50,31 +50,65 @@ function fmtClock(ms) {
 
 const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
 
+// ---------------------------------------------------------------------------
+// Timezone handling — day labels/boundaries follow the SELECTED offset:
+// device filter → user setting → single-device fallback → viewer's clock.
+// Mirrors the server's Db::resolve_offset_ms so UI ranges and server buckets
+// always agree ("the date has to be shipped from the local app").
+// ---------------------------------------------------------------------------
+
+/** The viewer's own UTC offset in minutes (e.g. +330 for IST). */
+function viewerTzMin() {
+  return -new Date().getTimezoneOffset();
+}
+
+/** Offset (minutes) day boundaries should follow right now — mirrors the
+ * server's Db::resolve_offset_ms exactly:
+ * - device filter → that device's tz, else SERVER-LOCAL (setting ignored);
+ * - merged → user setting → single-device fallback → server-local → viewer. */
+function resolvedTzMin() {
+  const f = state.filters;
+  if (f.device) {
+    const d = state.devices.find((x) => x.id === f.device);
+    if (d && d.tz_offset_min != null) return Number(d.tz_offset_min);
+    return state.serverTzMin != null ? Number(state.serverTzMin) : viewerTzMin();
+  }
+  if (state.tzSettingMin != null) return Number(state.tzSettingMin);
+  // Exactly one device known → follow its clock (server does the same when it
+  // is the only one with data).
+  if (state.devices.length === 1 && state.devices[0].tz_offset_min != null) {
+    return Number(state.devices[0].tz_offset_min);
+  }
+  return state.serverTzMin != null ? Number(state.serverTzMin) : viewerTzMin();
+}
+
+/** Epoch ms of local midnight for `ms` at the given UTC offset (minutes). */
+function dayStartAt(ms, offsetMin) {
+  const o = offsetMin * 60000;
+  return Math.floor((ms + o) / DAY_MS) * DAY_MS - o;
+}
+
+/** "UTC+05:30" style label for an offset in minutes. */
+function tzLabel(offsetMin) {
+  const sign = offsetMin < 0 ? "-" : "+";
+  const a = Math.abs(offsetMin);
+  return `UTC${sign}${pad2(Math.floor(a / 60))}:${pad2(a % 60)}`;
+}
+
+/** Day label at the selected offset (matches server day bucketing). */
 function fmtDateShort(ms) {
-  const d = new Date(ms);
-  return `${MONTHS[d.getMonth()]} ${d.getDate()}`;
-}
-
-function localMidnight(d) {
-  const x = new Date(d);
-  x.setHours(0, 0, 0, 0);
-  return x;
-}
-
-function addDays(d, n) {
-  const x = new Date(d);
-  x.setDate(x.getDate() + n);
-  return x;
+  const d = new Date(ms + resolvedTzMin() * 60000);
+  return `${MONTHS[d.getUTCMonth()]} ${d.getUTCDate()}`;
 }
 
 function toDateInputValue(ms) {
-  const d = new Date(ms);
-  return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`;
+  const d = new Date(ms + resolvedTzMin() * 60000);
+  return `${d.getUTCFullYear()}-${pad2(d.getUTCMonth() + 1)}-${pad2(d.getUTCDate())}`;
 }
 
 function fromDateInputValue(v) {
   const [y, m, d] = v.split("-").map(Number);
-  return new Date(y, m - 1, d).getTime();
+  return Date.UTC(y, m - 1, d) - resolvedTzMin() * 60000;
 }
 
 function timeAgo(ms) {
@@ -172,7 +206,7 @@ const state = {
   user: null,
   page: "overview",
   period: "today",
-  custom: { start: null, end: null }, // local-midnight ms
+  custom: { start: null, end: null }, // local-midnight ms (selected offset)
   granularity: "day",
   filters: { app: "", site: "", category: "", device: "", q: "" },
   rules: [],            // category rules (server priority order)
@@ -181,6 +215,9 @@ const state = {
   currentAt: 0,         // when it was received (for local ticking)
   serverDown: false,
   cache: {},            // per-page payloads, re-rendered on resize
+  devices: [],          // device list (tz_offset_min drives day labels)
+  tzSettingMin: null,   // user-chosen offset for the merged view (settings)
+  serverTzMin: null,    // server-local offset (/info) — canonical fallback
 };
 
 // ---------------------------------------------------------------------------
@@ -322,25 +359,26 @@ function initTooltip() {
 // Period ranges + hash routing
 // ---------------------------------------------------------------------------
 
-/** [start_ms, end_ms] for the selected period (local time). */
+/** [start_ms, end_ms] for the selected period (boundaries at the SELECTED tz offset). */
 function periodRange() {
   const now = Date.now();
+  const tz = resolvedTzMin();
   if (state.period === "custom") {
     if (state.custom.start != null && state.custom.end != null) {
       return [state.custom.start, Math.min(state.custom.end + DAY_MS - 1, now)];
     }
-    return [localMidnight(new Date()).getTime(), now];
+    return [dayStartAt(now, tz), now];
   }
-  const m = localMidnight(new Date()).getTime();
+  const m = dayStartAt(now, tz); // today's local midnight at the selected offset
   switch (state.period) {
     case "yesterday": return [m - DAY_MS, m];
     case "week": {
-      const dow = (new Date(m).getDay() + 6) % 7; // Monday = 0
+      const dow = (new Date(m + tz * 60000).getUTCDay() + 6) % 7; // Monday = 0
       return [m - dow * DAY_MS, now];
     }
     case "month": {
-      const d = new Date();
-      return [new Date(d.getFullYear(), d.getMonth(), 1).getTime(), now];
+      const d = new Date(now + tz * 60000);
+      return [Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), 1) - tz * 60000, now];
     }
     default: return [m, now]; // today
   }
@@ -433,9 +471,20 @@ async function enterShell(user) {
     setPausedUi(!!p.paused);
   } catch { /* non-fatal */ }
 
-  api("/api/v2/info").then((info) => {
+  // Timezone inputs for day labels: user setting + device clocks + server-local
+  // offset (canonical fallback — mirrors the server's resolution order).
+  try {
+    const [s, d, info] = await Promise.all([api("/api/v2/settings"), api("/api/v2/devices"), api("/api/v2/info")]);
+    state.tzSettingMin = s.timezone_offset_min ?? null;
+    state.devices = d.devices || [];
+    state.serverTzMin = info.server_tz_offset_min ?? null;
     $("foot-info").textContent = `server v${info.version} · port ${info.port} · retention ${info.retention_days}d`;
-  }).catch(() => {});
+  } catch {
+    // Non-fatal: day labels fall back to the viewer's clock.
+    api("/api/v2/info").then((info) => {
+      $("foot-info").textContent = `server v${info.version} · port ${info.port} · retention ${info.retention_days}d`;
+    }).catch(() => {});
+  }
 
   applyPageUi();
   applyPeriodUi();
@@ -454,6 +503,8 @@ function doLogout() {
   state.token = "";
   state.user = null;
   state.current = null;
+  state.cache = {};          // drop cached payloads — no stale re-renders, frees RAM
+  clearPendingCharts();      // drop deferred chart renders from the old session
   localStorage.removeItem("at_token");
   showLogin();
 }
@@ -508,14 +559,20 @@ function applyPeriodUi() {
   movePill();
 }
 
-/** Slide the pill behind the active period segment (transform-based). */
+/** Slide the pill behind the active period segment (transform-based).
+ *  Uses rect deltas so it stays aligned when the tabs wrap onto a second row. */
 function movePill() {
   const seg = $("period-tabs");
   const pill = seg.querySelector(".seg-pill");
   const active = seg.querySelector('button[aria-pressed="true"]');
   if (!active) return;
-  pill.style.width = `${active.offsetWidth}px`;
-  pill.style.transform = `translateX(${active.offsetLeft}px)`;
+  const sr = seg.getBoundingClientRect();
+  const ar = active.getBoundingClientRect();
+  // Pill's containing block is the padding box → subtract the border width.
+  pill.style.width = `${ar.width}px`;
+  pill.style.height = `${ar.height}px`;
+  pill.style.transform = `translateX(${ar.left - sr.left - seg.clientLeft}px)`;
+  pill.style.top = `${ar.top - sr.top - seg.clientTop}px`;
 }
 
 function setPausedUi(paused) {
@@ -602,24 +659,68 @@ function initTopbar() {
 }
 
 function renderPage() {
+  // Page switch hides the previous page's charts — drop any deferred renders
+  // (the incoming page's loaders re-schedule their own).
+  clearPendingCharts();
   if (state.page === "overview") loadOverview();
   else if (state.page === "analytics") loadAnalytics();
   else if (state.page === "settings") loadSettings();
   else if (state.page === "admin") loadAdmin();
 }
 
-/** Re-render cached charts after a resize (px-based SVG needs fresh geometry). */
+// ---------------------------------------------------------------------------
+// Lazy chart rendering — charts build DOM only when near the viewport.
+// Data still loads in parallel; only the expensive SVG/DOM construction is
+// deferred, so off-screen charts cost ~nothing (CPU + RAM).
+// ---------------------------------------------------------------------------
+
+const pendingCharts = new Map(); // container element -> deferred render fn
+let chartObserver = null;
+
+/** True when the element sits inside (or just outside) the viewport. */
+function nearViewport(el) {
+  const r = el.getBoundingClientRect();
+  return r.top < window.innerHeight + 240 && r.bottom > -240;
+}
+
+/** Render now if visible, otherwise defer until the container scrolls close. */
+function scheduleChart(container, render) {
+  if (nearViewport(container)) { pendingCharts.delete(container); render(); return; }
+  if (!("IntersectionObserver" in window)) { render(); return; } // ancient browsers: eager
+  if (!chartObserver) {
+    chartObserver = new IntersectionObserver((entries) => {
+      for (const en of entries) {
+        if (!en.isIntersecting) continue;
+        const fn = pendingCharts.get(en.target);
+        pendingCharts.delete(en.target);
+        chartObserver.unobserve(en.target);
+        if (fn) fn();
+      }
+    }, { rootMargin: "240px 0px" });
+  }
+  pendingCharts.set(container, render);
+  chartObserver.observe(container);
+}
+
+/** Drop all deferred renders (called on page switch). */
+function clearPendingCharts() {
+  if (chartObserver) for (const el of pendingCharts.keys()) chartObserver.unobserve(el);
+  pendingCharts.clear();
+}
+
+/** Re-render cached charts after a resize (px-based SVG needs fresh geometry).
+ *  Off-screen charts are deferred until they scroll back into view. */
 function rerenderCharts() {
   const c = state.cache;
   if (state.page === "overview") {
-    if (c.timeline) renderTimelineBand($("timeline-band"), $("timeline-hours"), $("timeline-summary"), c.timeline.segs, c.timeline.start, c.timeline.end);
-    if (c.week) renderWeekChart($("week-chart"), $("week-summary"), c.week.days);
+    if (c.timeline) scheduleChart($("timeline-band"), () => renderTimelineBand($("timeline-band"), $("timeline-hours"), $("timeline-summary"), c.timeline.segs, c.timeline.start, c.timeline.end));
+    if (c.week) scheduleChart($("week-chart"), () => renderWeekChart($("week-chart"), $("week-summary"), c.week.days));
   } else if (state.page === "analytics") {
-    if (c.trend) renderTrendArea($("trend-chart"), $("trend-summary"), c.trend.periods, c.trend.granularity);
-    if (c.daily) renderStackedDaily($("daily-chart"), $("daily-legend"), $("daily-summary"), c.daily.days);
-    if (c.heatmap) renderHeatmap($("heatmap-chart"), c.heatmap.days);
-    if (c.tree) renderTreemap($("treemap-chart"), $("treemap-legend"), filterTree(c.tree.raw));
-    if (c.atimeline) renderTimelineBand($("analytics-timeline"), $("analytics-timeline-hours"), $("analytics-timeline-summary"), filterSegments(c.atimeline.segs), c.atimeline.start, c.atimeline.end);
+    if (c.trend) scheduleChart($("trend-chart"), () => renderTrendArea($("trend-chart"), $("trend-summary"), c.trend.periods, c.trend.granularity));
+    if (c.daily) scheduleChart($("daily-chart"), () => renderStackedDaily($("daily-chart"), $("daily-legend"), $("daily-summary"), c.daily.days));
+    if (c.heatmap) scheduleChart($("heatmap-chart"), () => renderHeatmap($("heatmap-chart"), c.heatmap.days));
+    if (c.tree) scheduleChart($("treemap-chart"), () => renderTreemap($("treemap-chart"), $("treemap-legend"), filterTree(c.tree.raw)));
+    if (c.atimeline) scheduleChart($("analytics-timeline"), () => renderTimelineBand($("analytics-timeline"), $("analytics-timeline-hours"), $("analytics-timeline-summary"), filterSegments(c.atimeline.segs), c.atimeline.start, c.atimeline.end));
   }
 }
 
@@ -641,10 +742,10 @@ async function loadOverview() {
     state.cache.insights = insights;
 
     renderStats(summary);
-    renderTimelineBand($("timeline-band"), $("timeline-hours"), $("timeline-summary"), summary.timeline || [], summary.start_ms, summary.end_ms);
+    scheduleChart($("timeline-band"), () => renderTimelineBand($("timeline-band"), $("timeline-hours"), $("timeline-summary"), summary.timeline || [], summary.start_ms, summary.end_ms));
     renderTopBars($("top-apps"), $("top-apps-total"), (summary.by_app || []).map((a) => ({ name: a.name, ms: a.ms })), summary.total_ms);
     renderTopBars($("top-sites"), $("top-sites-total"), (summary.by_site || []).map((s) => ({ name: s.name, sub: s.domain, ms: s.ms })), summary.total_ms);
-    renderWeekChart($("week-chart"), $("week-summary"), weekRes.days || []);
+    scheduleChart($("week-chart"), () => renderWeekChart($("week-chart"), $("week-summary"), weekRes.days || []));
     renderInsights(insights);
     updateRing();
   } catch (e) {
@@ -654,8 +755,9 @@ async function loadOverview() {
 }
 
 function weekStartMs() {
-  const m = localMidnight(new Date()).getTime();
-  const dow = (new Date(m).getDay() + 6) % 7;
+  const tz = resolvedTzMin();
+  const m = dayStartAt(Date.now(), tz);
+  const dow = (new Date(m + tz * 60000).getUTCDay() + 6) % 7;
   return m - dow * DAY_MS;
 }
 
@@ -692,14 +794,14 @@ function renderTopBars(container, totalEl, items, totalMs) {
   }
   const top = items.slice(0, 8);
   const max = Math.max(...top.map((i) => i.ms), 1);
-  totalEl.textContent = fmtDur(totalMs) + " total";
+  totalEl.textContent = fmtDur(totalMs) + " active";
   for (const item of top) {
     const color = entityColor(item.name);
     const row = document.createElement("div");
     row.className = "bar-row";
     const tip = `<div class="tt-title"><span class="tt-dot" style="background:${color}"></span>${escHtml(item.name)}</div>` +
       (item.sub ? `<div class="tt-row">${escHtml(item.sub)}</div>` : "") +
-      `<div class="tt-row">${fmtDur(item.ms)} · ${totalMs > 0 ? Math.round((item.ms / totalMs) * 100) : 0}% of tracked</div>`;
+      `<div class="tt-row">${fmtDur(item.ms)} · ${totalMs > 0 ? Math.round((item.ms / totalMs) * 100) : 0}% of active</div>`;
     row.dataset.tip = tip;
     row.innerHTML =
       `<span class="bar-swatch" style="background:${color};color:${color}"></span>` +
@@ -748,6 +850,7 @@ function renderTimelineBand(container, hoursEl, summaryEl, segs, start, end) {
   });
 
   // Tick labels: hour steps for day-scale ranges, day steps beyond that.
+  // Hours/days are computed at the SELECTED tz offset (start is its local midnight).
   const STEP_H = [1, 3, 6, 12];
   const spanH = span / 3600000;
   if (spanH <= 30) {
@@ -756,20 +859,20 @@ function renderTimelineBand(container, hoursEl, summaryEl, segs, start, end) {
       const tick = document.createElement("span");
       tick.className = "tl-hour";
       tick.style.left = `${((h * 3600000) / span) * 100}%`;
-      tick.textContent = `${pad2(new Date(start + h * 3600000).getHours())}:00`;
+      tick.textContent = `${pad2(new Date(start + h * 3600000 + resolvedTzMin() * 60000).getUTCHours())}:00`;
       hoursEl.appendChild(tick);
     }
   } else {
-    let d = localMidnight(new Date(start));
-    if (+d < start) d = addDays(d, 1);
+    let d = dayStartAt(start, resolvedTzMin());
+    if (d < start) d += DAY_MS;
     const stepDays = spanH / 24 <= 14 ? 1 : spanH / 24 <= 30 ? 2 : 7;
-    while (+d <= end) {
+    while (d <= end) {
       const tick = document.createElement("span");
       tick.className = "tl-hour";
-      tick.style.left = `${((+d - start) / span) * 100}%`;
-      tick.textContent = fmtDateShort(+d);
+      tick.style.left = `${((d - start) / span) * 100}%`;
+      tick.textContent = fmtDateShort(d);
       hoursEl.appendChild(tick);
-      d = addDays(d, stepDays);
+      d += stepDays * DAY_MS; // consecutive midnights are exactly DAY apart
     }
   }
 
@@ -819,13 +922,14 @@ function renderWeekChart(container, summaryEl, days) {
 
     const label = document.createElement("span");
     label.className = "wb-label";
-    label.textContent = ["S", "M", "T", "W", "T", "F", "S"][new Date(day.day_ms_date).getDay()];
+    // Weekday at the selected offset (day_ms_date is that day's local midnight).
+    label.textContent = ["S", "M", "T", "W", "T", "F", "S"][new Date(day.day_ms_date + resolvedTzMin() * 60000).getUTCDay()];
     col.appendChild(label);
     container.appendChild(col);
   }
   if (summaryEl) {
     const peak = days.reduce((a, b) => (b.total_ms > a.total_ms ? b : a), days[0]);
-    summaryEl.textContent = `${fmtDur(weekTotal)} this week · peak ${fmtDateShort(peak.day_ms_date)} (${fmtDurShort(peak.total_ms)})`;
+    summaryEl.textContent = `${fmtDur(weekTotal)} active this week · peak ${fmtDateShort(peak.day_ms_date)} (${fmtDurShort(peak.total_ms)})`;
   }
 }
 
@@ -849,7 +953,7 @@ function renderInsights(ins) {
 
   box.innerHTML = `
     <div class="insight-grid">
-      <div class="insight-item"><span class="k">Tracked</span><span class="v">${fmtDur(t.tracked_ms)}</span>${deltaHtml(deltas.tracked_ms)}</div>
+      <div class="insight-item"><span class="k">Active</span><span class="v">${fmtDur(t.tracked_ms)}</span>${deltaHtml(deltas.tracked_ms)}</div>
       <div class="insight-item"><span class="k">Idle</span><span class="v">${fmtDur(t.idle_ms)}</span>${deltaHtml(deltas.idle_ms)}</div>
       <div class="insight-item"><span class="k">Days tracked</span><span class="v">${t.days_tracked ?? 0}</span><span class="muted" style="font-size:12px">this week</span></div>
     </div>
@@ -926,7 +1030,7 @@ function renderHero(c) {
   devEl.textContent = c && c.device ? `device ${c.device.slice(0, 8)}` : "";
 
   card.setAttribute("aria-label",
-    `Current activity: ${name}${catName ? `, category ${catName}` : ""}. Elapsed timer below; ring shows the share of the selected period that is tracked.`);
+    `Current activity: ${name}${catName ? `, category ${catName}` : ""}. Elapsed timer below; ring shows the share of the selected period that is active (idle excluded).`);
 
   updateRing();
   tickTimer();
@@ -992,7 +1096,11 @@ function populateFilterOptions(summary) {
 }
 
 function populateDeviceOptions(devices) {
-  const pairs = devices.map((d) => ({ value: d.id, label: d.hostname || d.id.slice(0, 8) }));
+  state.devices = devices; // feeds resolvedTzMin (day labels follow the device filter)
+  const pairs = devices.map((d) => ({
+    value: d.id,
+    label: (d.hostname || d.id.slice(0, 8)) + (d.enabled === false ? " (off)" : ""),
+  }));
   fillSelect($("filter-device"), pairs, "All devices", state.filters.device);
 }
 
@@ -1095,9 +1203,9 @@ function initAnalyticsFilters() {
 async function loadTrend() {
   const [start, end] = periodRange();
   try {
-    const r = await api(`/api/v2/analytics/trends${qs({ start_ms: start, end_ms: end, granularity: state.granularity, category: state.filters.category || undefined })}`);
+    const r = await api(`/api/v2/analytics/trends${qs({ start_ms: start, end_ms: end, granularity: state.granularity, category: state.filters.category || undefined, device: state.filters.device || undefined })}`);
     state.cache.trend = { periods: r.periods || [], granularity: r.granularity };
-    renderTrendArea($("trend-chart"), $("trend-summary"), r.periods || [], r.granularity);
+    scheduleChart($("trend-chart"), () => renderTrendArea($("trend-chart"), $("trend-summary"), r.periods || [], r.granularity));
   } catch (e) {
     if (e.status !== 401) toast(e.message, true);
   }
@@ -1106,9 +1214,9 @@ async function loadTrend() {
 async function loadDaily() {
   const [start, end] = periodRange();
   try {
-    const r = await api(`/api/v2/analytics/daily${qs({ start_ms: start, end_ms: end, category: state.filters.category || undefined })}`);
+    const r = await api(`/api/v2/analytics/daily${qs({ start_ms: start, end_ms: end, category: state.filters.category || undefined, device: state.filters.device || undefined })}`);
     state.cache.daily = { days: r.days || [] };
-    renderStackedDaily($("daily-chart"), $("daily-legend"), $("daily-summary"), r.days || []);
+    scheduleChart($("daily-chart"), () => renderStackedDaily($("daily-chart"), $("daily-legend"), $("daily-summary"), r.days || []));
   } catch (e) {
     if (e.status !== 401) toast(e.message, true);
   }
@@ -1117,9 +1225,9 @@ async function loadDaily() {
 async function loadHeatmap() {
   const [start, end] = periodRange();
   try {
-    const r = await api(`/api/v2/analytics/heatmap${qs({ start_ms: start, end_ms: end })}`);
+    const r = await api(`/api/v2/analytics/heatmap${qs({ start_ms: start, end_ms: end, device: state.filters.device || undefined })}`);
     state.cache.heatmap = { days: r.days || [] };
-    renderHeatmap($("heatmap-chart"), r.days || []);
+    scheduleChart($("heatmap-chart"), () => renderHeatmap($("heatmap-chart"), r.days || []));
   } catch (e) {
     if (e.status !== 401) toast(e.message, true);
   }
@@ -1128,9 +1236,9 @@ async function loadHeatmap() {
 async function loadTreemap() {
   const [start, end] = periodRange();
   try {
-    const r = await api(`/api/v2/analytics/sunburst${qs({ start_ms: start, end_ms: end })}`);
+    const r = await api(`/api/v2/analytics/sunburst${qs({ start_ms: start, end_ms: end, device: state.filters.device || undefined })}`);
     state.cache.tree = { raw: r.tree || [] };
-    renderTreemap($("treemap-chart"), $("treemap-legend"), filterTree(r.tree || []));
+    scheduleChart($("treemap-chart"), () => renderTreemap($("treemap-chart"), $("treemap-legend"), filterTree(r.tree || [])));
   } catch (e) {
     if (e.status !== 401) toast(e.message, true);
   }
@@ -1142,8 +1250,8 @@ async function loadAnalyticsTimeline() {
   try {
     const r = await api(`/api/v2/timeline${qs({ start_ms: start, end_ms: end, device: f.device || undefined, category: f.category || undefined })}`);
     state.cache.atimeline = { segs: r.intervals || [], start: r.start_ms, end: r.end_ms };
-    renderTimelineBand($("analytics-timeline"), $("analytics-timeline-hours"), $("analytics-timeline-summary"),
-      filterSegments(r.intervals || []), r.start_ms, r.end_ms);
+    scheduleChart($("analytics-timeline"), () => renderTimelineBand($("analytics-timeline"), $("analytics-timeline-hours"), $("analytics-timeline-summary"),
+      filterSegments(r.intervals || []), r.start_ms, r.end_ms));
   } catch (e) {
     if (e.status !== 401) toast(e.message, true);
   }
@@ -1210,7 +1318,7 @@ function renderTrendArea(container, summaryEl, periods, granularity) {
   const yAt = (ms) => padT + innerH - (ms / maxMs) * innerH;
 
   const svg = svgEl("svg", { viewBox: `0 0 ${W} ${H}`, width: W, height: H, role: "img" });
-  svg.setAttribute("aria-label", `Tracked time per ${granularity}, ${n} periods`);
+  svg.setAttribute("aria-label", `Active time per ${granularity}, ${n} periods`);
 
   // Gradient fill under the line.
   const defs = svgEl("defs");
@@ -1242,10 +1350,10 @@ function renderTrendArea(container, summaryEl, periods, granularity) {
   // X labels: first / middle / last period.
   const labelIdx = [...new Set([0, Math.floor((n - 1) / 2), n - 1])];
   for (const i of labelIdx) {
-    const d = new Date(periods[i].period_start_ms);
+    const d = new Date(periods[i].period_start_ms + resolvedTzMin() * 60000);
     const text = svgEl("text", { x: xAt(i), y: H - 8, "text-anchor": i === 0 ? "start" : i === n - 1 ? "end" : "middle", class: "axis-label" });
     text.textContent = granularity === "month"
-      ? `${MONTHS[d.getMonth()]} ${d.getFullYear()}`
+      ? `${MONTHS[d.getUTCMonth()]} ${d.getUTCFullYear()}`
       : fmtDateShort(periods[i].period_start_ms);
     svg.appendChild(text);
   }
@@ -1276,7 +1384,7 @@ function renderTrendArea(container, summaryEl, periods, granularity) {
       .map(([name, ms]) => `<div class="tt-row">${escHtml(name)} · ${fmtDur(ms)}</div>`).join("");
     showTip(
       `<div class="tt-title"><span class="tt-dot" style="background:#818cf8"></span>${fmtDateShort(p.period_start_ms)}</div>` +
-      `<div class="tt-row">Tracked: ${fmtDur(p.total_ms || 0)}</div>${cats}`,
+      `<div class="tt-row">Active: ${fmtDur(p.total_ms || 0)}</div>${cats}`,
       e.clientX, e.clientY);
   });
   overlay.addEventListener("mouseleave", () => { cross.style.display = "none"; hideTip(); });
@@ -1350,7 +1458,7 @@ function renderStackedDaily(container, legendEl, summaryEl, days) {
 
   if (summaryEl) {
     const peak = days.reduce((a, b) => (b.total_ms > a.total_ms ? b : a), days[0]);
-    summaryEl.textContent = `${fmtDur(grandTotal)} total · ${days.length} days · peak ${fmtDateShort(peak.day_ms_date)} (${fmtDurShort(peak.total_ms)})`;
+    summaryEl.textContent = `${fmtDur(grandTotal)} active · ${days.length} days · peak ${fmtDateShort(peak.day_ms_date)} (${fmtDurShort(peak.total_ms)})`;
   }
 }
 
@@ -1365,20 +1473,26 @@ function renderHeatmap(container, days) {
   const CELL = 13, GAP = 3, STEP = CELL + GAP;
   const TOP = 16, LEFT = 30;
 
-  // Column index per cell: weeks since the Monday before the first day.
-  const first = new Date(days[0].date + "T00:00:00");
-  const firstDow = (first.getDay() + 6) % 7; // Monday = 0
-  const firstMonday = addDays(first, -firstDow);
+  // Column index per cell: weeks since the Monday before the first day. The
+  // server's `date` strings are already calendar dates at the selected offset —
+  // pure UTC arithmetic keeps the grid self-consistent regardless of viewer tz.
+  const parseDate = (s) => {
+    const [y, m, d] = s.split("-").map(Number);
+    return Date.UTC(y, m - 1, d);
+  };
+  const first = parseDate(days[0].date);
+  const firstDow = (new Date(first).getUTCDay() + 6) % 7; // Monday = 0
+  const firstMonday = first - firstDow * 7 * DAY_MS;
   const cols = days.map((d) => {
-    const dt = new Date(d.date + "T00:00:00");
-    return { d, dt, dow: (dt.getDay() + 6) % 7, col: Math.round((localMidnight(dt) - firstMonday) / (7 * DAY_MS)) };
+    const ms = parseDate(d.date);
+    return { d, dt: new Date(ms), dow: (new Date(ms).getUTCDay() + 6) % 7, col: Math.round((ms - firstMonday) / (7 * DAY_MS)) };
   });
   const nCols = Math.max(...cols.map((c) => c.col)) + 1;
 
   const W = LEFT + nCols * STEP;
   const H = TOP + 7 * STEP;
   const svg = svgEl("svg", { viewBox: `0 0 ${W} ${H}`, width: W, height: H, role: "img" });
-  svg.setAttribute("aria-label", `Calendar heatmap of tracked time across ${days.length} days`);
+  svg.setAttribute("aria-label", `Calendar heatmap of active time across ${days.length} days`);
   svg.style.maxWidth = "100%";
 
   // Weekday labels (Mon / Wed / Fri).
@@ -1391,7 +1505,7 @@ function renderHeatmap(container, days) {
   // Month labels where the month changes within a column.
   let lastMonth = -1;
   for (const c of cols) {
-    const m = c.dt.getMonth();
+    const m = c.dt.getUTCMonth();
     if (m !== lastMonth && c.dow === 0) {
       const t = svgEl("text", { x: LEFT + c.col * STEP, y: TOP - 5, class: "axis-label" });
       t.textContent = MONTHS[m];
@@ -1423,7 +1537,7 @@ function renderHeatmap(container, days) {
       stroke: "rgba(255,255,255,0.05)",
       "stroke-width": "0.5",
     });
-    rect.dataset.tip = `<div class="tt-title">${escHtml(c.d.date)}</div><div class="tt-row">Tracked: ${fmtDur(c.d.total_ms || 0)}</div>`;
+    rect.dataset.tip = `<div class="tt-title">${escHtml(c.d.date)}</div><div class="tt-row">Active: ${fmtDur(c.d.total_ms || 0)}</div>`;
     svg.appendChild(rect);
   }
 
@@ -1498,7 +1612,7 @@ function renderTreemap(container, legendEl, tree) {
   const W = Math.max(320, container.clientWidth || 600);
   const H = 300;
   const svg = svgEl("svg", { viewBox: `0 0 ${W} ${H}`, width: W, height: H, role: "img" });
-  svg.setAttribute("aria-label", `Treemap of tracked time by category and app or site, ${nodes.length} categories`);
+  svg.setAttribute("aria-label", `Treemap of active time by category and app or site, ${nodes.length} categories`);
 
   const catItems = nodes.map((n) => ({ value: n.ms, node: n }));
   const catRects = squarify(catItems, 0, 0, W, H);
@@ -1738,6 +1852,8 @@ async function loadTracking() {
     $("set-retention").value = s.retention_days;
     $("set-idle").value = s.idle_threshold_secs;
     $("set-daystart").value = s.day_start_hour;
+    state.tzSettingMin = s.timezone_offset_min ?? null;
+    $("set-tzoffset").value = s.timezone_offset_min == null ? "" : s.timezone_offset_min;
   } catch (e) {
     if (e.status !== 401) toast(e.message, true);
   }
@@ -1746,18 +1862,24 @@ async function loadTracking() {
 async function saveTracking(e) {
   e.preventDefault();
   try {
+    const tzRaw = $("set-tzoffset").value.trim();
     const body = {
       retention_days: Number($("set-retention").value),
       idle_threshold_secs: Number($("set-idle").value),
       day_start_hour: Number($("set-daystart").value),
+      // Empty → null (clear): merged view falls back to single-device/server-local.
+      timezone_offset_min: tzRaw === "" ? null : Number(tzRaw),
     };
-    await api("/api/v2/settings", { method: "PUT", body });
+    const r = await api("/api/v2/settings", { method: "PUT", body });
+    state.tzSettingMin = r.timezone_offset_min ?? null;
     const wantPaused = $("set-paused").checked;
     if (wantPaused !== state.paused) {
-      const r = await api("/api/v2/pause", { method: "PUT", body: { paused: wantPaused } });
-      setPausedUi(!!r.paused);
+      const p = await api("/api/v2/pause", { method: "PUT", body: { paused: wantPaused } });
+      setPausedUi(!!p.paused);
     }
     toast("Settings saved");
+    applyPeriodUi(); // range label may shift with the new offset
+    renderPage();
   } catch (err) {
     toast(err.message, true);
   }
@@ -1768,6 +1890,7 @@ async function saveTracking(e) {
 async function loadDevices() {
   try {
     const r = await api("/api/v2/devices");
+    state.devices = r.devices || []; // feeds resolvedTzMin (day labels)
     renderDevices(r.devices || []);
   } catch (e) {
     if (e.status !== 401) toast(e.message, true);
@@ -1781,13 +1904,37 @@ function renderDevices(devices) {
     box.innerHTML = '<p class="empty-row">No devices reported yet — start an agent to register one.</p>';
     return;
   }
+  const viewer = viewerTzMin();
   for (const d of devices) {
+    const enabled = d.enabled !== false; // default on when the flag is absent
+    // The device's local clock as shipped on ingest (null until reported).
+    const tzMin = d.tz_offset_min != null ? Number(d.tz_offset_min) : null;
+    const tzText = tzMin != null ? `${tzLabel(tzMin)}${d.tz_name ? ` · ${d.tz_name}` : ""}` : "tz unknown";
+    const differs = tzMin != null && tzMin !== viewer;
     const row = document.createElement("div");
-    row.className = "device-row";
+    row.className = "device-row" + (enabled ? "" : " device-off");
     row.innerHTML = `
-      <span><strong>${escHtml(d.hostname || d.id.slice(0, 8))}</strong> <span class="os">${escHtml(d.os || "")}</span></span>
+      <span><strong>${escHtml(d.hostname || d.id.slice(0, 8))}</strong> <span class="os">${escHtml(d.os || "")}</span> <span class="dev-tz" data-tip="Device's local clock — day boundaries follow it when this device is selected">${escHtml(tzText)}</span>${enabled ? "" : ' <span class="dev-badge">disabled</span>'}${differs ? ` <span class="dev-tz-note" data-tip="This device's timezone differs from yours (${tzLabel(viewer)}) — its days are bucketed by the device's clock">≠ your clock</span>` : ""}</span>
       <span class="kmeta">id ${escHtml(d.id.slice(0, 8))}</span>
-      <span class="seen">seen ${timeAgo(d.last_seen_ms)}</span>`;
+      <span class="seen">seen ${timeAgo(d.last_seen_ms)}</span>
+      <label class="switch" title="${enabled ? "Tracking on — disable to ignore this device's events" : "Tracking off — enable to resume ingesting"}">
+        <input type="checkbox" ${enabled ? "checked" : ""} aria-label="Enable tracking for ${escHtml(d.hostname || d.id.slice(0, 8))}" />
+        <span class="slider"></span>
+      </label>`;
+    const input = row.querySelector("input");
+    input.addEventListener("change", async () => {
+      const want = input.checked;
+      try {
+        await api(`/api/v2/devices/${encodeURIComponent(d.id)}/enabled`, { method: "PUT", body: { enabled: want } });
+        toast(want
+          ? `Enabled "${d.hostname || d.id.slice(0, 8)}" — events will be ingested again`
+          : `Disabled "${d.hostname || d.id.slice(0, 8)}" — its events are ignored and excluded from totals`);
+        loadDevices(); // refresh from the server (muted state + truth)
+      } catch (e) {
+        input.checked = !want; // revert on failure
+        toast(e.message, true);
+      }
+    });
     box.appendChild(row);
   }
 }
@@ -2074,7 +2221,7 @@ function startPolling() {
   // 1 s: hero timer tick. Every 5 s: /current (overview only). Every 60 s: refresh.
   setInterval(() => {
     if (!state.user) return;
-    tickTimer();
+    if (state.page === "overview") tickTimer(); // hero is the only visible consumer
     tickCount++;
     if (tickCount % 5 === 0 && state.page === "overview" && !document.hidden) pollCurrent();
     if (tickCount % 60 === 0 && state.page === "overview" && !document.hidden) {
@@ -2092,7 +2239,7 @@ async function loadOverviewDataOnly() {
     state.cache.overviewSummary = summary;
     state.cache.timeline = { segs: summary.timeline || [], start: summary.start_ms, end: summary.end_ms };
     renderStats(summary);
-    renderTimelineBand($("timeline-band"), $("timeline-hours"), $("timeline-summary"), summary.timeline || [], summary.start_ms, summary.end_ms);
+    scheduleChart($("timeline-band"), () => renderTimelineBand($("timeline-band"), $("timeline-hours"), $("timeline-summary"), summary.timeline || [], summary.start_ms, summary.end_ms));
     updateRing();
   } catch { /* offline handling already done */ }
 }
