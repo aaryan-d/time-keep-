@@ -68,8 +68,11 @@ your configuration and local cache. Re-open `/setup` any time to change server/a
 
 ## 2. Browser extensions (Librewolf, Zen, Opera)
 
-One shared codebase, two builds. Extensions talk **only to the local agent** — never
-directly to the server.
+One shared codebase, two builds. Extensions have two **target modes** (plan.md §19.1): the
+default is the local agent (extensions post to it; it caches and relays to the server), and an
+opt-in **direct-to-server** mode posts straight to the main server (`/api/v2/ingest`, Bearer
+API key) — for agent-less machines or pointing at a remote server. Full details:
+`extension\README.md`.
 
 **Step 0 — build (always):**
 
@@ -80,8 +83,9 @@ powershell -ExecutionPolicy Bypass -File extension\build-extension.ps1
 Creates `extension\firefox\` (Librewolf **and Zen** — Zen is Gecko-based, same build)
 and `extension\chrome\` (Opera).
 
-**Prerequisite:** agent set up and running — `http://127.0.0.1:5600/health` returns
-`"ok": true` (use your configured port / the status page).
+**Prerequisite (default agent mode):** agent set up and running —
+`http://127.0.0.1:5600/health` returns `"ok": true` (use your configured port / the status
+page). In direct-to-server mode the agent is optional — configure the target keys below.
 
 ### Librewolf + Zen (Gecko)
 
@@ -91,6 +95,8 @@ and `extension\chrome\` (Opera).
 3. **Restart caveat:** temporary add-ons are **removed when the browser restarts** —
    re-load after every restart. (Permanent install later = zip the folder, submit to
    AMO for signing.)
+4. **Privacy:** hardened policy files can block extension network access — allowlist the
+   extension id `time-usage-tracker@local.dev` if events don't arrive.
 
 ### Opera (Chromium)
 
@@ -101,20 +107,69 @@ and `extension\chrome\` (Opera).
    addresses. Extensions with explicit localhost `host_permissions` are normally exempt —
    if data isn't arriving, verify this setting for the extension.
 
-### Agent port (optional)
+### Target modes & ports (agent / direct-to-server)
 
-Default is **5600**. If the agent's port differs, set it in the extension's debug
-console: `browser.storage.local.set({ agent_port: <port> })` (Opera:
-`chrome.storage.local`). Live changes take effect immediately. **Caveat:** the manifests
-declare `host_permissions` for port 5600 only — a non-default port must be added to the
-manifests and the build script re-run, or the browser blocks the requests.
+All settings live in the extension's `storage.local` (set from the debug console:
+`about:debugging` → Inspect; Opera: `opera://extensions` → inspect the service worker/popup):
+
+| Key | Default | Meaning |
+|---|---|---|
+| `target_mode` | `"agent"` | `"agent"` \| `"server"` — picks the event target + popup source (bare `mode` key also works) |
+| `agent_port` | `5600` | agent-mode target port (also where server mode reads `/health` for device-id alignment) |
+| `server_host` | `127.0.0.1` | main-server host (server mode) |
+| `server_port` | `5600` | main-server port (server mode — co-located: use `5601`) |
+| `api_key` | — | Bearer key for `/api/v2/ingest` — **required** in server mode |
+| `device_id` | auto | stable device id (server mode — see alignment below) |
+
+Changes apply live (no reload); buffered events retry against the new target; the popup reads
+the chosen target. Reset:
+`browser.storage.local.remove(["target_mode","server_host","server_port","api_key","device_id","agent_port"])`.
+
+**Switch to direct-to-server:**
+
+```js
+browser.storage.local.set({
+  target_mode: "server",
+  server_host: "my.server.example", // or 127.0.0.1
+  server_port: 5601,                // wherever the server actually listens
+  api_key: "atk_...",               // server UI → Settings → API keys
+});
+```
+
+Events go straight to `POST http://<server_host>:<server_port>/api/v2/ingest` with
+`Authorization: Bearer <api_key>`; the popup reads the server's `/api/v2/current` + `/summary`
+with the same key.
+
+**host_permissions caveat:** both manifests cover port **5600 only**. Any non-default port or
+host (agent on 5601, server on 5601/18445, a remote host) must be added to `host_permissions`
+in `manifest.firefox.json` AND `manifest.chrome.json`, then re-run `build-extension.ps1` —
+otherwise the browser blocks the requests. Plain `http` to a remote host puts the API key on
+the wire — prefer TLS/reverse proxy.
+
+**Device-id alignment (server mode — the double-count trap):** direct mode has **no agent-side
+cancel-out**, so the server's per-device dedupe is the only guard. The extension reuses the
+agent's `device_id` (read once from `http://127.0.0.1:<agent_port>/health`) so browser time
+lands under ONE device and is not double-counted; an explicit `device_id` always wins (copy the
+agent's id from `/health` or the status page). With no agent reachable it generates a stable
+`ext-<brand>-…` id and re-checks `/health` on later startups.
+
+**Pause awareness (server mode):** while tracking is paused the server answers
+`200 {paused:true}` and inserts nothing — the extension holds the batch and retries via its
+60 s alarm (agent mode: the agent's `503`-while-paused). Nothing is lost.
+
+**Ports when agent + server share a PC:** they must not share a port — agent stays **5600**; a
+native server moves to **5601** (set `server_port: 5601`). Docker's server listens on 5600
+in-container, published as **18445** on the host, so it never collides with the agent.
 
 ### Verify (every browser)
 
-1. Agent `GET /health` → `"ok": true`, `"server_reachable": true`.
+1. Agent `GET /health` → `"ok": true`, `"server_reachable": true` (agent mode).
 2. Open a website → the toolbar **popup** shows it + today's totals (instant).
 3. **Server-side:** the event appears in the server UI under your setup user within
-   ~10 s (relay flush), with domain/site enrichment.
+   ~10 s (relay flush) as a website entry with site + detail (channel / subreddit / account).
+
+Server mode: steps 2–3 apply immediately (no relay flush); additionally confirm the
+extension's `device_id` matches the agent's, so browser time is counted once.
 
 ---
 
@@ -148,7 +203,9 @@ curl http://localhost:18445/api/v2/health     # {"ok":true,…}
   extension is actively posting web events (last ingest within ~120 s), the agent
   suppresses the generic "Chrome"/"Firefox" app row — browser time is attributed to the
   extension's website entries, never double-counted. When the extension goes quiet,
-  browsers are tracked normally again.
+  browsers are tracked normally again. In direct-to-server mode the same guarantee comes
+  from server-side per-device dedupe — keep the extension's `device_id` aligned with the
+  agent's (Target modes section above).
 - **Browser-brand labeling:** every web event carries `data.browser` (Librewolf /
   Opera / Firefox / Edge / Chrome), so site time is labeled per brand
   ("Librewolf · YouTube"). Librewolf detection is case-insensitive (official builds
