@@ -1,0 +1,24 @@
+# Activity Timer — server deployment (Docker Compose).
+#
+# On your server, keep this folder at /mnt/apps/apps/activitytimer and place this
+# file as /mnt/apps/apps/activitytimer/docker-compose.yml, then:
+#   mkdir -p /mnt/apps/apps/activitytimer/data
+#   docker compose up -d
+#
+# Then open  http://<your-server>:18445  (login admin/admin from bootstrap, change it).
+#
+# Notes:
+# - ONE data volume only (no second backup volume) — SQLite lives in /data.
+# - No environment / API-key vars: the server bootstraps its admin on first run and
+#   API keys are created inside the web UI per user.
+# - Image: doomboom/activitytimer:latest (Docker Hub). Port 18445 (host) -> 5600 (container).
+
+services:
+  activitytimer:
+    image: doomboom/activitytimer:latest
+    container_name: activitytimer
+    restart: unless-stopped
+    ports:
+      - "18445:5600"
+    volumes:
+      - /mnt/apps/apps/activitytimer/data:/data
