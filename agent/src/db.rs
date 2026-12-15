@@ -278,11 +278,14 @@ impl Db {
     }
 
     /// All cached events overlapping [start_ms, end_ms] across every bucket.
+    /// Duration-0 rows (open segments — §16.2 emission model) are always included:
+    /// they may have started before the range and count as ongoing up to `end`
+    /// (handled in summarize); older duration-0 rows clip away harmlessly.
     pub fn all_events_in_range(&self, start_ms: i64, end_ms: i64) -> Result<Vec<EventRow>, String> {
         self.with_reader(|conn| {
             let mut stmt = conn.prepare(
                 "SELECT id, bucket_id, timestamp_ms, duration_ms, data FROM events \
-                 WHERE timestamp_ms <= ?1 AND timestamp_ms + duration_ms >= ?2 \
+                 WHERE timestamp_ms <= ?1 AND (timestamp_ms + duration_ms >= ?2 OR duration_ms = 0) \
                  ORDER BY timestamp_ms ASC, id ASC",
             )?;
             let rows = stmt
@@ -309,7 +312,9 @@ fn apply_pragmas(conn: &Connection) -> rusqlite::Result<()> {
     conn.execute_batch(
         "PRAGMA journal_mode = WAL; \
          PRAGMA synchronous = NORMAL; \
-         PRAGMA cache_size = -4000;", // ~4 MB page cache, modest footprint
+         PRAGMA cache_size = -2000; \
+         PRAGMA journal_size_limit = 16777216; \
+         PRAGMA busy_timeout = 2000;",
     )?;
     Ok(())
 }
@@ -348,8 +353,11 @@ fn open_writer(path: &Path) -> rusqlite::Result<Connection> {
     Ok(conn)
 }
 
-/// Writer thread main loop: buffer ops, flush in one transaction every ~2 s or
-/// at 100 buffered rows.
+/// Writer thread main loop: block for the next op (no timer wakeups while idle —
+/// messages wake `recv` immediately), then collect further ops into one
+/// transaction for up to ~2 s or until 100 rows are buffered. Ops that await a
+/// reply force an immediate flush so callers (extension ingest, queue deletes)
+/// never wait for the batch window.
 fn writer_loop(conn: Connection, rx: Receiver<WriteOp>) {
     let mut stmts = match prepare_writer_stmts(&conn) {
         Ok(s) => s,
@@ -360,45 +368,39 @@ fn writer_loop(conn: Connection, rx: Receiver<WriteOp>) {
     };
 
     loop {
-        let mut batch: Vec<WriteOp> = Vec::new();
-        let mut rows = 0usize;
-        let started = Instant::now();
-        let mut disconnected = false;
+        // First op blocks indefinitely — the thread sleeps through idle periods
+        // instead of re-arming a 2 s timer (E3: minimal wakeups). A send wakes it
+        // immediately, so no latency is added to any op.
+        let first = match rx.recv() {
+            Ok(op) => op,
+            Err(_) => break, // channel disconnected → drain + exit
+        };
 
-        // Collect ops until the row limit or the flush interval elapses. Ops
-        // that await a reply force an immediate flush so callers (extension
-        // ingest, queue deletes) never wait for the batch window; watcher
-        // fire-and-forget ops keep batching over the interval / row limit.
-        while rows < FLUSH_ROW_LIMIT && started.elapsed() < FLUSH_INTERVAL {
+        let mut batch: Vec<WriteOp> = vec![first];
+        let mut rows = op_row_count(&batch[0]);
+        let mut forces_flush = op_needs_reply(&batch[0]);
+        let started = Instant::now();
+
+        // Collect more ops until the row limit or the flush interval elapses.
+        while !forces_flush && rows < FLUSH_ROW_LIMIT && started.elapsed() < FLUSH_INTERVAL {
             let wait = FLUSH_INTERVAL.saturating_sub(started.elapsed());
             match rx.recv_timeout(wait) {
                 Ok(op) => {
                     rows += op_row_count(&op);
-                    let forces_flush = op_needs_reply(&op);
+                    let needs_reply = op_needs_reply(&op);
                     batch.push(op);
-                    if forces_flush {
+                    if needs_reply {
+                        forces_flush = true;
                         break;
                     }
                 }
-                Err(_) => {
-                    // Timeout or disconnect — distinguish with a non-blocking check.
-                    if matches!(rx.try_recv(), Err(mpsc::TryRecvError::Disconnected)) {
-                        disconnected = true;
-                    }
-                    break;
-                }
+                Err(_) => break, // timeout or disconnect — the flush below still runs
             }
         }
 
-        if !batch.is_empty() {
-            flush_batch(&mut stmts, &conn, batch);
-            // Keep the WAL small (passive, never blocks writers).
-            let _ = conn.execute("PRAGMA wal_checkpoint(PASSIVE)", []);
-        }
-
-        if disconnected {
-            break;
-        }
+        flush_batch(&mut stmts, &conn, batch);
+        // Keep the WAL small (passive, never blocks writers).
+        let _ = conn.execute("PRAGMA wal_checkpoint(PASSIVE)", []);
     }
 
     // Drain anything still queued so senders get an error instead of hanging.
@@ -437,6 +439,7 @@ fn flush_batch<'c>(stmts: &mut WriteStmts<'c>, conn: &Connection, batch: Vec<Wri
         }
         None => match conn.execute("COMMIT", []) {
             Ok(_) => {
+                crate::metrics::bump_db_commit(); // E4 wakeup-proxy counter
                 // Replies go out only after the commit lands, so callers never
                 // observe a "successful" write that isn't visible yet.
                 for (reply, result) in deferred {

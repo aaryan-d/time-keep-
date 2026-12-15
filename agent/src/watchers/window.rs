@@ -1,132 +1,422 @@
-//! Window watcher: polls the foreground window every 1 s (AW cadence) and
-//! emits `currentwindow` events to bucket `aw-watcher-window`. Ported from v1.
+//! Window watcher (plan §16.2 E1): **event-driven** foreground capture replacing
+//! the v1 1 s poll. A dedicated thread installs WinEvent hooks (see
+//! `watchers/eventwin.rs`); this task consumes debounced tokens and emits
+//! `currentwindow` events to bucket `aw-watcher-window`.
 //!
-//! Local open-state tracking: while (app, title, exe) is unchanged we send a
-//! heartbeat (same timestamp_ms, growing duration_ms → merge extends one row).
-//! On change we start a new segment. Shell/taskbar windows and hwnd==0 polls are
-//! treated as non-activity and close the open segment without emitting anything.
-//! While paused we emit nothing and reset the open segment so a pause gap is not
-//! merged into the previous activity when tracking resumes.
+//! Emission model — **state-change-only, no per-second heartbeats**:
+//! - On a real change: close the open segment with its EXACT duration (same
+//!   timestamp + same data → the pinned heartbeat-merge extends the existing row
+//!   instead of inserting) and open the new one at `duration_ms = 0`.
+//! - While unchanged: emit nothing. The read side (`api.rs`) derives elapsed time
+//!   for the latest open segment, so `/current` and `/summary` stay as fresh as
+//!   v1's heartbeats kept them — without any timer wakeups.
+//! - Shell/taskbar/lock-screen windows and NULL foreground (UAC/secure desktop)
+//!   close the open segment silently.
+//! - While paused or session-suspended: emit nothing; the open segment is closed
+//!   with its exact duration at onset so pause/lock gaps are never merged into
+//!   prior activity nor counted as active time.
+//!
+//! A slow safety poll (default 20 s, `safety_poll_secs`) re-syncs state as a
+//! missed-event backstop. If hook registration fails, the v1-style 1 s polling
+//! loop runs instead (same emission semantics).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde_json::json;
 use tokio::task::JoinHandle;
 use tokio::time::{interval, MissedTickBehavior};
 
-use crate::config::RuntimeFlags;
+use crate::config::{Config, RuntimeFlags};
 use crate::db::RawEvent;
+use crate::metrics;
 use crate::names;
 use crate::relay::Sink;
+use crate::watchers::eventwin::{self, HookController, HookSignal};
 use crate::win32;
 
+/// Fallback polling cadence when WinEventHook registration fails (v1 behavior).
 const POLL_INTERVAL: Duration = Duration::from_secs(1);
+/// Debounce for event bursts (splash screens / title churn): settle ~400 ms
+/// before evaluating, so a launch flash doesn't become its own app session.
+const DEBOUNCE: Duration = Duration::from_millis(400);
 const BUCKET_ID: &str = "aw-watcher-window";
 const UWP_HOST_EXE: &str = "applicationframehost.exe";
+/// Bound on the pid→exe cache (plan §16.5): FIFO-evict oldest on overflow.
+const EXE_CACHE_MAX: usize = 256;
 
-/// The open activity segment being tracked locally.
+/// The open activity segment being tracked locally. `data` is the serialized
+/// event payload built once at open time — the closing heartbeat reuses it
+/// verbatim so merge equality holds exactly.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct CurrentState {
     app: String,
     title: String,
     exe: String,
     start_ms: i64,
+    data: String,
 }
 
-pub fn spawn(sink: Sink, runtime: Arc<RuntimeFlags>, shutdown: Arc<AtomicBool>) -> JoinHandle<()> {
-    tokio::spawn(async move { run(sink, runtime, shutdown).await })
+/// Enriched foreground state read off the async executor (spawn_blocking).
+#[derive(Debug, Clone)]
+struct WindowSnapshot {
+    app: String,
+    title: String,
+    exe: String,
 }
 
-async fn run(sink: Sink, runtime: Arc<RuntimeFlags>, shutdown: Arc<AtomicBool>) {
-    let mut cache: HashMap<u32, String> = HashMap::new(); // pid → exe basename
+/// Result of one foreground read.
+enum ForegroundRead {
+    /// NULL foreground (UAC/secure desktop) or shell/taskbar chrome → not activity.
+    NoActivity,
+    State(WindowSnapshot),
+}
+
+/// Spawn the watcher. Returns the task handle + a hook controller: call
+/// `request_shutdown()` during graceful shutdown so the hook thread exits and
+/// the task finishes promptly (channel close). The controller is harmless if
+/// the worker fell back to polling (no thread owns the event then).
+pub fn spawn(
+    sink: Sink,
+    runtime: Arc<RuntimeFlags>,
+    config: Arc<Config>,
+    shutdown: Arc<AtomicBool>,
+) -> (JoinHandle<()>, HookController) {
+    let (hook, rx) = eventwin::start(runtime.clone());
+    let handle = tokio::spawn(async move {
+        run(sink, runtime, config, shutdown, rx).await;
+    });
+    (handle, hook)
+}
+
+async fn run(
+    sink: Sink,
+    runtime: Arc<RuntimeFlags>,
+    config: Arc<Config>,
+    shutdown: Arc<AtomicBool>,
+    mut rx: tokio::sync::mpsc::Receiver<HookSignal>,
+) {
+    match rx.recv().await {
+        Some(HookSignal::Installed) => {
+            println!(
+                "[window] event-driven capture active (WinEventHook + {}s safety poll)",
+                config.safety_poll_secs
+            );
+            event_loop(sink, runtime, &config, &shutdown, &mut rx).await;
+        }
+        other => {
+            // Hook registration failed (or the thread died before reporting):
+            // fall back to the v1-style polling loop.
+            match other {
+                Some(HookSignal::Failed(reason)) => {
+                    eprintln!("[window] WinEventHook unavailable ({reason}) — falling back to 1 s polling");
+                }
+                _ => eprintln!("[window] hook thread gone before reporting — falling back to 1 s polling"),
+            }
+            polling_loop(sink, runtime, shutdown).await;
+        }
+    }
+}
+
+/// Event-driven path: debounced tokens + slow safety-poll backstop.
+async fn event_loop(
+    sink: Sink,
+    runtime: Arc<RuntimeFlags>,
+    config: &Config,
+    shutdown: &AtomicBool,
+    rx: &mut tokio::sync::mpsc::Receiver<HookSignal>,
+) {
+    let cache = Arc::new(Mutex::new(ExeCache::new()));
     let mut current: Option<CurrentState> = None;
     let mut was_paused = false;
+    let mut was_suspended = false;
+
+    // Missed-event backstop: re-sync state every safety_poll_secs (default 20 s)
+    // even if the hook stream ever stalls — bounded correctness at ~1/30th the
+    // wakeup cost of v1's 1 s poll.
+    let mut safety = interval(Duration::from_secs(config.safety_poll_secs));
+    safety.set_missed_tick_behavior(MissedTickBehavior::Skip);
+
+    loop {
+        tokio::select! {
+            maybe = rx.recv() => match maybe {
+                Some(_) => {}
+                None => {
+                    // Hook thread exited. On graceful shutdown that is expected
+                    // (main pokes request_shutdown); otherwise surface it loudly —
+                    // window capture stops here, so silence would hide a real fault.
+                    if !shutdown.load(Ordering::Relaxed) {
+                        eprintln!("[window] hook thread exited unexpectedly — window capture stopped");
+                    }
+                    break;
+                }
+            },
+            _ = safety.tick() => {
+                metrics::bump_window_safety_tick();
+                evaluate(&sink, &cache, &mut current, &runtime, &mut was_paused, &mut was_suspended).await;
+                continue;
+            }
+        }
+
+        // Debounce: absorb splash/title churn, then evaluate the settled state once.
+        tokio::time::sleep(DEBOUNCE).await;
+        while rx.try_recv().is_ok() {}
+        evaluate(&sink, &cache, &mut current, &runtime, &mut was_paused, &mut was_suspended).await;
+    }
+
+    // Graceful exit: close the open segment with its exact duration.
+    if let Some(state) = current.take() {
+        close_segment(&sink, &state);
+    }
+}
+
+/// Fallback path (hook registration failed): v1-style 1 s polling, same
+/// state-change-only emission semantics.
+async fn polling_loop(sink: Sink, runtime: Arc<RuntimeFlags>, shutdown: Arc<AtomicBool>) {
+    let mut cache = ExeCache::new();
+    let mut current: Option<CurrentState> = None;
+    let mut was_paused = false;
+    let mut was_suspended = false;
     let mut tick = interval(POLL_INTERVAL);
     tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
 
     loop {
         tick.tick().await;
-
-        // Shutdown → exit promptly so main can close the DB (drops this task's
-        // Sink/Db clone, disconnecting the writer channel).
         if shutdown.load(Ordering::Relaxed) {
             break;
         }
+        metrics::bump_window_poll_tick();
 
-        // Paused → emit nothing. Reset the open segment so a pause gap is not
-        // merged into the previous activity when tracking resumes.
-        if runtime.paused() {
-            if !was_paused {
-                current = None;
-                was_paused = true;
-            }
+        if !gate(&sink, &runtime, &mut current, &mut was_paused, &mut was_suspended) {
             continue;
         }
-        was_paused = false;
+        // The fallback path keeps v1's inline reads (degraded mode only).
+        let read = read_foreground(&mut cache);
+        apply_read(&sink, read, &mut current);
+    }
 
-        // hwnd == 0 (UAC prompt, secure desktop, lock screen) → skip poll.
-        let Some(hwnd) = win32::foreground_window() else {
-            current = None; // non-activity: close the open segment
-            continue;
-        };
+    if let Some(state) = current.take() {
+        close_segment(&sink, &state);
+    }
+}
 
-        // Shell/taskbar windows are not app activity.
-        if win32::is_shell_window(hwnd) {
-            current = None;
-            continue;
+/// Pause/suspend gating shared by both paths. Returns false when the caller must
+/// skip this cycle (silent while paused/suspended; open segment closed at onset).
+fn gate(
+    sink: &Sink,
+    runtime: &RuntimeFlags,
+    current: &mut Option<CurrentState>,
+    was_paused: &mut bool,
+    was_suspended: &mut bool,
+) -> bool {
+    let paused = runtime.paused();
+    let suspended = runtime.session_suspended();
+
+    if paused || suspended {
+        // Silent while paused/suspended. Close the open segment with its exact
+        // duration so pre-pause/pre-lock activity ends precisely and the gap is
+        // never counted as active time (read-side open-segment derivation).
+        if let Some(state) = current.take() {
+            close_segment(sink, &state);
         }
+        *was_paused = paused;
+        *was_suspended = suspended;
+        return false;
+    }
 
-        let pid = win32::window_pid(hwnd);
-        let mut title = win32::window_text(hwnd);
+    if *was_paused || *was_suspended {
+        // Resume: drop the stale segment so the pause/lock gap is not merged into
+        // prior activity when tracking resumes.
+        *current = None;
+        *was_paused = false;
+        *was_suspended = false;
+    }
+    true
+}
 
-        // Resolve the exe basename (cached per pid to avoid OpenProcess spam).
-        let mut exe_base = resolve_exe(pid, &mut cache).unwrap_or_else(|| "unknown".to_string());
+/// Event-path evaluate: gating + off-executor Win32 enrichment + emit decision.
+async fn evaluate(
+    sink: &Sink,
+    cache: &Arc<Mutex<ExeCache>>,
+    current: &mut Option<CurrentState>,
+    runtime: &RuntimeFlags,
+    was_paused: &mut bool,
+    was_suspended: &mut bool,
+) {
+    if !gate(sink, runtime, current, was_paused, was_suspended) {
+        return;
+    }
 
-        // UWP: ApplicationFrameHost hosts real apps in child windows. Prefer
-        // the child's process/title; keep the host when that fails.
-        if exe_base.eq_ignore_ascii_case(UWP_HOST_EXE) {
-            if let Some(child) = win32::find_uwp_child_window(pid, hwnd) {
-                let child_pid = win32::window_pid(child);
-                if let Some(child_exe) = resolve_exe(child_pid, &mut cache) {
-                    exe_base = child_exe;
-                    let child_title = win32::window_text(child);
-                    if !child_title.is_empty() {
-                        title = child_title;
-                    }
-                }
+    // All enrichment (pid→exe, titles, UWP child resolution) runs off the async
+    // executor via spawn_blocking (research §6).
+    let cache_for_task = cache.clone();
+    let read = tokio::task::spawn_blocking(move || {
+        let mut guard = cache_for_task.lock().unwrap_or_else(|p| p.into_inner());
+        read_foreground(&mut guard)
+    })
+    .await;
+
+    match read {
+        Ok(read) => apply_read(sink, read, current),
+        Err(_) => {} // runtime shutting down — nothing to do
+    }
+}
+
+/// Emit decision for one foreground read: unchanged → emit nothing (the open
+/// segment's elapsed time is derived read-side); changed → close the old segment
+/// with its exact duration and open the new one.
+fn apply_read(sink: &Sink, read: ForegroundRead, current: &mut Option<CurrentState>) {
+    let snapshot = match read {
+        ForegroundRead::NoActivity => {
+            if let Some(state) = current.take() {
+                close_segment(sink, &state);
             }
+            return;
         }
+        ForegroundRead::State(s) => s,
+    };
 
-        let app = names::app_from_exe(&exe_base);
-        let now = win32::now_ms();
-
-        match &current {
-            Some(state) if state.app == app && state.title == title && state.exe == exe_base => {
-                // Unchanged → heartbeat: same timestamp, extended duration.
-                let duration_ms = (now - state.start_ms).max(0);
-                send(&sink, state.clone(), duration_ms);
+    let now = win32::now_ms();
+    match current.as_ref() {
+        Some(prev) if prev.app == snapshot.app && prev.title == snapshot.title && prev.exe == snapshot.exe => {
+            // Unchanged → emit nothing (state-change-only emission).
+        }
+        _ => {
+            if let Some(prev) = current.take() {
+                close_segment(sink, &prev);
             }
-            _ => {
-                // Changed (or first poll) → open a new segment; the old one's
-                // last heartbeat already recorded its approximate end.
-                let state = CurrentState { app, title, exe: exe_base, start_ms: now };
-                send(&sink, state.clone(), 0);
-                current = Some(state);
-            }
+            let data = json!({
+                "app": snapshot.app,
+                "title": snapshot.title,
+                "exe": snapshot.exe,
+            })
+            .to_string();
+            let state = CurrentState {
+                app: snapshot.app,
+                title: snapshot.title,
+                exe: snapshot.exe,
+                start_ms: now,
+                data,
+            };
+            send_open(sink, &state);
+            *current = Some(state);
         }
     }
 }
 
-/// Resolve pid → exe basename with a cache; None when the process can't be
-/// queried (elevated) and nothing is cached.
-fn resolve_exe(pid: u32, cache: &mut HashMap<u32, String>) -> Option<String> {
+/// Blocking Win32 read + enrichment (runs inside spawn_blocking / fallback loop).
+fn read_foreground(cache: &mut ExeCache) -> ForegroundRead {
+    // hwnd == 0 (UAC prompt, secure desktop, lock screen) → non-activity.
+    let Some(hwnd) = win32::foreground_window() else {
+        return ForegroundRead::NoActivity;
+    };
+
+    // Shell/taskbar windows are not app activity.
+    if win32::is_shell_window(hwnd) {
+        return ForegroundRead::NoActivity;
+    }
+
+    let pid = win32::window_pid(hwnd);
+    let mut title = win32::window_text(hwnd);
+
+    // Resolve the exe basename (cached per pid to avoid OpenProcess spam).
+    let mut exe_base = resolve_exe(pid, cache).unwrap_or_else(|| "unknown".to_string());
+
+    // UWP: ApplicationFrameHost hosts real apps in child windows. Prefer
+    // the child's process/title; keep the host when that fails.
+    if exe_base.eq_ignore_ascii_case(UWP_HOST_EXE) {
+        if let Some(child) = win32::find_uwp_child_window(pid, hwnd) {
+            let child_pid = win32::window_pid(child);
+            if let Some(child_exe) = resolve_exe(child_pid, cache) {
+                exe_base = child_exe;
+                let child_title = win32::window_text(child);
+                if !child_title.is_empty() {
+                    title = child_title;
+                }
+            }
+        }
+    }
+
+    ForegroundRead::State(WindowSnapshot {
+        app: names::app_from_exe(&exe_base),
+        title,
+        exe: exe_base,
+    })
+}
+
+/// Open a new segment (duration 0 — the read side derives elapsed time).
+fn send_open(sink: &Sink, state: &CurrentState) {
+    sink.emit(
+        BUCKET_ID,
+        RawEvent {
+            timestamp_ms: state.start_ms,
+            duration_ms: 0,
+            data: state.data.clone(),
+        },
+    );
+}
+
+/// Close the open segment with its EXACT duration. Same timestamp + same data as
+/// the open row → the pinned heartbeat-merge extends it instead of inserting.
+fn close_segment(sink: &Sink, state: &CurrentState) {
+    let duration_ms = (win32::now_ms() - state.start_ms).max(0);
+    sink.emit(
+        BUCKET_ID,
+        RawEvent {
+            timestamp_ms: state.start_ms,
+            duration_ms,
+            data: state.data.clone(),
+        },
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Bounded pid→exe cache (plan §16.5)
+// ---------------------------------------------------------------------------
+
+/// pid → exe basename with a hard cap; FIFO-evicts the oldest entry on overflow.
+struct ExeCache {
+    map: HashMap<u32, String>,
+    order: VecDeque<u32>,
+}
+
+impl ExeCache {
+    fn new() -> Self {
+        Self { map: HashMap::new(), order: VecDeque::new() }
+    }
+
+    fn get(&self, pid: u32) -> Option<&String> {
+        self.map.get(&pid)
+    }
+
+    fn insert(&mut self, pid: u32, name: String) {
+        if self.map.contains_key(&pid) {
+            return; // keep first-seen position (FIFO order unchanged)
+        }
+        if self.map.len() >= EXE_CACHE_MAX {
+            if let Some(old) = self.order.pop_front() {
+                self.map.remove(&old);
+            }
+        }
+        self.map.insert(pid, name);
+        self.order.push_back(pid);
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.map.len()
+    }
+}
+
+/// Resolve pid → exe basename with a bounded cache; None when the process can't
+/// be queried (elevated) and nothing is cached.
+fn resolve_exe(pid: u32, cache: &mut ExeCache) -> Option<String> {
     if pid == 0 {
         return None;
     }
-    if let Some(name) = cache.get(&pid) {
+    if let Some(name) = cache.get(pid) {
         return Some(name.clone());
     }
     let path = win32::process_exe_path(pid)?;
@@ -139,27 +429,14 @@ fn basename(path: &str) -> String {
     path.rsplit(['\\', '/']).next().unwrap_or(path).to_string()
 }
 
-/// Fire-and-forget emit (ordering is preserved by the single writer channel;
-/// watchers don't need insert/merge counts back).
-fn send(sink: &Sink, state: CurrentState, duration_ms: i64) {
-    let data = json!({
-        "app": state.app,
-        "title": state.title,
-        "exe": state.exe,
-    });
-    sink.emit(
-        BUCKET_ID,
-        RawEvent {
-            timestamp_ms: state.start_ms,
-            duration_ms,
-            data: data.to_string(),
-        },
-    );
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::db::Db;
+    use serde_json::Value;
+    use std::sync::atomic::{AtomicU32, Ordering as AtomicOrdering};
+
+    static COUNTER: AtomicU32 = AtomicU32::new(0);
 
     #[test]
     fn basename_extracts_last_segment() {
@@ -170,7 +447,7 @@ mod tests {
 
     #[test]
     fn resolve_exe_caches_and_handles_pid_zero() {
-        let mut cache = HashMap::new();
+        let mut cache = ExeCache::new();
         // pid 0 is never resolvable.
         assert!(resolve_exe(0, &mut cache).is_none());
         // A real pid (our own) resolves to a non-empty basename when queryable.
@@ -180,5 +457,86 @@ mod tests {
             // Second call hits the cache.
             assert_eq!(resolve_exe(pid, &mut cache).as_deref(), Some(name.as_str()));
         }
+    }
+
+    #[test]
+    fn exe_cache_is_bounded_and_evicts_oldest() {
+        let mut cache = ExeCache::new();
+        let overflow = EXE_CACHE_MAX as u32 + 10;
+        for pid in 1..=overflow {
+            cache.insert(pid, format!("app{pid}.exe"));
+        }
+        assert_eq!(cache.len(), EXE_CACHE_MAX);
+        // Oldest entries evicted; newest kept.
+        assert!(cache.get(1).is_none());
+        assert!(cache.get(10).is_none());
+        assert_eq!(cache.get(overflow).map(String::as_str), Some(format!("app{overflow}.exe").as_str()));
+        assert_eq!(cache.get(EXE_CACHE_MAX as u32).map(String::as_str), Some(format!("app{}.exe", EXE_CACHE_MAX).as_str()));
+    }
+
+    #[test]
+    fn reinserting_same_pid_does_not_grow_cache() {
+        let mut cache = ExeCache::new();
+        cache.insert(7, "a.exe".into());
+        cache.insert(7, "b.exe".into()); // ignored — first-seen wins
+        assert_eq!(cache.len(), 1);
+        assert_eq!(cache.get(7).map(String::as_str), Some("a.exe"));
+    }
+
+    #[tokio::test]
+    async fn apply_read_opens_then_closes_segments_with_exact_durations() {
+        // Real DB + Sink: verify the close-merge semantics end to end.
+        let path = std::env::temp_dir().join(format!(
+            "activity-timer-agent-window-test-{}-{}.db",
+            std::process::id(),
+            COUNTER.fetch_add(1, AtomicOrdering::Relaxed)
+        ));
+        let _ = std::fs::remove_file(&path);
+        let (db, handle) = Db::open(&path).expect("open test db");
+        let (notify_tx, notify_rx) = tokio::sync::mpsc::channel(1);
+        drop(notify_rx); // relay not running; Sink pings are no-ops
+        let sink = Sink::new(db.clone(), notify_tx);
+
+        let mut current: Option<CurrentState> = None;
+        apply_read(&sink, snapshot("Chrome", "t1", "chrome.exe"), &mut current);
+        db.sync().await.unwrap();
+        let last = db.last_event(BUCKET_ID).unwrap().expect("open segment emitted");
+        assert_eq!(last.duration_ms, 0); // open segment starts at duration 0
+        assert_eq!(last.data.get("app").and_then(Value::as_str), Some("Chrome"));
+
+        // Same state → nothing new emitted (state-change-only).
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        apply_read(&sink, snapshot("Chrome", "t1", "chrome.exe"), &mut current);
+        db.sync().await.unwrap();
+        assert_eq!(db.all_events_in_range(0, i64::MAX).unwrap().len(), 1);
+
+        // Different state → old segment closed with exact duration, new one open.
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        apply_read(&sink, snapshot("Firefox", "t2", "firefox.exe"), &mut current);
+        db.sync().await.unwrap();
+
+        let rows = db.all_events_in_range(0, i64::MAX).unwrap();
+        assert_eq!(rows.len(), 2);
+        let chrome = rows.iter().find(|r| r.data.get("app").and_then(Value::as_str) == Some("Chrome")).unwrap();
+        assert!(chrome.duration_ms >= 20, "closed segment should carry its exact duration, got {}", chrome.duration_ms);
+        let firefox = rows.iter().find(|r| r.data.get("app").and_then(Value::as_str) == Some("Firefox")).unwrap();
+        assert_eq!(firefox.duration_ms, 0);
+
+        // Drop the Sink FIRST: it holds a Db clone (writer-channel sender);
+        // joining the writer thread before that would block forever.
+        drop(sink);
+        drop(db);
+        let _ = handle.join();
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(format!("{}-wal", path.display()));
+        let _ = std::fs::remove_file(format!("{}-shm", path.display()));
+    }
+
+    fn snapshot(app: &str, title: &str, exe: &str) -> ForegroundRead {
+        ForegroundRead::State(WindowSnapshot {
+            app: app.to_string(),
+            title: title.to_string(),
+            exe: exe.to_string(),
+        })
     }
 }

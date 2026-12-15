@@ -2,9 +2,12 @@
 //! Ported from v1 `src/win32.rs` (local-midnight helpers dropped — the agent's
 //! summary default is a rolling 24 h window, no local-time derivation needed).
 
-use windows_sys::Win32::Foundation::{BOOL, CloseHandle, HWND, LPARAM};
+use windows_sys::Win32::Foundation::{BOOL, CloseHandle, FILETIME, HWND, LPARAM};
+use windows_sys::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
 use windows_sys::Win32::System::SystemInformation::GetTickCount64;
-use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_NAME_WIN32};
+use windows_sys::Win32::System::Threading::{
+    GetCurrentProcess, GetProcessTimes, OpenProcess, PROCESS_NAME_WIN32,
+};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     EnumChildWindows, GetClassNameW, GetForegroundWindow, GetWindowTextW, GetWindowThreadProcessId,
@@ -14,11 +17,15 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 /// works on most processes (including some elevated ones) without full rights.
 pub const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
 
-/// Window classes that are shell/taskbar chrome, not real app activity.
+/// Window classes that are shell/taskbar chrome or the lock screen — not real
+/// app activity. LogonUI/LockApp keep a session lock from being recorded as
+/// foreground activity (belt-and-braces next to the E2 suspend flag).
 const SHELL_CLASSES: &[&str] = &[
     "Progman",                 // desktop background
     "Shell_TrayWnd",           // taskbar (Win10 + Win11)
     "Shell_SecondaryTrayWnd",  // second taskbar
+    "LogonUI",                 // session lock screen (legacy)
+    "LockApp",                 // session lock screen (Win10/11)
 ];
 
 /// Foreground window handle, or None when there is none (UAC / secure desktop).
@@ -162,6 +169,43 @@ pub fn now_ms() -> i64 {
         .unwrap_or(0)
 }
 
+// ---------------------------------------------------------------------------
+// E4 self-measurement (plan §16.6): working set + CPU time of THIS process
+// ---------------------------------------------------------------------------
+
+/// Working set size of this process in KB via GetProcessMemoryInfo; 0 on failure.
+/// Exposed as `/health` `rss_kb` — the RAM-budget verification harness.
+pub fn working_set_kb() -> u64 {
+    unsafe {
+        let mut counters: PROCESS_MEMORY_COUNTERS = std::mem::zeroed();
+        // MSDN contract: `cb` must be set to the struct size BEFORE the call.
+        counters.cb = std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
+        if GetProcessMemoryInfo(GetCurrentProcess(), &mut counters, counters.cb) == 0 {
+            return 0;
+        }
+        (counters.WorkingSetSize as u64) / 1024
+    }
+}
+
+/// Total CPU time (user + kernel, in 100 ns units) consumed by this process.
+/// None on failure. Sampled every 60 s by the metrics sampler → `cpu_ms_last_min`.
+pub fn process_cpu_total_100ns() -> Option<u64> {
+    unsafe {
+        let mut creation: FILETIME = std::mem::zeroed();
+        let mut exit: FILETIME = std::mem::zeroed();
+        let mut kernel: FILETIME = std::mem::zeroed();
+        let mut user: FILETIME = std::mem::zeroed();
+        if GetProcessTimes(GetCurrentProcess(), &mut creation, &mut exit, &mut kernel, &mut user) == 0 {
+            return None;
+        }
+        Some(filetime_to_u64(kernel) + filetime_to_u64(user))
+    }
+}
+
+fn filetime_to_u64(t: FILETIME) -> u64 {
+    ((t.dwHighDateTime as u64) << 32) | (t.dwLowDateTime as u64)
+}
+
 /// Computer name (hostname) via GetComputerNameW. Falls back to the COMPUTERNAME
 /// env var, then "unknown". Used for device registration on the server.
 pub fn computer_name() -> String {
@@ -182,6 +226,84 @@ pub fn computer_name() -> String {
 /// OS label sent to the server for device registration (e.g. "windows-x86_64").
 pub fn os_label() -> String {
     format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH)
+}
+
+// ---------------------------------------------------------------------------
+// Local timezone — shipped with every ingest batch so the server can bucket
+// days by the DEVICE's clock (user requirement: "looked at the clock on the
+// computer it's on").
+// ---------------------------------------------------------------------------
+
+/// Days since the Unix epoch for a civil date (Howard Hinnant's algorithm —
+/// same implementation as the server's timeutil).
+fn days_from_civil(y: i32, m: u32, d: u32) -> i64 {
+    let y = y as i64;
+    let m = m as i64;
+    let d = d as i64;
+    let y_adj = if m <= 2 { y - 1 } else { y };
+    let era = if y_adj >= 0 { y_adj } else { y_adj - 399 } / 400;
+    let yoe = y_adj - era * 400; // [0, 399]
+    let mp = (m + 9) % 12; // Mar=0 .. Feb=11
+    let doy = (153 * mp + 2) / 5 + d - 1; // [0, 365]
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy; // [0, 146096]
+    era * 146_097 + doe - 719_468
+}
+
+/// The machine's local timezone: `(UTC offset in minutes, timezone name)`.
+/// Positive offset = east of UTC (e.g. IST = +330).
+///
+/// The offset is derived by comparing `GetLocalTime` with the current UTC epoch
+/// (the same trick the server uses for local-midnight boundaries) — exact and
+/// DST-safe. The name comes from `GetTimeZoneInformation`'s `TimeZoneKeyName`;
+/// when unavailable it falls back to an offset-derived label ("UTC+05:30").
+pub fn local_tz() -> (i32, String) {
+    let offset_min = local_offset_minutes();
+    let name = timezone_key_name().unwrap_or_else(|| tz_offset_label(offset_min));
+    (offset_min, name)
+}
+
+/// UTC↔local offset in minutes via GetLocalTime vs the current UTC epoch.
+fn local_offset_minutes() -> i32 {
+    use windows_sys::Win32::Foundation::SYSTEMTIME;
+    use windows_sys::Win32::System::SystemInformation::GetLocalTime;
+    unsafe {
+        let mut st: SYSTEMTIME = std::mem::zeroed();
+        GetLocalTime(&mut st); // returns () in windows-sys 0.59
+        if st.wYear == 0 {
+            return 0;
+        }
+        let days = days_from_civil(st.wYear as i32, st.wMonth as u32, st.wDay as u32);
+        let local_wall_s = days * 86_400 + st.wHour as i64 * 3600 + st.wMinute as i64 * 60 + st.wSecond as i64;
+        let utc_now_s = now_ms() / 1000;
+        ((local_wall_s - utc_now_s) / 60) as i32
+    }
+}
+
+/// Windows timezone display name (e.g. "India Standard Time"); None when the
+/// API fails or the key is empty. Uses the DYNAMIC info struct — only it carries
+/// `TimeZoneKeyName` (the plain TIME_ZONE_INFORMATION does not).
+fn timezone_key_name() -> Option<String> {
+    use windows_sys::Win32::System::Time::{GetDynamicTimeZoneInformation, DYNAMIC_TIME_ZONE_INFORMATION, TIME_ZONE_ID_INVALID};
+    unsafe {
+        let mut tzi: DYNAMIC_TIME_ZONE_INFORMATION = std::mem::zeroed();
+        if GetDynamicTimeZoneInformation(&mut tzi) == TIME_ZONE_ID_INVALID {
+            return None;
+        }
+        let len = tzi.TimeZoneKeyName.iter().position(|&c| c == 0).unwrap_or(tzi.TimeZoneKeyName.len());
+        let name = String::from_utf16_lossy(&tzi.TimeZoneKeyName[..len]);
+        if name.trim().is_empty() {
+            None
+        } else {
+            Some(name)
+        }
+    }
+}
+
+/// "UTC+05:30" / "UTC-08:00" style label for an offset in minutes.
+pub fn tz_offset_label(offset_min: i32) -> String {
+    let sign = if offset_min < 0 { '-' } else { '+' };
+    let a = offset_min.abs();
+    format!("UTC{}{:02}:{:02}", sign, a / 60, a % 60)
 }
 
 #[cfg(test)]
@@ -213,5 +335,43 @@ mod tests {
         let label = os_label();
         assert!(label.contains('-'));
         assert!(label.starts_with("windows"));
+    }
+
+    #[test]
+    fn working_set_is_sane() {
+        let kb = working_set_kb();
+        // A running Rust test binary is at least a few MB; sanity-bound it.
+        assert!(kb > 1_024, "working set looks bogus: {kb} KB");
+        assert!(kb < 4 * 1_024 * 1_024, "working set implausibly large: {kb} KB");
+    }
+
+    #[test]
+    fn process_cpu_total_is_available_and_non_decreasing() {
+        let a = process_cpu_total_100ns().expect("GetProcessTimes should work for self");
+        let b = process_cpu_total_100ns().expect("GetProcessTimes should work for self");
+        assert!(b >= a, "CPU total went backwards: {a} → {b}");
+    }
+
+    #[test]
+    fn days_from_civil_known_values() {
+        assert_eq!(days_from_civil(1970, 1, 1), 0);
+        assert_eq!(days_from_civil(2026, 12, 15), 20802);
+    }
+
+    #[test]
+    fn local_tz_offset_is_plausible() {
+        let (offset_min, name) = local_tz();
+        // Real-world offsets span UTC-12:00 .. UTC+14:00.
+        assert!((-14 * 60..=14 * 60).contains(&offset_min), "implausible offset: {offset_min}");
+        assert!(!name.trim().is_empty(), "timezone name must not be empty");
+    }
+
+    #[test]
+    fn tz_offset_label_formats() {
+        assert_eq!(tz_offset_label(330), "UTC+05:30"); // IST
+        assert_eq!(tz_offset_label(-330), "UTC-05:30");
+        assert_eq!(tz_offset_label(0), "UTC+00:00");
+        assert_eq!(tz_offset_label(-60), "UTC-01:00");
+        assert_eq!(tz_offset_label(840), "UTC+14:00");
     }
 }

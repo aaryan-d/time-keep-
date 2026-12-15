@@ -1,28 +1,41 @@
-//! Idle (AFK) watcher: polls GetLastInputInfo + GetTickCount64 every 5 s (AW
-//! cadence) and emits `afkstatus` state-transition events to bucket
-//! `aw-watcher-afk`. Ported from v1, with the pause gap fixed: while paused we
-//! emit nothing (v1's idle watcher ignored pause).
+//! Idle (AFK) watcher (plan §16.3 E2): GetLastInputInfo + GetTickCount64 with
+//! **adaptive cadence** and **state-change-only emission**, emitting `afkstatus`
+//! transition events to bucket `aw-watcher-afk`.
 //!
-//! idle_ms uses mod-2³² wrap arithmetic with an input-ahead guard. While a status
-//! persists we heartbeat (same timestamp, growing duration → merge). On transition
-//! we emit a new event whose timestamp is the last-input time (when idle began /
-//! when activity resumed), clamped to stay ordered.
+//! Cadence (pure, unit-tested via `next_wait`):
+//! - Active (`idle_ms < threshold`): ~2 s polls (`idle_poll_active_secs`).
+//! - Approaching the threshold: one-shot deadline exactly at
+//!   `(threshold − elapsed)` so the idle transition is emitted without lag.
+//! - Stably idle: stretch to `idle_poll_idle_secs` (~30 s). Accuracy is
+//!   unaffected — idle timestamps use `last_input_time`, so detection lag only
+//!   delays *emission*, never the recorded time.
+//! - Paused or session-suspended (lock/sleep via WM_POWERBROADCAST / WTS):
+//!   timers suspend, nothing is emitted, and the open segment is closed with its
+//!   exact duration at onset — lock/sleep time is never misattributed as active.
+//!
+//! Emission: on transition, close the previous segment with its exact duration
+//! (same ts + same data → pinned heartbeat-merge extends it) and open the new one
+//! at the last-input time (v1 semantics, clamped ordered). While a status persists
+//! we emit NOTHING — no per-tick heartbeats; the read side (`api.rs`) derives
+//! elapsed time for the latest open segment.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
 use serde_json::json;
+use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
-use tokio::time::{interval, MissedTickBehavior};
 
 use crate::config::{Config, RuntimeFlags};
 use crate::db::RawEvent;
+use crate::metrics;
 use crate::relay::Sink;
 use crate::win32;
 
-const POLL_INTERVAL: Duration = Duration::from_secs(5);
 const BUCKET_ID: &str = "aw-watcher-afk";
+/// Floor for the one-shot deadline so a zero/negative remainder can't spin.
+const MIN_WAIT: Duration = Duration::from_millis(50);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Status {
@@ -39,8 +52,16 @@ impl Status {
     }
 }
 
-pub fn spawn(sink: Sink, runtime: Arc<RuntimeFlags>, config: Arc<Config>, shutdown: Arc<AtomicBool>) -> JoinHandle<()> {
-    tokio::spawn(async move { run(sink, runtime, config, shutdown).await })
+/// Spawn the idle watcher. `stop_rx` wakes it immediately on graceful shutdown
+/// (the adaptive wait can be up to ~30 s, so a flag check alone is too slow).
+pub fn spawn(
+    sink: Sink,
+    runtime: Arc<RuntimeFlags>,
+    config: Arc<Config>,
+    shutdown: Arc<AtomicBool>,
+    stop_rx: mpsc::Receiver<()>,
+) -> JoinHandle<()> {
+    tokio::spawn(async move { run(sink, runtime, config, shutdown, stop_rx).await })
 }
 
 /// Compute the seed (status, timestamp) for a fresh observation boundary.
@@ -73,36 +94,103 @@ fn seed_state(sink: &Sink, config: &Config) -> (Status, i64) {
     compute_seed(idle_ms, threshold_ms, now, prior)
 }
 
-async fn run(sink: Sink, runtime: Arc<RuntimeFlags>, config: Arc<Config>, shutdown: Arc<AtomicBool>) {
-    let mut tick = interval(POLL_INTERVAL);
-    tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
+/// Adaptive wait before the next idle check. Pure — unit-tested.
+///
+/// - `silent` (paused or session-suspended): stretched idle cadence; nothing is
+///   emitted meanwhile, so there is no accuracy reason to poll faster.
+/// - NotIdle: ~active cadence, but a one-shot exactly at the threshold crossing
+///   once within one active tick of it (`threshold − elapsed`) — emission never lags.
+/// - Idle (stable): idle cadence (~30 s); on return the transition is caught
+///   within that window and timestamped at the last-input time regardless.
+fn next_wait(
+    idle_ms: u64,
+    threshold_ms: u64,
+    status: Status,
+    silent: bool,
+    active_cadence: Duration,
+    idle_cadence: Duration,
+) -> Duration {
+    if silent {
+        return idle_cadence;
+    }
+    match status {
+        Status::NotIdle => {
+            let remaining = Duration::from_millis(threshold_ms.saturating_sub(idle_ms));
+            active_cadence.min(remaining.max(MIN_WAIT))
+        }
+        Status::Idle => idle_cadence,
+    }
+}
+
+async fn run(
+    sink: Sink,
+    runtime: Arc<RuntimeFlags>,
+    config: Arc<Config>,
+    shutdown: Arc<AtomicBool>,
+    mut stop_rx: mpsc::Receiver<()>,
+) {
+    let active_cadence = Duration::from_secs(config.idle_poll_active_secs);
+    let idle_cadence = Duration::from_secs(config.idle_poll_idle_secs);
 
     // Seed state from the current idle reading (clamped against cached events).
     let (mut status, mut status_start) = seed_state(&sink, &config);
     let mut was_paused = runtime.paused();
+    let mut was_suspended = false;
     if !was_paused {
-        send(&sink, status, status_start, 0);
+        send_open(&sink, status, status_start);
     }
 
     loop {
-        tick.tick().await;
+        // Adaptive wait: 2 s active → one-shot at the crossing → 30 s stably idle;
+        // stretched while paused/suspended.
+        let silent = runtime.paused() || runtime.session_suspended();
+        let idle_ms = win32::idle_ms();
+        let threshold_ms = config.idle_threshold_secs() * 1000;
+        let wait = next_wait(idle_ms, threshold_ms, status, silent, active_cadence, idle_cadence);
 
-        // Shutdown → exit promptly so main can close the DB.
+        tokio::select! {
+            _ = tokio::time::sleep(wait) => {}
+            maybe = stop_rx.recv() => {
+                let _ = maybe;
+                break; // graceful shutdown — exit promptly so main can close the DB
+            }
+        }
+        metrics::bump_idle_tick();
+
         if shutdown.load(Ordering::Relaxed) {
             break;
         }
 
-        // Paused → emit nothing (v2 pause is honored here; v1 gap fixed). When
-        // the pause lifts we re-seed from the current reading so a long idle
-        // gap isn't back-dated onto the pre-pause segment.
+        // Paused → emit nothing. Close the open segment at pause onset (exact end)
+        // and re-seed on resume so a long gap isn't back-dated onto prior segments.
         if runtime.paused() {
-            was_paused = true;
+            if !was_paused {
+                close_segment(&sink, status, status_start, win32::now_ms());
+                was_paused = true;
+            }
             continue;
         }
         if was_paused {
             was_paused = false;
             (status, status_start) = seed_state(&sink, &config);
-            send(&sink, status, status_start, 0);
+            send_open(&sink, status, status_start);
+            continue;
+        }
+
+        // Session locked / system suspended (WM_POWERBROADCAST / WTS via the
+        // eventwin message loop) → suspend timers; lock/sleep time is never
+        // misattributed as active or idle-observed. Re-seed on resume.
+        if runtime.session_suspended() {
+            if !was_suspended {
+                close_segment(&sink, status, status_start, win32::now_ms());
+                was_suspended = true;
+            }
+            continue;
+        }
+        if was_suspended {
+            was_suspended = false;
+            (status, status_start) = seed_state(&sink, &config);
+            send_open(&sink, status, status_start);
             continue;
         }
 
@@ -113,21 +201,36 @@ async fn run(sink: Sink, runtime: Arc<RuntimeFlags>, config: Arc<Config>, shutdo
         let desired = if idle_ms >= threshold_ms { Status::Idle } else { Status::NotIdle };
 
         if desired == status {
-            // Same status → heartbeat extends the open event.
-            let duration_ms = (now - status_start).max(0);
-            send(&sink, status, status_start, duration_ms);
+            // Stable → emit nothing (state-change-only emission; the read side
+            // derives elapsed time for the latest open segment).
         } else {
-            // Transition: timestamp = last-input time (idle began / activity
-            // resumed), clamped to stay after the previous event's start.
-            let transition_ts = now.saturating_sub(idle_ms as i64).max(status_start + 1);
+            // Transition: close the previous segment with its exact duration
+            // (it ended at the last-input time — when input stopped, or when the
+            // user returned), then open the new one at the last-input time
+            // (v1 semantics), clamped to stay ordered.
+            let last_input = now.saturating_sub(idle_ms as i64);
+            close_segment(&sink, status, status_start, last_input.max(status_start));
+            let transition_ts = last_input.max(status_start + 1);
             status = desired;
             status_start = transition_ts;
-            send(&sink, status, transition_ts, 0);
+            send_open(&sink, status, status_start);
         }
     }
+
+    // Graceful exit: close the open segment with its exact duration.
+    close_segment(&sink, status, status_start, win32::now_ms());
 }
 
-fn send(sink: &Sink, status: Status, timestamp_ms: i64, duration_ms: i64) {
+/// Open a new status segment (duration 0 — the read side derives elapsed time).
+fn send_open(sink: &Sink, status: Status, timestamp_ms: i64) {
+    let data = json!({ "status": status.as_str() });
+    sink.emit(BUCKET_ID, RawEvent { timestamp_ms, duration_ms: 0, data: data.to_string() });
+}
+
+/// Close the open segment with its exact duration. Same ts + same data as the
+/// open row → the pinned heartbeat-merge extends it instead of inserting.
+fn close_segment(sink: &Sink, status: Status, timestamp_ms: i64, end_ms: i64) {
+    let duration_ms = (end_ms - timestamp_ms).max(0);
     let data = json!({ "status": status.as_str() });
     sink.emit(BUCKET_ID, RawEvent { timestamp_ms, duration_ms, data: data.to_string() });
 }
@@ -169,7 +272,7 @@ mod tests {
     #[test]
     fn seed_keeps_desired_ts_when_after_prior_end() {
         // Prior event ended at 500_000; desired_ts 800_000 > that → use desired.
-        let (status, ts) = compute_seed(200_000, 180_000, 1_000_000, Some((400_000, 100_000)));
+        let (status, ts) = compute_seed(200_000, 180_000, 1_000_000, Some((500_000, 100_000)));
         assert_eq!(status, Status::Idle);
         assert_eq!(ts, 800_000);
     }
@@ -188,5 +291,43 @@ mod tests {
         let (status, ts) = compute_seed(600_000, 180_000, 1_000_000, Some((400_000, 600_500)));
         assert_eq!(status, Status::Idle);
         assert_eq!(ts, 1_000_500); // prior end wins (strictly increasing ts)
+    }
+
+    // -----------------------------------------------------------------------
+    // E2: adaptive cadence (pure state machine — no live timers needed)
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn next_wait_active_far_from_threshold_uses_active_cadence() {
+        let wait = next_wait(10_000, 180_000, Status::NotIdle, false, Duration::from_secs(2), Duration::from_secs(30));
+        assert_eq!(wait, Duration::from_secs(2));
+    }
+
+    #[test]
+    fn next_wait_active_near_threshold_oneshots_at_crossing() {
+        // 179.5 s idle, threshold 180 s → wake exactly at the crossing (500 ms),
+        // not a full 2 s tick later — the idle emission never lags.
+        let wait = next_wait(179_500, 180_000, Status::NotIdle, false, Duration::from_secs(2), Duration::from_secs(30));
+        assert_eq!(wait, Duration::from_millis(500));
+    }
+
+    #[test]
+    fn next_wait_at_or_past_threshold_floors_to_min_wait() {
+        // Remainder ≤ 0 (transition pending) → small floor, never zero-spin.
+        let wait = next_wait(200_000, 180_000, Status::NotIdle, false, Duration::from_secs(2), Duration::from_secs(30));
+        assert_eq!(wait, MIN_WAIT);
+    }
+
+    #[test]
+    fn next_wait_stable_idle_stretches_to_idle_cadence() {
+        let wait = next_wait(600_000, 180_000, Status::Idle, false, Duration::from_secs(2), Duration::from_secs(30));
+        assert_eq!(wait, Duration::from_secs(30));
+    }
+
+    #[test]
+    fn next_wait_silent_stretches_even_when_active() {
+        // Paused/suspended: timers suspend → idle cadence regardless of status.
+        let wait = next_wait(1_000, 180_000, Status::NotIdle, true, Duration::from_secs(2), Duration::from_secs(30));
+        assert_eq!(wait, Duration::from_secs(30));
     }
 }

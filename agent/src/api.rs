@@ -7,24 +7,30 @@
 //! - GET  /api/v1/summary            — from the local cache (default: last 24 h).
 //! - GET  /health                    — tiny agent status.
 //! - GET  /api/v1/health             — v1 alias {ok:true} for old popup code.
+//! - GET  /setup + POST /setup       — first-run setup website (plan §17).
+//! - GET  / and /status              — minimal status page after setup (§17.4).
 //!
 //! CORS is permissive on everything (safe: loopback-bound, no UI served).
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
-use axum::extract::{Path, Query, State};
-use axum::response::{IntoResponse, Response};
+use axum::extract::{Form, Path, Query, State};
+use axum::response::{Html, IntoResponse, Redirect, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
 use tower_http::cors::CorsLayer;
 
-use crate::config::RuntimeFlags;
+use crate::config::{Config, RuntimeFlags};
 use crate::db::{Db, EventRow, RawEvent};
+use crate::idle_clip::{build_idle_intervals, clip_to_active};
+use crate::metrics;
 use crate::names;
 use crate::relay::Sink;
+use crate::setup;
 use crate::win32;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -35,12 +41,42 @@ const BUCKET_AFK: &str = "aw-watcher-afk";
 const BUCKET_WEB: &str = "aw-watcher-web";
 const DAY_MS: i64 = 86_400_000;
 
+/// Agent-owned buckets: the watchers open segments at duration_ms = 0 and close
+/// them with the exact duration on change (§16.2 emission model). Extension-fed
+/// buckets (web) carry real durations from their own heartbeats — untouched.
+fn is_agent_bucket(bucket_id: &str) -> bool {
+    bucket_id == BUCKET_WINDOW || bucket_id == BUCKET_AFK
+}
+
+/// Derive elapsed time for an OPEN segment: the latest row of an agent bucket
+/// still reading duration 0 is ongoing — its activity continues until `now_ms`.
+/// v1's per-second heartbeats used to keep this fresh; the read side derives it
+/// now, so no timer wakeups are needed. Closed rows (duration > 0) pass through.
+fn effective_duration(row: &EventRow, now_ms: i64) -> i64 {
+    if row.duration_ms == 0 && is_agent_bucket(&row.bucket_id) {
+        return (now_ms - row.timestamp_ms).max(0);
+    }
+    row.duration_ms
+}
+
 #[derive(Clone)]
 pub struct AppState {
     pub db: Db,
     pub sink: Sink,
     pub runtime: Arc<RuntimeFlags>,
     pub device_id: String,
+    /// Machine hostname + OS label — exposed on /health for the status page (§17.4).
+    pub hostname: String,
+    pub os: String,
+    /// Local HTTP port this agent serves — the status page tells users what to
+    /// set as their extension's `agent_port` (§18).
+    pub local_port: u16,
+    /// Machine's local UTC offset in minutes + timezone name — exposed on
+    /// /health for verification that the device clock ships to the server.
+    pub tz_offset_min: i32,
+    pub tz_name: String,
+    /// First-run setup state (§17): hot-swappable config, done flag, limiter.
+    pub setup: setup::SetupState,
 }
 
 // ---------------------------------------------------------------------------
@@ -55,6 +91,9 @@ pub fn router(state: AppState) -> Router {
         .route("/health", get(v1_health_alias));
 
     Router::new()
+        .route("/", get(root))
+        .route("/setup", get(setup_form).post(setup_submit))
+        .route("/status", get(status_route))
         .route("/health", get(health))
         .nest("/api/v1", api)
         // Permissive CORS — extensions get random moz-extension:// and
@@ -65,11 +104,152 @@ pub fn router(state: AppState) -> Router {
 }
 
 // ---------------------------------------------------------------------------
+// Setup + status pages (plan §17)
+// ---------------------------------------------------------------------------
+
+/// GET / — the status page once configured; redirect to /setup while
+/// unconfigured (§17.2: "While unconfigured, `/` redirects to `/setup`").
+async fn root(State(state): State<AppState>) -> Response {
+    status_or_setup_redirect(&state)
+}
+
+/// GET /status — same gating as `/` (§17.4).
+async fn status_route(State(state): State<AppState>) -> Response {
+    status_or_setup_redirect(&state)
+}
+
+fn status_or_setup_redirect(state: &AppState) -> Response {
+    if state.setup.done.load(Ordering::Relaxed) {
+        Html(setup::STATUS_PAGE).into_response()
+    } else {
+        Redirect::to("/setup").into_response()
+    }
+}
+
+/// GET /setup — the one-page form (§17.2). Host/port are pre-filled from the
+/// current config (handy for re-running setup); credentials never are.
+async fn setup_form(State(state): State<AppState>) -> Html<String> {
+    let cfg = state.setup.shared_cfg.get();
+    Html(setup::setup_page(None, &cfg.server_host, &cfg.server_port.to_string()))
+}
+
+/// POST /setup — validate against the REAL server contract (health → login →
+/// me → API key, auto-created when the field is empty), then save agent.toml
+/// next to the exe + a setup_done marker in agent.db meta, and apply the
+/// config in-process (§17.2). The API key is never echoed back to the page.
+async fn setup_submit(State(state): State<AppState>, Form(form): Form<HashMap<String, String>>) -> Response {
+    // Loopback-only + rate-limited (§17.2 security): 10 attempts/minute.
+    if !state.setup.limiter.allow() {
+        return (
+            axum::http::StatusCode::TOO_MANY_REQUESTS,
+            Html(setup::message_page("Too many setup attempts — wait a minute, then reload /setup.")),
+        )
+            .into_response();
+    }
+
+    let host = form.get("server_host").map(|s| s.trim()).unwrap_or("").to_string();
+    let port_raw = form.get("server_port").map(|s| s.trim()).unwrap_or("").to_string();
+    let username = form.get("username").map(|s| s.trim()).unwrap_or("").to_string();
+    let password = form.get("password").cloned().unwrap_or_default(); // used verbatim — never trimmed
+    let api_key_field = form.get("api_key").map(|s| s.trim()).unwrap_or("").to_string();
+
+    let port: u16 = match port_raw.parse() {
+        Ok(p) if p > 0 => p,
+        _ => return setup_error(&host, &port_raw, "server port must be a number between 1 and 65535"),
+    };
+    if host.is_empty() {
+        return setup_error("", &port_raw, "server host is required");
+    }
+    if username.is_empty() || password.is_empty() {
+        return setup_error(
+            &host,
+            &port.to_string(),
+            "username and password are required — the agent logs in so you can see who owns the data",
+        );
+    }
+
+    let input = setup::SetupInput {
+        server_host: host.clone(),
+        server_port: port,
+        api_key: api_key_field,
+        username,
+        password,
+    };
+
+    match setup::validate_setup(&input, &state.setup.hostname).await {
+        Err(f) => setup_error(&input.server_host, &input.server_port.to_string(), &f.message),
+        Ok(outcome) => {
+            // Build the resolved config: server/key from the form; device id,
+            // local port and cadence keys carry over from the running config.
+            let cur = state.setup.shared_cfg.get();
+            let new_cfg = Config {
+                server_host: input.server_host.clone(),
+                server_port: input.server_port,
+                api_key: outcome.api_key.clone(),
+                device_id: cur.device_id.clone(),
+                local_port: cur.local_port,
+                idle_threshold_secs: AtomicU64::new(cur.idle_threshold_secs()),
+                idle_poll_active_secs: cur.idle_poll_active_secs,
+                idle_poll_idle_secs: cur.idle_poll_idle_secs,
+                safety_poll_secs: cur.safety_poll_secs,
+            };
+
+            // Persist (§17.2 "Saving"): agent.toml next to the exe + the
+            // redundant setup_done marker in agent.db meta.
+            if let Err(e) = setup::write_agent_toml(&state.setup.config_path, &new_cfg) {
+                return (
+                    axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                    Html(setup::message_page(&format!(
+                        "could not save agent.toml: {e} — keep the exe in a writable folder and retry"
+                    ))),
+                )
+                    .into_response();
+            }
+            if let Err(e) = state.db.set_meta("setup_done", "1").await {
+                eprintln!("[setup] could not record setup_done meta: {e}"); // redundant marker — non-fatal
+            }
+            let _ = state.db.set_meta("setup_ts_ms", &win32::now_ms().to_string()).await;
+
+            // In-process apply (§17.2 "Arc swap") + wake the relay so the saved
+            // key starts forwarding immediately ("tracking started").
+            state.setup.shared_cfg.swap(new_cfg);
+            state.setup.done.store(true, Ordering::Relaxed);
+            if let Some(tx) = &state.setup.notify {
+                let _ = tx.try_send(());
+            }
+
+            println!(
+                "[setup] saved — tracking as '{}' → {}:{}",
+                outcome.username, input.server_host, input.server_port
+            );
+            // The API key is NEVER echoed back (§17.2 security).
+            Html(setup::saved_page(&outcome.username, outcome.key_created, &input.server_host, input.server_port))
+                .into_response()
+        }
+    }
+}
+
+/// Re-render the setup form with an error banner (host/port re-populated;
+/// password/API key never are).
+fn setup_error(host: &str, port: &str, message: &str) -> Response {
+    (
+        axum::http::StatusCode::BAD_REQUEST,
+        Html(setup::setup_page(Some(message), host, port)),
+    )
+        .into_response()
+}
+
+// ---------------------------------------------------------------------------
 // Health
 // ---------------------------------------------------------------------------
 
-/// GET /health — tiny agent status (plan §6).
+/// GET /health — tiny agent status (plan §6) + E4 self-measurement stats
+/// (§16.6): rss_kb via GetProcessMemoryInfo, cpu_ms_last_min via GetProcessTimes
+/// deltas, wakeups_last_min via the instrumented wakeup-proxy counters. Also
+/// carries the fields the §17.4 status page renders (device identity, agent
+/// port, where this agent points) — additive; extension consumers unaffected.
 async fn health(State(state): State<AppState>) -> Json<Value> {
+    let cfg = state.setup.shared_cfg.get();
     Json(json!({
         "ok": true,
         "agent": AGENT_NAME,
@@ -78,6 +258,19 @@ async fn health(State(state): State<AppState>) -> Json<Value> {
         "queued_events": state.db.queue_count(),
         "paused": state.runtime.paused(),
         "device_id": state.device_id,
+        // Status page (§17.4): device identity + agent port + server target.
+        "hostname": state.hostname,
+        "os": state.os,
+        "local_port": state.local_port,
+        "server_host": cfg.server_host,
+        "server_port": cfg.server_port,
+        // Local-clock info shipped with every ingest batch (verification).
+        "tz_offset_min": state.tz_offset_min,
+        "tz_name": state.tz_name,
+        // E4 budgets (plan §16.1): RAM < ~20 MB; near-idle CPU; few wakeups/min.
+        "rss_kb": win32::working_set_kb(),
+        "cpu_ms_last_min": metrics::last_cpu_ms(),
+        "wakeups_last_min": metrics::last_wakeups(),
     }))
 }
 
@@ -185,12 +378,25 @@ async fn current(State(state): State<AppState>) -> Response {
         Err(e) => return err500(&e),
     };
 
-    // An ongoing idle event that is the most recent activity → type "idle".
-    let afk_is_idle_ongoing = afk.as_ref().is_some_and(|a| {
-        a.data.get("status").and_then(Value::as_str) == Some("idle")
-            && window.as_ref().is_none_or(|w| a.timestamp_ms >= w.timestamp_ms)
-            && web.as_ref().is_none_or(|w| a.timestamp_ms >= w.timestamp_ms)
-    });
+    // Idle wins when the latest afk event is "idle" AND its interval overlaps
+    // the latest window/web activity (or there is no activity) — an app segment
+    // overlapping idle is reported as idle, not active. A newer "not-idle" afk
+    // event means the user is back, even if an older idle row exists.
+    // Open (duration-0) agent segments count up to now (§16.2 read-side derivation).
+    let now = win32::now_ms();
+    let afk_is_idle = afk.as_ref().is_some_and(|a| a.data.get("status").and_then(Value::as_str) == Some("idle"));
+    let active_events: Vec<&EventRow> = [window.as_ref(), web.as_ref()].into_iter().flatten().collect();
+    let idle_wins = afk_is_idle && match afk.as_ref() {
+        Some(a) => {
+            let a_start = a.timestamp_ms;
+            let a_end = a.timestamp_ms + effective_duration(a, now);
+            active_events.is_empty()
+                || active_events
+                    .iter()
+                    .any(|w| a_start <= w.timestamp_ms + effective_duration(w, now) && a_end >= w.timestamp_ms)
+        }
+        None => false,
+    };
 
     let mut out = json!({
         "type": Value::Null,
@@ -204,11 +410,11 @@ async fn current(State(state): State<AppState>) -> Response {
         "duration_ms": Value::Null,
     });
 
-    if afk_is_idle_ongoing {
+    if idle_wins {
         let a = afk.unwrap();
         out["type"] = json!("idle");
         out["since_ms"] = json!(a.timestamp_ms);
-        out["duration_ms"] = json!(a.duration_ms);
+        out["duration_ms"] = json!(effective_duration(&a, now));
         return Json(out).into_response();
     }
 
@@ -223,13 +429,13 @@ async fn current(State(state): State<AppState>) -> Response {
             out["type"] = json!("app");
             fill_data_fields(&mut out, &w.data, &["app", "title", "exe"]);
             out["since_ms"] = json!(w.timestamp_ms);
-            out["duration_ms"] = json!(w.duration_ms);
+            out["duration_ms"] = json!(effective_duration(&w, now));
         }
     } else if let Some(b) = web {
         out["type"] = json!("browser");
         fill_data_fields(&mut out, &b.data, &["url", "domain", "site", "title"]);
         out["since_ms"] = json!(b.timestamp_ms);
-        out["duration_ms"] = json!(b.duration_ms);
+        out["duration_ms"] = json!(b.duration_ms); // extension-owned: stored duration stands
     }
 
     Json(out).into_response()
@@ -271,32 +477,59 @@ async fn summary(State(state): State<AppState>, Query(q): Query<SummaryQuery>) -
 }
 
 /// Aggregate cached events into the pinned v1 summary shape. Pure function
-/// (testable). Ported from v1.
+/// (testable). Ported from v1, now IDLE-AWARE: window/web durations are clipped
+/// against the merged idle intervals so unattended time never counts as active.
 fn summarize(events: &[EventRow], start_ms: i64, end_ms: i64) -> Value {
-    let mut idle_ms: i64 = 0;
-    let mut total_ms: i64 = 0; // active time (window + web buckets)
+    // Latest row id per bucket (events arrive ordered by timestamp, id). An OPEN
+    // (duration-0) latest agent segment counts as ongoing until the queried range
+    // end — §16.2 read-side derivation replaces v1's per-second heartbeats.
+    let mut latest_id: HashMap<&str, i64> = HashMap::new();
+    for ev in events {
+        latest_id.insert(ev.bucket_id.as_str(), ev.id);
+    }
+    let row_end = |ev: &EventRow| -> i64 {
+        if ev.duration_ms == 0 && is_agent_bucket(&ev.bucket_id) && latest_id.get(ev.bucket_id.as_str()) == Some(&ev.id) {
+            end_ms // ongoing segment → counts up to the range end (default query end = now)
+        } else {
+            ev.timestamp_ms + ev.duration_ms
+        }
+    };
+
+    // Pass 1: merged idle intervals from afk "idle" events (clipped to range).
+    // build_idle_intervals takes pinned-shape (timestamp_ms, duration_ms) pairs.
+    let mut idle_raw: Vec<(i64, i64)> = vec![];
+    for ev in events {
+        if ev.bucket_id == BUCKET_AFK && ev.data.get("status").and_then(Value::as_str) == Some("idle") {
+            let ts = ev.timestamp_ms.max(start_ms);
+            let end = row_end(ev).min(end_ms);
+            if end > ts {
+                idle_raw.push((ts, end - ts));
+            }
+        }
+    }
+    let idle = build_idle_intervals(&idle_raw);
+
+    let mut total_ms: i64 = 0; // ACTIVE time (window + web, idle excluded)
     let mut by_app: HashMap<String, i64> = HashMap::new();
     let mut by_site: HashMap<String, (String, i64)> = HashMap::new(); // site → (domain, ms)
     let mut timeline_raw: Vec<(i64, i64, String, String)> = vec![]; // (start, end, type, name)
 
+    // Pass 2: active events clipped against idle; idle segments for the timeline.
     for ev in events {
         // Clip to the requested range.
         let ts = ev.timestamp_ms.max(start_ms);
-        let end = (ev.timestamp_ms + ev.duration_ms).min(end_ms);
+        let end = row_end(ev).min(end_ms);
         if end <= ts {
             continue;
         }
-        let dur = end - ts;
 
         match ev.bucket_id.as_str() {
             BUCKET_AFK => {
                 if ev.data.get("status").and_then(Value::as_str) == Some("idle") {
-                    idle_ms += dur;
                     timeline_raw.push((ts, end, "idle".into(), "idle".into()));
                 }
             }
             BUCKET_WEB => {
-                total_ms += dur;
                 let site = ev.data.get("site").and_then(Value::as_str).unwrap_or("");
                 let domain = ev.data.get("domain").and_then(Value::as_str).unwrap_or("");
                 let name = if !site.is_empty() {
@@ -306,18 +539,28 @@ fn summarize(events: &[EventRow], start_ms: i64, end_ms: i64) -> Value {
                 } else {
                     "unknown".to_string()
                 };
-                by_site.entry(name.clone()).or_insert((domain.to_string(), 0)).1 += dur;
-                timeline_raw.push((ts, end, "browser".into(), name));
+                for (s, e) in clip_to_active(ts, end, &idle) {
+                    let dur = e - s;
+                    total_ms += dur;
+                    by_site.entry(name.clone()).or_insert((domain.to_string(), 0)).1 += dur;
+                    timeline_raw.push((s, e, "browser".into(), name.clone()));
+                }
             }
             _ => {
                 // Window bucket (and anything else) counts as app activity.
-                total_ms += dur;
                 let name = ev.data.get("app").and_then(Value::as_str).unwrap_or("unknown").to_string();
-                *by_app.entry(name.clone()).or_insert(0) += dur;
-                timeline_raw.push((ts, end, "app".into(), name));
+                for (s, e) in clip_to_active(ts, end, &idle) {
+                    let dur = e - s;
+                    total_ms += dur;
+                    *by_app.entry(name.clone()).or_insert(0) += dur;
+                    timeline_raw.push((s, e, "app".into(), name.clone()));
+                }
             }
         }
     }
+
+    // idle_ms = union of idle intervals clipped to the range (no double count).
+    let idle_ms: i64 = idle.iter().map(|(s, e)| e - s).sum();
 
     let mut by_app_vec: Vec<(String, i64)> = by_app.into_iter().collect();
     by_app_vec.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
@@ -391,11 +634,33 @@ mod tests {
         let (notify_tx, notify_rx) = tokio::sync::mpsc::channel(1);
         drop(notify_rx); // relay not running in unit tests; Sink pings are no-ops
         let runtime = Arc::new(RuntimeFlags::new());
+        let (tz_offset_min, tz_name) = win32::local_tz();
+        // Setup state (§17): unconfigured by default; agent.toml goes to a temp
+        // path so tests never write next to the real executable.
+        let config_path = std::env::temp_dir().join(format!(
+            "activity-timer-agent-api-setup-{}-{}-{}.toml",
+            name,
+            std::process::id(),
+            COUNTER.fetch_add(1, AtomicOrdering::Relaxed)
+        ));
+        let _ = std::fs::remove_file(&config_path);
+        let setup = setup::SetupState::new(
+            crate::config::SharedConfig::new(crate::config::unit_test_config()),
+            false,
+            "test-host".to_string(),
+            config_path,
+        );
         let state = AppState {
             db: db.clone(),
             sink: Sink::new(db, notify_tx),
             runtime,
             device_id: "test-device".to_string(),
+            hostname: "TEST-PC".to_string(),
+            os: "windows-x86_64".to_string(),
+            local_port: 5600,
+            tz_offset_min,
+            tz_name,
+            setup,
         };
         (state, handle, path)
     }
@@ -411,6 +676,11 @@ mod tests {
         serde_json::from_slice(&bytes).unwrap()
     }
 
+    async fn body_text(resp: Response) -> String {
+        let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024).await.unwrap();
+        String::from_utf8_lossy(&bytes).into_owned()
+    }
+
     fn get_req(uri: &str) -> axum::http::Request<Body> {
         axum::http::Request::builder().uri(uri).body(Body::empty()).unwrap()
     }
@@ -422,6 +692,26 @@ mod tests {
             .header("content-type", "application/json")
             .body(Body::from(body.to_string()))
             .unwrap()
+    }
+
+    /// A urlencoded POST /setup like the browser form sends (test values are
+    /// plain ASCII — no percent-encoding needed).
+    fn post_setup_req(host: &str, port: u16, username: &str, password: &str, api_key: &str) -> axum::http::Request<Body> {
+        let body = format!(
+            "server_host={host}&server_port={port}&api_key={api_key}&username={username}&password={password}"
+        );
+        axum::http::Request::builder()
+            .method("POST")
+            .uri("/setup")
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body(Body::from(body))
+            .unwrap()
+    }
+
+    /// Bind + drop a listener to grab a definitely-closed port.
+    fn closed_port() -> u16 {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        l.local_addr().unwrap().port()
     }
 
     #[tokio::test]
@@ -475,6 +765,89 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn summary_clips_idle_overlap_from_local_cache() {
+        let (state, handle, path) = test_state("idleclip");
+        let app = router(state.clone());
+
+        // Fixed past timestamps → deterministic regardless of wall clock.
+        // Window [10_000..70_000] Chrome; idle [30_000..50_000] inside it.
+        let req = post_events_req(
+            BUCKET_WINDOW,
+            json!({ "events": [{ "timestamp_ms": 10_000, "duration_ms": 60_000, "data": { "app": "Chrome", "title": "docs" } }] }),
+        );
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), 200);
+
+        let req = post_events_req(
+            BUCKET_AFK,
+            json!({ "events": [{ "timestamp_ms": 30_000, "duration_ms": 20_000, "data": { "status": "idle" } }] }),
+        );
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), 200);
+
+        // /summary over the seeded window: active = 60s - 20s idle overlap.
+        let resp = app
+            .clone()
+            .oneshot(get_req("/api/v1/summary?start_ms=0&end_ms=100000"))
+            .await
+            .unwrap();
+        let s = body_json(resp).await;
+        assert_eq!(s["total_ms"].as_i64(), Some(40_000));
+        assert_eq!(s["idle_ms"].as_i64(), Some(20_000));
+        assert_eq!(s["by_app"][0]["name"].as_str(), Some("Chrome"));
+        assert_eq!(s["by_app"][0]["ms"].as_i64(), Some(40_000));
+
+        // Timeline shows the idle gap as its own segment.
+        let timeline = s["timeline"].as_array().unwrap();
+        let idle = timeline.iter().find(|t| t["type"].as_str() == Some("idle")).expect("idle gap in timeline");
+        assert_eq!((idle["start_ms"].as_i64(), idle["end_ms"].as_i64()), (Some(30_000), Some(50_000)));
+
+        drop(app); // router holds a Db clone — drop before joining the writer
+        drop(state);
+        let _ = handle.join();
+        cleanup(&path);
+    }
+
+    #[tokio::test]
+    async fn current_reports_idle_when_app_segment_overlaps_idle() {
+        let (state, handle, path) = test_state("currentidle");
+        let app = router(state.clone());
+
+        // Window event started BEFORE the idle spell but still overlaps it →
+        // /current must report idle, not the app.
+        let req = post_events_req(
+            BUCKET_WINDOW,
+            json!({ "events": [{ "timestamp_ms": 10_000, "duration_ms": 60_000, "data": { "app": "Chrome" } }] }),
+        );
+        app.clone().oneshot(req).await.unwrap();
+
+        let req = post_events_req(
+            BUCKET_AFK,
+            json!({ "events": [{ "timestamp_ms": 20_000, "duration_ms": 40_000, "data": { "status": "idle" } }] }),
+        );
+        app.clone().oneshot(req).await.unwrap();
+
+        let cur = body_json(app.clone().oneshot(get_req("/api/v1/current")).await.unwrap()).await;
+        assert_eq!(cur["type"].as_str(), Some("idle"));
+
+        // A newer "not-idle" afk event flips it back to the app.
+        let req = post_events_req(
+            BUCKET_AFK,
+            json!({ "events": [{ "timestamp_ms": 70_000, "duration_ms": 5_000, "data": { "status": "not-idle" } }] }),
+        );
+        app.clone().oneshot(req).await.unwrap();
+
+        let cur = body_json(app.clone().oneshot(get_req("/api/v1/current")).await.unwrap()).await;
+        assert_eq!(cur["type"].as_str(), Some("app"));
+        assert_eq!(cur["app"].as_str(), Some("Chrome"));
+
+        drop(app); // router holds a Db clone — drop before joining the writer
+        drop(state);
+        let _ = handle.join();
+        cleanup(&path);
+    }
+
+    #[tokio::test]
     async fn web_ingest_is_enriched_locally() {
         let (state, handle, path) = test_state("enrich");
         let app = router(state.clone());
@@ -513,6 +886,23 @@ mod tests {
         assert_eq!(h["paused"].as_bool(), Some(false));
         assert!(h.get("server_reachable").is_some());
         assert!(h.get("version").is_some());
+        // Local-clock info (shipped on every ingest batch) is verifiable here.
+        assert!(h["tz_offset_min"].as_i64().is_some());
+        assert!(h["tz_name"].as_str().is_some());
+
+        // E4 self-measurement stats (plan §16.6): rss_kb must be a sane working set;
+        // cpu/wakeup minute counters exist (0 until the first 60 s sample lands).
+        let rss = h["rss_kb"].as_u64().expect("rss_kb present");
+        assert!(rss > 1_024, "rss_kb looks bogus: {rss}");
+        assert!(h.get("cpu_ms_last_min").is_some());
+        assert!(h.get("wakeups_last_min").is_some());
+
+        // §17.4 status-page fields (additive; extension consumers unaffected).
+        assert_eq!(h["hostname"].as_str(), Some("TEST-PC"));
+        assert_eq!(h["os"].as_str(), Some("windows-x86_64"));
+        assert_eq!(h["local_port"].as_u64(), Some(5600));
+        assert_eq!(h["server_host"].as_str(), Some("127.0.0.1"));
+        assert_eq!(h["server_port"].as_u64(), Some(5600));
 
         let resp = app.oneshot(get_req("/api/v1/health")).await.unwrap();
         let v = body_json(resp).await;
@@ -521,6 +911,198 @@ mod tests {
         drop(state);
         let _ = handle.join();
         cleanup(&path);
+    }
+
+    // -----------------------------------------------------------------------
+    // §17 setup website + status page (router level)
+    // -----------------------------------------------------------------------
+
+    #[tokio::test]
+    async fn unconfigured_root_and_status_redirect_to_setup() {
+        let (state, handle, path) = test_state("setupredirect");
+        let app = router(state.clone());
+        assert!(!state.setup.done.load(Ordering::Relaxed));
+
+        // `/` and `/status` redirect to /setup while unconfigured (§17.2).
+        for uri in ["/", "/status"] {
+            let resp = app.clone().oneshot(get_req(uri)).await.unwrap();
+            assert_eq!(resp.status(), 303, "{uri} should redirect");
+            assert_eq!(
+                resp.headers().get("location").and_then(|v| v.to_str().ok()),
+                Some("/setup"),
+            );
+        }
+
+        // The setup form renders with all five fields (§17.2).
+        let resp = app.clone().oneshot(get_req("/setup")).await.unwrap();
+        assert_eq!(resp.status(), 200);
+        let html = body_text(resp).await;
+        for field in ["server_host", "server_port", "api_key", "username", "password"] {
+            assert!(html.contains(&format!("name=\"{field}\"")), "setup form missing field {field}");
+        }
+
+        drop(app);
+        drop(state);
+        let _ = handle.join();
+        cleanup(&path);
+    }
+
+    #[tokio::test]
+    async fn configured_root_and_status_serve_the_status_page() {
+        let (state, handle, path) = test_state("setupdone");
+        state.setup.done.store(true, Ordering::Relaxed);
+        let app = router(state.clone());
+
+        for uri in ["/", "/status"] {
+            let resp = app.clone().oneshot(get_req(uri)).await.unwrap();
+            assert_eq!(resp.status(), 200, "{uri} should serve the status page");
+            let html = body_text(resp).await;
+            // §17.4: polls the agent's own /health every ~5 s; no charts.
+            assert!(html.contains("/health"));
+            assert!(html.contains("setInterval(poll, 5000)"));
+        }
+
+        drop(app);
+        drop(state);
+        let _ = handle.join();
+        cleanup(&path);
+    }
+
+    #[tokio::test]
+    async fn setup_submit_renders_error_when_server_unreachable() {
+        let (state, handle, path) = test_state("setuperr");
+        let app = router(state.clone());
+
+        let resp = app
+            .clone()
+            .oneshot(post_setup_req("127.0.0.1", closed_port(), "admin", "admin", ""))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 400);
+        let html = body_text(resp).await;
+        assert!(html.contains("not reachable"), "error page should say the server is unreachable");
+
+        // Nothing was saved: no config file, done flag still false.
+        assert!(!state.setup.config_path.exists());
+        assert!(!state.setup.done.load(Ordering::Relaxed));
+
+        drop(app);
+        drop(state);
+        let _ = handle.join();
+        cleanup(&path);
+    }
+
+    #[tokio::test]
+    async fn setup_submit_success_saves_config_and_never_echoes_key() {
+        let (host, port) = crate::setup::fake_server::spawn();
+        let (state, handle, path) = test_state("setupok");
+        let config_path = state.setup.config_path.clone();
+        let app = router(state.clone());
+
+        // Empty API key field → the agent auto-creates one via the login session.
+        let resp = app
+            .clone()
+            .oneshot(post_setup_req(&host, port, "admin", "admin", ""))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+        let html = body_text(resp).await;
+        assert!(html.contains("Setup saved"));
+        assert!(html.contains("admin"), "page shows who owns the data (§17.3)");
+        // §17.2 security: the shown-once key is NEVER echoed back to the page.
+        assert!(!html.contains(crate::setup::fake_server::AUTO_KEY));
+
+        // agent.toml written with the exact FileConfig schema (§17.2 "Saving").
+        let toml_text = std::fs::read_to_string(&config_path).expect("agent.toml must be written");
+        let parsed: crate::config::FileConfig = toml::from_str(&toml_text).expect("schema-valid TOML");
+        assert_eq!(parsed.server_host.as_deref(), Some(host.as_str()));
+        assert_eq!(parsed.server_port, Some(port as u16));
+        assert_eq!(parsed.api_key.as_deref(), Some(crate::setup::fake_server::AUTO_KEY));
+
+        // setup_done marker in agent.db meta (§17.2 redundant marker).
+        assert_eq!(state.db.get_meta("setup_done").unwrap().as_deref(), Some("1"));
+
+        // In-process config apply (§17.2 "Arc swap"): relay/pause poller now see
+        // the new server + key; `/` serves the status page instead of redirecting.
+        let cfg = state.setup.shared_cfg.get();
+        assert_eq!(cfg.api_key, crate::setup::fake_server::AUTO_KEY);
+        assert_eq!(cfg.server_port, port as u16);
+        assert!(state.setup.done.load(Ordering::Relaxed));
+        let resp = app.clone().oneshot(get_req("/")).await.unwrap();
+        assert_eq!(resp.status(), 200);
+
+        drop(app);
+        drop(state);
+        let _ = handle.join();
+        cleanup(&path);
+        let _ = std::fs::remove_file(config_path);
+    }
+
+    #[tokio::test]
+    async fn open_segment_counts_as_ongoing_in_current_and_summary() {
+        // §16.2 emission model: the watcher opens segments at duration 0 and only
+        // extends them on close. The read side must derive elapsed time for the
+        // latest open segment so /current and /summary stay fresh without heartbeats.
+        let (state, handle, path) = test_state("ongoing");
+        let app = router(state.clone());
+        let now = win32::now_ms();
+
+        // Open window segment started 5 s ago, never closed (duration 0).
+        let req = post_events_req(
+            BUCKET_WINDOW,
+            json!({ "events": [{ "timestamp_ms": now - 5_000, "duration_ms": 0, "data": { "app": "Chrome", "title": "docs" } }] }),
+        );
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), 200);
+
+        // /current reports the derived elapsed time (≥ 5 s, timing slack allowed).
+        let cur = body_json(app.clone().oneshot(get_req("/api/v1/current")).await.unwrap()).await;
+        assert_eq!(cur["type"].as_str(), Some("app"));
+        assert_eq!(cur["app"].as_str(), Some("Chrome"));
+        let dur = cur["duration_ms"].as_i64().expect("duration present");
+        assert!(dur >= 4_000, "open segment should report elapsed time, got {dur} ms");
+
+        // /summary counts the open segment up to the query end (fixed past range).
+        let resp = app
+            .clone()
+            .oneshot(get_req(&format!("/api/v1/summary?start_ms={}&end_ms={}", now - 10_000, now)))
+            .await
+            .unwrap();
+        let s = body_json(resp).await;
+        let total = s["total_ms"].as_i64().expect("total present");
+        assert!(total >= 5_000, "open segment should count as active time, got {total} ms");
+
+        drop(app);
+        drop(state);
+        let _ = handle.join();
+        cleanup(&path);
+    }
+
+    #[test]
+    fn summarize_treats_only_latest_zero_duration_row_as_ongoing() {
+        // Older duration-0 rows (e.g. left open by a crash) count as instantaneous;
+        // only the LATEST agent-bucket row at duration 0 is ongoing.
+        let events = vec![
+            EventRow {
+                id: 1, bucket_id: BUCKET_WINDOW.into(), timestamp_ms: 1_000, duration_ms: 0,
+                data: json!({"app": "Old"}),
+            },
+            EventRow {
+                id: 2, bucket_id: BUCKET_WINDOW.into(), timestamp_ms: 2_000, duration_ms: 3_000,
+                data: json!({"app": "Closed"}),
+            },
+            EventRow {
+                id: 3, bucket_id: BUCKET_WINDOW.into(), timestamp_ms: 6_000, duration_ms: 0,
+                data: json!({"app": "Open"}),
+            },
+        ];
+        let v = summarize(&events, 0, 10_000);
+        // Old (instantaneous) + Closed (3 s) + Open ([6_000..10_000] = 4 s) = 7 s.
+        assert_eq!(v["total_ms"].as_i64(), Some(7_000));
+
+        let by_app = v["by_app"].as_array().unwrap();
+        let open = by_app.iter().find(|a| a["name"].as_str() == Some("Open")).unwrap();
+        assert_eq!(open["ms"].as_i64(), Some(4_000)); // up to range end, not beyond
     }
 
     #[tokio::test]
@@ -614,22 +1196,69 @@ mod tests {
         ];
 
         let v = summarize(&events, 0, 2000);
-        assert_eq!(v["total_ms"].as_i64(), Some(800)); // 200+200+100+300 (idle excluded)
+        // Idle [400,500] overlaps the second Chrome event [300,500]: its active
+        // part is only [300,400]. Total = 200 + 100 + 100 + 300 = 700.
+        assert_eq!(v["total_ms"].as_i64(), Some(700));
         assert_eq!(v["idle_ms"].as_i64(), Some(100));
 
         let by_app = v["by_app"].as_array().unwrap();
         assert_eq!(by_app[0]["name"].as_str(), Some("Chrome"));
-        assert_eq!(by_app[0]["ms"].as_i64(), Some(400));
+        assert_eq!(by_app[0]["ms"].as_i64(), Some(300)); // 200 + 100 (idle overlap excluded)
 
         let by_site = v["by_site"].as_array().unwrap();
         assert_eq!(by_site[0]["name"].as_str(), Some("GitHub"));
         assert_eq!(by_site[0]["domain"].as_str(), Some("github.com"));
 
-        // Timeline: Chrome merged into one interval [100, 500].
+        // Timeline: Chrome's two active pieces [100,300] + [300,400] merge into
+        // [100,400]; the idle gap [400,500] stays visible as its own segment.
         let timeline = v["timeline"].as_array().unwrap();
         let chrome = timeline.iter().find(|t| t["name"].as_str() == Some("Chrome")).unwrap();
         assert_eq!(chrome["start_ms"].as_i64(), Some(100));
-        assert_eq!(chrome["end_ms"].as_i64(), Some(500));
+        assert_eq!(chrome["end_ms"].as_i64(), Some(400));
+        let idle = timeline.iter().find(|t| t["type"].as_str() == Some("idle")).unwrap();
+        assert_eq!((idle["start_ms"].as_i64(), idle["end_ms"].as_i64()), (Some(400), Some(500)));
+    }
+
+    #[test]
+    fn summarize_clips_window_overlapping_idle() {
+        // One window event [100,400] fully containing an idle spell [200,300]:
+        // only 200 ms count as active; the idle gap splits it in the timeline.
+        let events = vec![
+            EventRow {
+                id: 1, bucket_id: BUCKET_WINDOW.into(), timestamp_ms: 100, duration_ms: 300,
+                data: json!({"app": "Chrome"}),
+            },
+            EventRow {
+                id: 2, bucket_id: BUCKET_AFK.into(), timestamp_ms: 200, duration_ms: 100,
+                data: json!({"status": "idle"}),
+            },
+        ];
+        let v = summarize(&events, 0, 1000);
+        assert_eq!(v["total_ms"].as_i64(), Some(200)); // 300 - 100 idle overlap
+        assert_eq!(v["idle_ms"].as_i64(), Some(100));
+        assert_eq!(v["by_app"][0]["ms"].as_i64(), Some(200));
+
+        let timeline = v["timeline"].as_array().unwrap();
+        let chrome_parts: Vec<&Value> = timeline.iter().filter(|t| t["name"].as_str() == Some("Chrome")).collect();
+        assert_eq!(chrome_parts.len(), 2); // [100,200] and [300,400] — split by the idle gap
+    }
+
+    #[test]
+    fn summarize_idle_outside_range_is_ignored() {
+        // Idle entirely before the queried range → nothing clipped.
+        let events = vec![
+            EventRow {
+                id: 1, bucket_id: BUCKET_WINDOW.into(), timestamp_ms: 500, duration_ms: 100,
+                data: json!({"app": "Chrome"}),
+            },
+            EventRow {
+                id: 2, bucket_id: BUCKET_AFK.into(), timestamp_ms: 100, duration_ms: 100,
+                data: json!({"status": "idle"}),
+            },
+        ];
+        let v = summarize(&events, 400, 700);
+        assert_eq!(v["total_ms"].as_i64(), Some(100));
+        assert_eq!(v["idle_ms"].as_i64(), Some(0));
     }
 
     #[test]

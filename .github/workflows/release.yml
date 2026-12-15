@@ -1,0 +1,46 @@
+name: agent-release
+
+# Builds the Windows x86_64 agent exe and attaches it to a GitHub Release.
+#
+# Trigger: push a tag like `v2.2.0`  →  builds + creates the release with
+# activity-timer-agent.exe attached. Users download it from the Releases page
+# (no installer — just run the exe; plan.md §17.5).
+#
+# Manual alternative (no workflow):
+#   cargo build --release --manifest-path agent/Cargo.toml
+#   gh release create v2.2.0 agent/target/release/activity-timer-agent.exe
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+jobs:
+  build-and-release:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust (MSVC)
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Build activity-timer-agent.exe (release, Windows x86_64)
+        working-directory: agent
+        run: cargo build --release
+
+      - name: Show artifact
+        shell: pwsh
+        run: |
+          Get-Item agent/target/release/activity-timer-agent.exe | Format-List FullName, Length
+
+      # Tag push → attach the exe to (creating) the GitHub Release for that tag.
+      - name: Attach exe to GitHub Release
+        if: startsWith(github.ref, 'refs/tags/')
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "${{ github.ref_name }}" `
+            "agent/target/release/activity-timer-agent.exe" `
+            --title "Activity Timer agent ${{ github.ref_name }}" `
+            --notes "Download activity-timer-agent.exe, keep it in a stable folder (e.g. %LOCALAPPDATA%\ActivityTimer\), and run it — the browser opens the localhost setup page on first run. agent.toml + db/ live next to the exe, so upgrades preserve setup."

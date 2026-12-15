@@ -7,6 +7,63 @@ Browser extensions for **Librewolf** (Firefox/Gecko) and **Opera** (Chromium) fe
 website activity into the same server. Nothing ever leaves your PC — the server
 binds to loopback only.
 
+## Local agent — `activity-timer-agent.exe` (download & run)
+
+The client–server tracker ships a small Windows agent you simply **download and
+double-click** (ActivityWatch-style). It tracks desktop apps + idle time, caches
+everything locally in SQLite, and relays batches to your main server under your own
+account. No installer, no dependencies — one exe (~2 MB), loopback-only HTTP,
+< ~20 MB RAM, near-idle CPU (§16 budgets).
+
+### Get it
+
+- **Download:** grab `activity-timer-agent.exe` from the repo's Releases page
+  (`aaryan-d/time-keep-`). `.github/workflows/release.yml` builds it on every `v*`
+  tag and attaches the exe to the release. Keep it in a stable folder, e.g.
+  `%LOCALAPPDATA%\ActivityTimer\`.
+- **Build from source:** `cargo build --release` inside `agent\` →
+  `agent\target\release\activity-timer-agent.exe` (Windows x86_64 only — Win32 watchers).
+
+### First run — the setup page
+
+Run the exe with no saved config (`agent.toml` nowhere and no `--api-key`). It prints
+the URL **and opens your browser** at `http://127.0.0.1:5600/setup` — a one-page form:
+
+| Field | Meaning |
+|---|---|
+| Server host / port | Your Activity Timer server (validated live: health → login) |
+| API key | Optional — **leave empty and the agent creates one automatically** for this device |
+| Username / password | Your server account — after login the page shows who owns the data |
+
+On submit the agent validates against the real server contract (health → login →
+me → API key), writes `agent.toml` **next to the exe**, records `setup_done` in its
+local DB, applies the config in-process, and starts relaying immediately — no
+restart. The API key is never shown again. Events land under the logged-in user:
+the relay carries `Bearer atk_...` and the server scopes ingest to that key's owner.
+
+CLI precedence is unchanged (`--server-host/--server-port/--api-key/...` still
+override the file); passing `--api-key` (or having any `agent.toml`) skips setup mode.
+
+### Status page
+
+After setup, `http://127.0.0.1:5600/` (or `/status`) shows one minimal page — server
+reachable + host:port, queued events, paused, device id/hostname/OS/tz, RSS/CPU/
+wakeups last minute, agent port + version. It polls the agent's own `/health` every
+5 s; no charts, no dashboard (analytics live on the main server). The displayed
+**agent port** is what you set as `agent_port` in the browser extensions.
+
+### Autostart & upgrades
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts\autostart.ps1          # install
+powershell -ExecutionPolicy Bypass -File scripts\autostart.ps1 -Remove  # remove
+```
+
+The script resolves the exe at `-Exe` → `%LOCALAPPDATA%\ActivityTimer\` → repo build
+path and creates a hidden-window Startup-folder shortcut. **Upgrades preserve setup:**
+`agent.toml` + `db/` live next to the exe — replacing the exe in the same folder keeps
+your configuration and local cache. Re-open `/setup` any time to change server/account.
+
 ## Features
 
 - **Real app names** — Win32 foreground-window tracking reports "Adobe Photoshop",
@@ -156,10 +213,12 @@ powershell -ExecutionPolicy Bypass -File scripts\autostart.ps1
 powershell -ExecutionPolicy Bypass -File scripts\autostart.ps1 -Remove
 ```
 
-It creates `Time Tracker.lnk` in your Startup folder (`shell:startup`) pointing at
-the built exe, with an explicit `--data-dir` and a hidden window. Manual equivalent:
-press `Win+R`, type `shell:startup`, and drop a shortcut to
-`target\release\time-tracker.exe` there.
+It creates `Activity Timer Agent.lnk` in your Startup folder (`shell:startup`)
+pointing at the agent exe — resolved as `-Exe` → `%LOCALAPPDATA%\ActivityTimer\` →
+the repo build path — with a hidden window. No `--data-dir` is passed by default:
+`agent.toml` + `db/` live next to the exe, so upgrades preserve setup (pass
+`-DataDir <dir>` for dev builds if you want the DB elsewhere). Manual equivalent:
+press `Win+R`, type `shell:startup`, and drop a shortcut to the exe there.
 
 **Option B — Task Scheduler ("at logon" task).** Run in `cmd`:
 

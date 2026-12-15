@@ -6,6 +6,7 @@
 //! it (so a binary at `agent/target/release/` finds `agent/agent.toml`).
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 pub const DEFAULT_SERVER_HOST: &str = "127.0.0.1";
@@ -15,9 +16,25 @@ pub const DEFAULT_IDLE_THRESHOLD_SECS: u64 = 180;
 pub const IDLE_THRESHOLD_MIN_SECS: u64 = 60;
 pub const IDLE_THRESHOLD_MAX_SECS: u64 = 600;
 
+// §16.3 adaptive idle cadence + §16.2 window safety poll (plan defaults).
+pub const DEFAULT_IDLE_POLL_ACTIVE_SECS: u64 = 2;
+pub const DEFAULT_IDLE_POLL_IDLE_SECS: u64 = 30;
+pub const DEFAULT_SAFETY_POLL_SECS: u64 = 20;
+
 /// Clamp helper shared by CLI parsing and config loading.
 pub fn clamp_idle_threshold(secs: u64) -> u64 {
     secs.clamp(IDLE_THRESHOLD_MIN_SECS, IDLE_THRESHOLD_MAX_SECS)
+}
+
+/// Clamp the poll-cadence keys to sane ranges (bad values can't wedge the loops).
+pub fn clamp_poll_active_secs(secs: u64) -> u64 {
+    secs.clamp(1, 60)
+}
+pub fn clamp_poll_idle_secs(secs: u64) -> u64 {
+    secs.clamp(5, 300)
+}
+pub fn clamp_safety_poll_secs(secs: u64) -> u64 {
+    secs.clamp(5, 120)
 }
 
 // ---------------------------------------------------------------------------
@@ -34,6 +51,10 @@ pub struct FileConfig {
     pub device_id: Option<String>,
     pub local_port: Option<u16>,
     pub idle_threshold_secs: Option<u64>,
+    /// §16.3 adaptive idle cadence + §16.2 window safety poll.
+    pub idle_poll_active_secs: Option<u64>,
+    pub idle_poll_idle_secs: Option<u64>,
+    pub safety_poll_secs: Option<u64>,
 }
 
 /// Fully resolved configuration (CLI flags already applied).
@@ -46,6 +67,10 @@ pub struct Config {
     pub device_id: Option<String>,
     pub local_port: u16,
     pub idle_threshold_secs: AtomicU64,
+    /// Poll cadences (seconds) — read once at watcher spawn; not hot-reloaded.
+    pub idle_poll_active_secs: u64,
+    pub idle_poll_idle_secs: u64,
+    pub safety_poll_secs: u64,
 }
 
 impl Clone for Config {
@@ -57,6 +82,9 @@ impl Clone for Config {
             device_id: self.device_id.clone(),
             local_port: self.local_port,
             idle_threshold_secs: AtomicU64::new(self.idle_threshold_secs.load(Ordering::Relaxed)),
+            idle_poll_active_secs: self.idle_poll_active_secs,
+            idle_poll_idle_secs: self.idle_poll_idle_secs,
+            safety_poll_secs: self.safety_poll_secs,
         }
     }
 }
@@ -69,6 +97,65 @@ impl Config {
     /// Base URL of the main server (no trailing slash).
     pub fn server_base(&self) -> String {
         format!("http://{}:{}", self.server_host, self.server_port)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Hot-swappable config (plan §17.2 — setup page applies its result in-process)
+// ---------------------------------------------------------------------------
+
+/// Holder for a hot-swappable [`Config`]. Long-running tasks (relay, pause
+/// poller) hold a `SharedConfig` and take a cheap snapshot (`get`) each cycle;
+/// the setup handler replaces the whole config with `swap()` after saving
+/// agent.toml — no restart needed ("Arc swap" in §17.2). Poison-tolerant: the
+/// critical sections are trivial assignments, so a poisoned lock still yields
+/// the last good value instead of panicking.
+#[derive(Clone)]
+pub struct SharedConfig {
+    inner: Arc<std::sync::RwLock<Arc<Config>>>,
+}
+
+impl SharedConfig {
+    pub fn new(cfg: Config) -> Self {
+        Self { inner: Arc::new(std::sync::RwLock::new(Arc::new(cfg))) }
+    }
+
+    /// Snapshot of the current config — what the relay, pause poller and the
+    /// status page see. One read-lock + Arc clone; never blocks meaningfully.
+    pub fn get(&self) -> Arc<Config> {
+        let guard = match self.inner.read() {
+            Ok(g) => g,
+            Err(e) => e.into_inner(),
+        };
+        guard.clone()
+    }
+
+    /// Replace the config in-process (setup save). Tasks pick it up on their
+    /// next cycle; watcher cadence keys stay as spawned (restart = safe default
+    /// for those, §17.2).
+    pub fn swap(&self, cfg: Config) {
+        let mut guard = match self.inner.write() {
+            Ok(g) => g,
+            Err(e) => e.into_inner(),
+        };
+        *guard = Arc::new(cfg);
+    }
+}
+
+/// Build a config with the plan defaults — used by tests and by the setup
+/// handler when nothing has been configured yet.
+#[cfg(test)]
+pub(crate) fn unit_test_config() -> Config {
+    Config {
+        server_host: DEFAULT_SERVER_HOST.to_string(),
+        server_port: DEFAULT_SERVER_PORT,
+        api_key: String::new(),
+        device_id: None,
+        local_port: DEFAULT_LOCAL_PORT,
+        idle_threshold_secs: AtomicU64::new(DEFAULT_IDLE_THRESHOLD_SECS),
+        idle_poll_active_secs: DEFAULT_IDLE_POLL_ACTIVE_SECS,
+        idle_poll_idle_secs: DEFAULT_IDLE_POLL_IDLE_SECS,
+        safety_poll_secs: DEFAULT_SAFETY_POLL_SECS,
     }
 }
 
@@ -198,6 +285,13 @@ pub fn resolve(args: &Args) -> (Config, Option<PathBuf>) {
         idle_threshold_secs: AtomicU64::new(clamp_idle_threshold(
             args.idle_threshold.or(file.idle_threshold_secs).unwrap_or(DEFAULT_IDLE_THRESHOLD_SECS),
         )),
+        idle_poll_active_secs: clamp_poll_active_secs(
+            file.idle_poll_active_secs.unwrap_or(DEFAULT_IDLE_POLL_ACTIVE_SECS),
+        ),
+        idle_poll_idle_secs: clamp_poll_idle_secs(
+            file.idle_poll_idle_secs.unwrap_or(DEFAULT_IDLE_POLL_IDLE_SECS),
+        ),
+        safety_poll_secs: clamp_safety_poll_secs(file.safety_poll_secs.unwrap_or(DEFAULT_SAFETY_POLL_SECS)),
     };
     let config_dir = found.map(|(_, dir)| dir);
     (cfg, config_dir)
@@ -235,6 +329,10 @@ pub fn default_data_dir(config_dir: Option<&Path>) -> PathBuf {
 pub struct RuntimeFlags {
     paused: AtomicBool,
     server_reachable: AtomicBool,
+    /// E2: session locked or system suspended (set by the WinEvent message-loop
+    /// thread on WM_POWERBROADCAST / WTS lock). Watchers suspend their timers
+    /// and emit nothing while set, so lock/sleep time is never misattributed.
+    session_suspended: AtomicBool,
 }
 
 impl RuntimeFlags {
@@ -257,6 +355,14 @@ impl RuntimeFlags {
     pub fn set_server_reachable(&self, reachable: bool) {
         self.server_reachable.store(reachable, Ordering::Relaxed);
     }
+
+    pub fn session_suspended(&self) -> bool {
+        self.session_suspended.load(Ordering::Relaxed)
+    }
+
+    pub fn set_session_suspended(&self, suspended: bool) {
+        self.session_suspended.store(suspended, Ordering::Relaxed);
+    }
 }
 
 #[cfg(test)]
@@ -271,6 +377,19 @@ mod tests {
     }
 
     #[test]
+    fn poll_cadence_clamps_work() {
+        assert_eq!(clamp_poll_active_secs(0), 1);
+        assert_eq!(clamp_poll_active_secs(2), 2);
+        assert_eq!(clamp_poll_active_secs(9_999), 60);
+        assert_eq!(clamp_poll_idle_secs(1), 5);
+        assert_eq!(clamp_poll_idle_secs(30), 30);
+        assert_eq!(clamp_poll_idle_secs(9_999), 300);
+        assert_eq!(clamp_safety_poll_secs(0), 5);
+        assert_eq!(clamp_safety_poll_secs(20), 20);
+        assert_eq!(clamp_safety_poll_secs(9_999), 120);
+    }
+
+    #[test]
     fn file_config_parses_all_fields() {
         let text = r#"
             server_host = "my.server.example"
@@ -279,6 +398,9 @@ mod tests {
             device_id = "auto"
             local_port = 5601
             idle_threshold_secs = 120
+            idle_poll_active_secs = 3
+            idle_poll_idle_secs = 45
+            safety_poll_secs = 25
         "#;
         let f: FileConfig = toml::from_str(text).unwrap();
         assert_eq!(f.server_host.as_deref(), Some("my.server.example"));
@@ -287,6 +409,23 @@ mod tests {
         assert_eq!(f.device_id.as_deref(), Some("auto"));
         assert_eq!(f.local_port, Some(5601));
         assert_eq!(f.idle_threshold_secs, Some(120));
+        assert_eq!(f.idle_poll_active_secs, Some(3));
+        assert_eq!(f.idle_poll_idle_secs, Some(45));
+        assert_eq!(f.safety_poll_secs, Some(25));
+    }
+
+    #[test]
+    fn file_config_without_new_keys_uses_defaults() {
+        // The shipped agent.toml may predate the §16.3 keys — they stay None
+        // and resolve() applies the plan defaults.
+        let text = r#"
+            server_host = "my.server.example"
+            idle_threshold_secs = 120
+        "#;
+        let f: FileConfig = toml::from_str(text).unwrap();
+        assert!(f.idle_poll_active_secs.is_none());
+        assert!(f.idle_poll_idle_secs.is_none());
+        assert!(f.safety_poll_secs.is_none());
     }
 
     #[test]
@@ -300,10 +439,13 @@ mod tests {
         let rt = RuntimeFlags::new();
         assert!(!rt.paused());
         assert!(!rt.server_reachable());
+        assert!(!rt.session_suspended());
         rt.set_paused(true);
         rt.set_server_reachable(true);
+        rt.set_session_suspended(true);
         assert!(rt.paused());
         assert!(rt.server_reachable());
+        assert!(rt.session_suspended());
     }
 
     #[test]
@@ -312,5 +454,26 @@ mod tests {
         assert!(resolve_device_id(&file).is_none());
         let explicit = FileConfig { device_id: Some("  my-dev  ".into()), ..Default::default() };
         assert_eq!(resolve_device_id(&explicit).as_deref(), Some("my-dev"));
+    }
+
+    #[test]
+    fn shared_config_get_reflects_swap() {
+        let shared = SharedConfig::new(unit_test_config());
+        // Snapshot sees the startup config …
+        assert_eq!(shared.get().server_port, DEFAULT_SERVER_PORT);
+        assert!(shared.get().api_key.is_empty());
+
+        // … and the swapped one after an in-process apply (§17.2). Existing
+        // snapshots keep their old values (Arc semantics) — tasks re-`get` each cycle.
+        let mut new_cfg = unit_test_config();
+        new_cfg.server_host = "10.0.0.8".to_string();
+        new_cfg.server_port = 5699;
+        new_cfg.api_key = "atk_swapped".to_string();
+        shared.swap(new_cfg);
+
+        let after = shared.get();
+        assert_eq!(after.server_host, "10.0.0.8");
+        assert_eq!(after.server_port, 5699);
+        assert_eq!(after.api_key, "atk_swapped");
     }
 }

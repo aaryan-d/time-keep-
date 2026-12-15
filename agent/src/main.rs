@@ -14,9 +14,11 @@ use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
 use activity_timer_agent::api;
-use activity_timer_agent::config::{self, RuntimeFlags};
+use activity_timer_agent::config::{self, RuntimeFlags, SharedConfig};
 use activity_timer_agent::db::Db;
+use activity_timer_agent::metrics;
 use activity_timer_agent::relay::{self, Sink};
+use activity_timer_agent::setup;
 use activity_timer_agent::watchers;
 use activity_timer_agent::win32;
 
@@ -35,6 +37,17 @@ async fn main() {
     };
 
     let (cfg, config_dir) = config::resolve(&args);
+
+    // §17.1 setup-mode trigger: NO agent.toml anywhere AND no resolved API key.
+    // CLI > file > defaults precedence is untouched — a config file or an
+    // --api-key flag keeps the agent running exactly as before; setup mode only
+    // replaces the old "NO api_key configured — relay disabled" dead-end.
+    let setup_mode = config::find_config_file().is_none() && cfg.api_key.is_empty();
+
+    // Hot-swappable config (§17.2): the relay + pause poller snapshot it each
+    // cycle; the setup page swaps in the saved config without a restart. The
+    // watchers keep the startup Arc (cadence keys are read once at spawn).
+    let shared_cfg = SharedConfig::new(cfg.clone());
     let cfg = Arc::new(cfg);
 
     // Data dir: --data-dir flag → <config dir>/db → <exe dir>/db.
@@ -65,37 +78,74 @@ async fn main() {
     };
     let hostname = win32::computer_name();
     let os = win32::os_label();
+    // Local clock info: shipped with every ingest batch so the server buckets
+    // days by THIS machine's timezone (user requirement — device's own clock).
+    let (tz_offset_min, tz_name) = win32::local_tz();
 
     let runtime = Arc::new(RuntimeFlags::new());
 
     // Emit path shared by watchers + local ingest endpoint; pings the relay.
+    // The setup handler keeps a clone so saving a key wakes the relay at once.
     let (notify_tx, notify_rx) = mpsc::channel(1);
+    let setup_notify_tx = notify_tx.clone();
     let sink = Sink::new(db.clone(), notify_tx);
 
-    // Watchers (window 1 s, idle 5 s) — silent while paused; exit promptly on
-    // shutdown so main can close the DB.
+    // Watchers (§16 rework): event-driven window capture (WinEventHook thread +
+    // debounced worker + slow safety poll; 1 s polling fallback if hooks fail) and
+    // adaptive-cadence idle detection. Both silent while paused or session-suspended;
+    // both exit promptly on shutdown so main can close the DB.
     let shutdown_flag = Arc::new(AtomicBool::new(false));
-    let window_handle = watchers::window::spawn(sink.clone(), runtime.clone(), shutdown_flag.clone());
-    let idle_handle = watchers::idle::spawn(sink.clone(), runtime.clone(), cfg.clone(), shutdown_flag.clone());
+    let (window_handle, window_hook) = watchers::window::spawn(sink.clone(), runtime.clone(), cfg.clone(), shutdown_flag.clone());
+    let (idle_stop_tx, idle_stop_rx) = mpsc::channel(1);
+    let idle_handle = watchers::idle::spawn(sink.clone(), runtime.clone(), cfg.clone(), shutdown_flag.clone(), idle_stop_rx);
 
-    // Relay + pause poller + retention purge of the local ring.
+    // E4 self-measurement sampler: 60 s deltas of GetProcessTimes + wakeup-proxy
+    // counters → /health cpu_ms_last_min / wakeups_last_min.
+    let _stats_handle = tokio::spawn(metrics::sampler_loop());
+
+    // Relay + pause poller + retention purge of the local ring. Both hold the
+    // SharedConfig so a setup save (§17.2) applies in-process — no restart.
     let (shutdown_tx, shutdown_rx) = mpsc::channel(1);
     let relay_handle: JoinHandle<()> = relay::spawn_relay(
         db.clone(),
-        cfg.clone(),
+        shared_cfg.clone(),
         device_id.clone(),
         hostname.clone(),
         os.clone(),
+        tz_offset_min,
+        tz_name.clone(),
         runtime.clone(),
         sink.clone(),
         notify_rx,
         shutdown_rx,
     );
-    let _pause_handle = relay::spawn_pause_poller(cfg.clone(), runtime.clone());
+    let _pause_handle = relay::spawn_pause_poller(shared_cfg.clone(), runtime.clone());
     let retention_handle = tokio::spawn(retention_loop(db.clone(), shutdown_flag.clone()));
 
+    // First-run setup state (§17): agent.toml goes next to the exe; the notify
+    // ping makes a freshly saved key start relaying immediately.
+    let setup_state = setup::SetupState {
+        shared_cfg: shared_cfg.clone(),
+        done: Arc::new(AtomicBool::new(!setup_mode)),
+        hostname: hostname.clone(),
+        limiter: setup::RateLimiter::new(setup::SETUP_RATE_LIMIT, setup::SETUP_RATE_WINDOW),
+        config_path: setup::agent_toml_path(),
+        notify: Some(setup_notify_tx),
+    };
+
     // Local HTTP server for extensions + health (loopback only).
-    let state = api::AppState { db: db.clone(), sink, runtime: runtime.clone(), device_id: device_id.clone() };
+    let state = api::AppState {
+        db: db.clone(),
+        sink,
+        runtime: runtime.clone(),
+        device_id: device_id.clone(),
+        hostname: hostname.clone(),
+        os: os.clone(),
+        local_port: cfg.local_port,
+        tz_offset_min,
+        tz_name: tz_name.clone(),
+        setup: setup_state,
+    };
     let app = api::router(state);
 
     // Loopback-bound only (plan §3.2): never expose the agent externally.
@@ -110,12 +160,22 @@ async fn main() {
 
     println!("Activity Timer agent v{} listening on http://{addr}", api::VERSION);
     println!("  data dir  : {}", db_path.display());
-    if cfg.api_key.is_empty() {
+    if setup_mode {
+        // §17.5 double-click experience: print the URL AND open the browser.
+        let setup_url = format!("http://127.0.0.1:{}/setup", cfg.local_port);
+        println!("  SETUP MODE  : no agent.toml found and no API key — open {setup_url}");
+        println!("               to connect this PC (agent.toml + db/ will live next to the exe)");
+        setup::open_browser(&setup_url);
+    } else if cfg.api_key.is_empty() {
         println!("  server    : {} — NO api_key configured (local cache only, relay disabled)", cfg.server_base());
+        println!(
+            "               open http://127.0.0.1:{}/setup to connect this PC",
+            cfg.local_port
+        );
     } else {
         println!("  server    : {} (relay enabled)", cfg.server_base());
     }
-    println!("  device    : {device_id} ({hostname}, {os})");
+    println!("  device    : {device_id} ({hostname}, {os}, {} — {tz_name})", win32::tz_offset_label(tz_offset_min));
 
     if let Err(e) = axum::serve(listener, app)
         .with_graceful_shutdown(async {
@@ -131,9 +191,14 @@ async fn main() {
     // close the DB (writer thread drains its buffer and exits).
     println!("shutting down…");
     shutdown_flag.store(true, Ordering::Relaxed);
+    // Wake the hook thread so it unhooks + exits; that drops the channel sender
+    // and the window task finishes promptly (event-driven mode has no tick to check).
+    window_hook.request_shutdown();
+    // Wake the idle watcher immediately (its adaptive wait can be up to ~30 s).
+    let _ = idle_stop_tx.send(()).await;
     let _ = shutdown_tx.send(()).await;
     let _ = tokio::time::timeout(Duration::from_secs(15), relay_handle).await;
-    // Watchers exit within one tick of the flag (≤ ~5 s worst case); retention
+    // Watchers exit within one debounce slice / stop signal (≤ ~1 s); retention
     // wakes within 5 s. Awaiting them drops their Sink/Db clones so the writer
     // channel disconnects and the thread can drain + exit.
     let _ = tokio::time::timeout(
@@ -147,7 +212,7 @@ async fn main() {
     .await;
     drop(db); // last writer-channel sender gone → writer drains remaining ops and exits
     // Safety net: bound the join so a stuck thread can never hang exit. Uncommitted
-    // buffer (≤ ~2 s of watcher heartbeats) is lost only in that pathological case.
+    // buffer (≤ ~2 s of watcher emits) is lost only in that pathological case.
     let _ = tokio::time::timeout(
         Duration::from_secs(3),
         tokio::task::spawn_blocking(move || writer_handle.join()),

@@ -10,8 +10,14 @@ pub mod api;
 pub mod config;
 pub mod db;
 pub mod http_client;
+/// Idle-aware active-time accounting (mirrored in `server/src/idle_clip.rs`).
+pub mod idle_clip;
+/// E4 self-measurement: wakeup-proxy counters + 60 s CPU sampler for /health.
+pub mod metrics;
 pub mod names;
 pub mod relay;
+/// First-run setup website + status page (plan §17).
+pub mod setup;
 pub mod watchers;
 pub mod win32;
 

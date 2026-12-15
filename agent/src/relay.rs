@@ -8,7 +8,7 @@
 //! backoff/merge helpers (unit-tested), and the `Sink` emit path shared by the
 //! watchers and the local ingest endpoint.
 
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -17,12 +17,18 @@ use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tokio::time::{interval, MissedTickBehavior};
 
-use crate::config::{Config, RuntimeFlags};
+use crate::config::{RuntimeFlags, SharedConfig};
 use crate::db::{Db, QueuedEvent, RawEvent};
 use crate::http_client;
+use crate::metrics;
+use crate::win32;
 
-/// Flush cadence when the server is reachable.
+/// Flush cadence when the server is reachable and activity is recent.
 pub const FLUSH_INTERVAL: Duration = Duration::from_secs(10);
+/// §16.4 idle-aware relaxation: once the queue has been quiet for >2 min,
+/// stretch the flush interval (fewer radio/WiFi wakeups — the real battery cost).
+pub const QUIET_AFTER_MS: i64 = 120_000;
+pub const QUIET_FLUSH_INTERVAL: Duration = Duration::from_secs(30);
 /// Flush as soon as this many events are pending since the last flush attempt.
 pub const FLUSH_ROW_TRIGGER: usize = 50;
 /// Max queue rows taken per relay POST (client-side merged first).
@@ -33,27 +39,46 @@ pub const PAUSE_POLL_INTERVAL: Duration = Duration::from_secs(30);
 const INGEST_TIMEOUT: Duration = Duration::from_secs(10);
 const PAUSE_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// §16.4: relaxed flush interval when quiet, normal cadence otherwise. Pure — tested.
+pub fn flush_cadence(quiet_ms: i64) -> Duration {
+    if quiet_ms >= QUIET_AFTER_MS {
+        QUIET_FLUSH_INTERVAL
+    } else {
+        FLUSH_INTERVAL
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Sink — the emit path used by watchers and the local ingest endpoint
 // ---------------------------------------------------------------------------
 
 /// Emits events into the local cache + forward queue, and pings the relay task
 /// once ≥ FLUSH_ROW_TRIGGER rows are pending since the last flush attempt.
+/// Also tracks the time of the last emit so the relay can relax its cadence
+/// while everything is quiet (§16.4).
 #[derive(Clone)]
 pub struct Sink {
     db: Db,
     pending: Arc<AtomicUsize>,
+    last_emit_ms: Arc<AtomicU64>,
     notify: mpsc::Sender<()>,
 }
 
 impl Sink {
     pub fn new(db: Db, notify: mpsc::Sender<()>) -> Self {
-        Self { db, pending: Arc::new(AtomicUsize::new(0)), notify }
+        Self {
+            db,
+            pending: Arc::new(AtomicUsize::new(0)),
+            // "Quiet since agent start" — the first 2 min keep the normal cadence.
+            last_emit_ms: Arc::new(AtomicU64::new(win32::now_ms() as u64)),
+            notify,
+        }
     }
 
     /// Fire-and-forget emit (watchers): cache-merge + queue append.
     pub fn emit(&self, bucket: &str, event: RawEvent) {
         self.db.record_fire_forget(bucket, event);
+        self.last_emit_ms.store(win32::now_ms() as u64, Ordering::Relaxed);
         self.note_pending(1);
     }
 
@@ -61,12 +86,18 @@ impl Sink {
     pub async fn emit_batch(&self, bucket: &str, events: Vec<RawEvent>) -> Result<(usize, usize), String> {
         let n = events.len();
         let counts = self.db.record(bucket, events).await?;
+        self.last_emit_ms.store(win32::now_ms() as u64, Ordering::Relaxed);
         self.note_pending(n);
         Ok(counts)
     }
 
     pub fn pending(&self) -> usize {
         self.pending.load(Ordering::Relaxed)
+    }
+
+    /// Milliseconds since the last emit (any watcher or extension activity).
+    pub fn quiet_ms(&self) -> i64 {
+        win32::now_ms().saturating_sub(self.last_emit_ms.load(Ordering::Relaxed) as i64)
     }
 
     /// Latest cached event of a bucket (used by the idle watcher to clamp its
@@ -151,45 +182,57 @@ fn parse_data(data: &str) -> Value {
 // ---------------------------------------------------------------------------
 
 /// Spawn the relay loop. Exits when `notify_rx`/`shutdown_rx` drop or after a
-/// shutdown signal (which triggers one final best-effort flush).
+/// shutdown signal (which triggers one final best-effort flush). Holds a
+/// [`SharedConfig`] so the setup page (§17.2) can swap in the saved server/key
+/// in-process — every cycle snapshots the current config.
+#[allow(clippy::too_many_arguments)]
 pub fn spawn_relay(
     db: Db,
-    cfg: Arc<Config>,
+    shared_cfg: SharedConfig,
     device_id: String,
     hostname: String,
     os: String,
+    tz_offset_min: i32,
+    tz_name: String,
     runtime: Arc<RuntimeFlags>,
     sink: Sink,
     notify_rx: mpsc::Receiver<()>,
     shutdown_rx: mpsc::Receiver<()>,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
-        run_relay(db, cfg, device_id, hostname, os, runtime, sink, notify_rx, shutdown_rx).await
+        run_relay(db, shared_cfg, device_id, hostname, os, tz_offset_min, tz_name, runtime, sink, notify_rx, shutdown_rx)
+            .await
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_relay(
     db: Db,
-    cfg: Arc<Config>,
+    shared_cfg: SharedConfig,
     device_id: String,
     hostname: String,
     os: String,
+    tz_offset_min: i32,
+    tz_name: String,
     runtime: Arc<RuntimeFlags>,
     sink: Sink,
     mut notify_rx: mpsc::Receiver<()>,
     mut shutdown_rx: mpsc::Receiver<()>,
 ) {
-    let mut tick = interval(FLUSH_INTERVAL);
-    tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
-
     let mut failures: u32 = 0;
     let mut backoff_until = Instant::now(); // first attempt is immediate (startup retry)
     let mut shutting_down = false;
+    let mut next_flush = Instant::now(); // first cycle fires immediately (startup retry)
 
     loop {
-        // Wait for a flush trigger: cadence tick, ≥50-row ping, or shutdown.
+        // §16.4 cadence: relax to ~30 s once everything has been quiet for >2 min;
+        // 10 s otherwise. Empty queues skip the POST entirely (checked below).
+        let cadence = flush_cadence(sink.quiet_ms());
+        let wait = next_flush.saturating_duration_since(Instant::now());
+
+        // Wait for a flush trigger: cadence deadline, ≥50-row ping, or shutdown.
         tokio::select! {
-            _ = tick.tick() => {}
+            _ = tokio::time::sleep(wait) => {}
             maybe = notify_rx.recv() => match maybe {
                 Some(_) => {}
                 None => return, // relay channel dropped → exit
@@ -199,8 +242,17 @@ async fn run_relay(
                 shutting_down = true;
             }
         }
+        // Schedule the next cycle regardless of what woke us (no busy-loop on
+        // the paused/backoff `continue` paths below).
+        next_flush = Instant::now() + cadence;
+
         // Collapse notification bursts into a single flush.
         while notify_rx.try_recv().is_ok() {}
+
+        // Fresh snapshot each cycle: the setup page (§17.2) may have swapped in
+        // a new server host/port/API key since the last iteration — the relay
+        // starts forwarding as soon as the saved config lands, no restart.
+        let cfg = shared_cfg.get();
 
         if shutting_down && runtime.paused() {
             break; // server would ignore ingest anyway
@@ -233,6 +285,8 @@ async fn run_relay(
                 }
             };
             if rows.is_empty() {
+                // §16.4: skip the POST entirely when the queue is empty — no
+                // network/radio wakeup for a quiet agent.
                 sink.reset_pending();
                 break;
             }
@@ -244,11 +298,12 @@ async fn run_relay(
 
             let merged = merge_batch(&rows);
             sink.reset_pending();
-            let body = build_ingest_body(&device_id, &hostname, &os, &merged);
+            let body = build_ingest_body(&device_id, &hostname, &os, tz_offset_min, &tz_name, &merged);
             // The shutdown flush gets a slightly shorter leash than steady-state
             // (bounded Ctrl+C exit); rows that don't confirm stay persisted and
             // retry on next startup.
             let timeout = if shutting_down { Duration::from_secs(6) } else { INGEST_TIMEOUT };
+            metrics::bump_relay_post(); // E4 wakeup-proxy counter (HTTP POST attempt)
             let attempt = http_client::request(
                 "POST",
                 &cfg.server_host,
@@ -313,7 +368,17 @@ async fn run_relay(
 }
 
 /// Build the §5.4 ingest payload exactly as server/src/api/ingest.rs expects.
-fn build_ingest_body(device_id: &str, hostname: &str, os: &str, events: &[MergedEvent]) -> String {
+/// The device block carries the machine's LOCAL clock info (`tz_offset_min`,
+/// `tz_name`) so the server can bucket days by the device's timezone — epoch
+/// timestamps stay absolute; the offset is what makes day-bounds correct.
+fn build_ingest_body(
+    device_id: &str,
+    hostname: &str,
+    os: &str,
+    tz_offset_min: i32,
+    tz_name: &str,
+    events: &[MergedEvent],
+) -> String {
     let event_json: Vec<Value> = events
         .iter()
         .map(|e| {
@@ -326,7 +391,13 @@ fn build_ingest_body(device_id: &str, hostname: &str, os: &str, events: &[Merged
         })
         .collect();
     json!({
-        "device": { "id": device_id, "hostname": hostname, "os": os },
+        "device": {
+            "id": device_id,
+            "hostname": hostname,
+            "os": os,
+            "tz_offset_min": tz_offset_min,
+            "tz_name": tz_name,
+        },
         "events": event_json,
     })
     .to_string()
@@ -347,16 +418,11 @@ fn truncate(s: &str, max: usize) -> String {
 // Pause poller — GET /api/v2/pause every ~30 s (also a reachability heartbeat)
 // ---------------------------------------------------------------------------
 
-pub fn spawn_pause_poller(cfg: Arc<Config>, runtime: Arc<RuntimeFlags>) -> JoinHandle<()> {
-    tokio::spawn(async move { pause_poll_loop(cfg, runtime).await })
+pub fn spawn_pause_poller(shared_cfg: SharedConfig, runtime: Arc<RuntimeFlags>) -> JoinHandle<()> {
+    tokio::spawn(async move { pause_poll_loop(shared_cfg, runtime).await })
 }
 
-async fn pause_poll_loop(cfg: Arc<Config>, runtime: Arc<RuntimeFlags>) {
-    if cfg.api_key.is_empty() {
-        eprintln!("[pause] no api_key configured — pause polling disabled (agent stays unpaused)");
-        return;
-    }
-
+async fn pause_poll_loop(shared_cfg: SharedConfig, runtime: Arc<RuntimeFlags>) {
     let mut tick = interval(PAUSE_POLL_INTERVAL);
     tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
     let mut auth_warned_at: Option<Instant> = None;
@@ -364,6 +430,13 @@ async fn pause_poll_loop(cfg: Arc<Config>, runtime: Arc<RuntimeFlags>) {
 
     loop {
         tick.tick().await;
+        // Setup mode (§17.2): no key yet — skip silently until the setup page
+        // saves one (the shared-config swap makes it visible on a later tick).
+        let cfg = shared_cfg.get();
+        if cfg.api_key.is_empty() {
+            continue;
+        }
+        metrics::bump_pause_request(); // E4 wakeup-proxy counter (HTTP GET)
         let attempt = http_client::request(
             "GET",
             &cfg.server_host,
@@ -444,6 +517,16 @@ mod tests {
     }
 
     #[test]
+    fn flush_cadence_relaxes_when_quiet() {
+        // §16.4: normal 10 s cadence while activity is recent …
+        assert_eq!(flush_cadence(0), Duration::from_secs(10));
+        assert_eq!(flush_cadence(QUIET_AFTER_MS - 1), Duration::from_secs(10));
+        // … relaxed to 30 s once quiet for >2 min (fewer radio wakeups).
+        assert_eq!(flush_cadence(QUIET_AFTER_MS), QUIET_FLUSH_INTERVAL);
+        assert_eq!(flush_cadence(10 * QUIET_AFTER_MS), QUIET_FLUSH_INTERVAL);
+    }
+
+    #[test]
     fn merge_batch_collapses_duplicate_heartbeats() {
         let rows = vec![
             qrow(1, "aw-watcher-window", 1000, 500, r#"{"app":"Chrome"}"#),
@@ -490,16 +573,22 @@ mod tests {
             duration_ms: 500,
             data: json!({ "url": "https://github.com/x", "domain": "github.com", "site": "GitHub" }),
         }];
-        let body: Value = serde_json::from_str(&build_ingest_body("dev1", "pc", "windows-x86_64", &merged)).unwrap();
+        let body: Value =
+            serde_json::from_str(&build_ingest_body("dev1", "pc", "windows-x86_64", 330, "India Standard Time", &merged))
+                .unwrap();
 
         // device block exactly as server/src/api/ingest.rs DeviceBody expects.
         assert_eq!(body["device"]["id"].as_str(), Some("dev1"));
         assert_eq!(body["device"]["hostname"].as_str(), Some("pc"));
         assert_eq!(body["device"]["os"].as_str(), Some("windows-x86_64"));
+        // Local-clock info ships on EVERY batch (user requirement).
+        assert_eq!(body["device"]["tz_offset_min"].as_i64(), Some(330));
+        assert_eq!(body["device"]["tz_name"].as_str(), Some("India Standard Time"));
 
         let events = body["events"].as_array().unwrap();
         assert_eq!(events.len(), 1);
         assert_eq!(events[0]["bucket"].as_str(), Some("aw-watcher-web"));
+        // Epoch ms stay absolute — the offset is what makes day-bounds correct.
         assert_eq!(events[0]["timestamp_ms"].as_i64(), Some(1000));
         assert_eq!(events[0]["duration_ms"].as_i64(), Some(500));
         assert_eq!(events[0]["data"]["site"].as_str(), Some("GitHub"));
