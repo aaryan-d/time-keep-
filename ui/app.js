@@ -208,11 +208,11 @@ const state = {
   period: "today",
   custom: { start: null, end: null }, // local-midnight ms (selected offset)
   granularity: "day",
-  filters: { app: "", site: "", category: "", device: "", q: "" },
+  filters: { app: "", site: "", category: "", device: "", q: "", browser: "", detail: "" },
   rules: [],            // category rules (server priority order)
   paused: false,
   current: null,        // last /current payload
-  currentAt: 0,         // when it was received (for local ticking)
+  currentAt: 0,         // when /current was last received (informational)
   serverDown: false,
   cache: {},            // per-page payloads, re-rendered on resize
   devices: [],          // device list (tz_offset_min drives day labels)
@@ -403,6 +403,8 @@ function syncHash() {
   const f = state.filters;
   if (f.app) p.set("app", f.app);
   if (f.site) p.set("site", f.site);
+  if (f.browser) p.set("browser", f.browser);
+  if (f.detail) p.set("detail", f.detail);
   if (f.category) p.set("cat", f.category);
   if (f.device) p.set("dev", f.device);
   if (f.q) p.set("q", f.q);
@@ -432,6 +434,8 @@ function parseHash() {
   if (["day", "week", "month"].includes(gran)) state.granularity = gran;
   state.filters.app = p.get("app") || "";
   state.filters.site = p.get("site") || "";
+  state.filters.browser = p.get("browser") || "";
+  state.filters.detail = p.get("detail") || "";
   state.filters.category = p.get("cat") || "";
   state.filters.device = p.get("dev") || "";
   state.filters.q = p.get("q") || "";
@@ -744,7 +748,21 @@ async function loadOverview() {
     renderStats(summary);
     scheduleChart($("timeline-band"), () => renderTimelineBand($("timeline-band"), $("timeline-hours"), $("timeline-summary"), summary.timeline || [], summary.start_ms, summary.end_ms));
     renderTopBars($("top-apps"), $("top-apps-total"), (summary.by_app || []).map((a) => ({ name: a.name, ms: a.ms })), summary.total_ms);
-    renderTopBars($("top-sites"), $("top-sites-total"), (summary.by_site || []).map((s) => ({ name: s.name, sub: s.domain, ms: s.ms })), summary.total_ms);
+    // Sites carry the detail (channel/subreddit/account) — shown as "YouTube — LTT"
+    // — plus the top-browser badge; hue stays keyed on the site brand.
+    renderTopBars(
+      $("top-sites"),
+      $("top-sites-total"),
+      (summary.by_site || []).map((s) => ({
+        name: s.detail ? `${s.name} — ${s.detail}` : s.name,
+        sub: s.domain,
+        ms: s.ms,
+        color: entityColor(s.name),
+        badge: s.browsers && s.browsers.length ? s.browsers[0].browser : "",
+        browsers: s.browsers || [],
+      })),
+      summary.total_ms,
+    );
     scheduleChart($("week-chart"), () => renderWeekChart($("week-chart"), $("week-summary"), weekRes.days || []));
     renderInsights(insights);
     updateRing();
@@ -784,7 +802,10 @@ function renderStats(summary) {
   }
 }
 
-/** Horizontal time bars for top apps / sites (hue swatch + name + bar + ms). */
+/** Horizontal time bars for top apps / sites. Items: {name, ms, sub?, color?,
+ *  badge?, browsers?} — `color` overrides the name-derived hue (sites key it on
+ *  the brand even when the label carries a detail); `badge` is the top browser;
+ *  `browsers` (per-browser ms split) enrich the tooltip. */
 function renderTopBars(container, totalEl, items, totalMs) {
   container.innerHTML = "";
   if (!items.length) {
@@ -796,16 +817,22 @@ function renderTopBars(container, totalEl, items, totalMs) {
   const max = Math.max(...top.map((i) => i.ms), 1);
   totalEl.textContent = fmtDur(totalMs) + " active";
   for (const item of top) {
-    const color = entityColor(item.name);
+    const color = item.color || entityColor(item.name);
     const row = document.createElement("div");
     row.className = "bar-row";
-    const tip = `<div class="tt-title"><span class="tt-dot" style="background:${color}"></span>${escHtml(item.name)}</div>` +
-      (item.sub ? `<div class="tt-row">${escHtml(item.sub)}</div>` : "") +
-      `<div class="tt-row">${fmtDur(item.ms)} · ${totalMs > 0 ? Math.round((item.ms / totalMs) * 100) : 0}% of active</div>`;
+    let tip = `<div class="tt-title"><span class="tt-dot" style="background:${color}"></span>${escHtml(item.name)}</div>`;
+    if (item.sub) tip += `<div class="tt-row">${escHtml(item.sub)}</div>`;
+    for (const b of item.browsers || []) {
+      tip += `<div class="tt-row">${escHtml(b.browser)} · ${fmtDur(b.ms)}</div>`;
+    }
+    tip += `<div class="tt-row">${fmtDur(item.ms)} · ${totalMs > 0 ? Math.round((item.ms / totalMs) * 100) : 0}% of active</div>`;
     row.dataset.tip = tip;
     row.innerHTML =
       `<span class="bar-swatch" style="background:${color};color:${color}"></span>` +
+      `<span class="bar-label">` +
       `<span class="bar-name">${escHtml(item.name)}</span>` +
+      (item.badge ? `<span class="bar-badge">${escHtml(item.badge)}</span>` : "") +
+      `</span>` +
       `<span class="bar-track"><span class="bar-fill" style="width:${(item.ms / max) * 100}%;background:linear-gradient(90deg, ${color}, ${color}cc)"></span></span>` +
       `<span class="bar-ms">${fmtDur(item.ms)}</span>`;
     container.appendChild(row);
@@ -992,6 +1019,7 @@ function renderHero(c) {
   const subEl = $("hero-sub");
   const kindEl = $("hero-kind");
   const catEl = $("hero-category");
+  const browserEl = $("hero-browser");
   const devEl = $("hero-device");
 
   let color = IDLE_COLOR;
@@ -1005,13 +1033,33 @@ function renderHero(c) {
     name = "Idle";
     sub = `No input for ${fmtDur(c.duration_ms)} · since ${fmtClock(c.since_ms)}`;
     color = IDLE_COLOR;
+    browserEl.hidden = true;
   } else if (c && c.type) {
     const rule = categoryFor(c);
-    name = c.type === "browser" ? (c.site || c.domain || "Website") : (c.app || "App");
-    kind = c.type === "browser" ? "Website" : "App";
-    sub = c.title || c.url || c.domain || "";
-    color = rule ? rule.color : entityColor(name);
+    if (c.type === "browser") {
+      // Site + detail (channel/subreddit/account): "YouTube — LTT".
+      const site = c.site || c.domain || "Website";
+      name = c.detail ? `${site} — ${c.detail}` : site;
+      kind = "Website";
+      sub = c.title || c.url || c.domain || "";
+      color = rule ? rule.color : entityColor(site);
+    } else {
+      // App activities use data.app — the SAME field top-apps aggregates, so
+      // the hero name and the top-apps name always agree.
+      name = c.app || "App";
+      kind = "App";
+      sub = c.title || c.url || c.domain || "";
+      color = rule ? rule.color : entityColor(name);
+    }
     if (rule) catName = rule.name;
+    if (c.browser) {
+      browserEl.hidden = false;
+      browserEl.textContent = c.browser;
+    } else {
+      browserEl.hidden = true;
+    }
+  } else {
+    browserEl.hidden = true;
   }
 
   card.style.setProperty("--hero-color", color);
@@ -1030,7 +1078,7 @@ function renderHero(c) {
   devEl.textContent = c && c.device ? `device ${c.device.slice(0, 8)}` : "";
 
   card.setAttribute("aria-label",
-    `Current activity: ${name}${catName ? `, category ${catName}` : ""}. Elapsed timer below; ring shows the share of the selected period that is active (idle excluded).`);
+    `Current activity: ${name}${catName ? `, category ${catName}` : ""}${c && c.browser ? `, browser ${c.browser}` : ""}. Elapsed timer below; ring shows the share of the selected period that is active (idle excluded).`);
 
   updateRing();
   tickTimer();
@@ -1056,17 +1104,16 @@ function tickTimer() {
     el.textContent = "--:--:--";
     return;
   }
-  el.textContent = fmtTimer((c.duration_ms || 0) + (Date.now() - state.currentAt));
+  // Continuous elapsed = how long the CURRENT activity has been running,
+  // derived from its stable since_ms. Polls never reset it — the value only
+  // changes when the activity itself changes (a new since_ms arrives).
+  el.textContent = fmtTimer(Date.now() - c.since_ms);
 }
 
 // ---------------------------------------------------------------------------
 // Analytics view — filters feed every chart the contract allows
+// (browser + detail_kind are server-side query params on every endpoint)
 // ---------------------------------------------------------------------------
-
-function filterParams() {
-  const f = state.filters;
-  return { app: f.app || undefined, site: f.site || undefined, category: f.category || undefined, q: f.q || undefined };
-}
 
 async function loadAnalytics() {
   const [start, end] = periodRange();
@@ -1091,6 +1138,11 @@ async function loadAnalytics() {
 function populateFilterOptions(summary) {
   fillSelect($("filter-app"), (summary.by_app || []).map((a) => ({ value: a.name, label: a.name })), "All apps", state.filters.app);
   fillSelect($("filter-site"), (summary.by_site || []).map((s) => ({ value: s.name, label: s.name })), "All sites", state.filters.site);
+  // Browser options from the per-browser totals (data.browser shipped by extensions).
+  fillSelect($("filter-browser"), (summary.by_browser || []).map((b) => ({ value: b.browser, label: b.browser })), "All browsers", state.filters.browser);
+  // Detail-kind options = the kinds actually present (channel/subreddit/account).
+  const kinds = [...new Set((summary.by_site || []).map((s) => s.detail_kind).filter(Boolean))];
+  fillSelect($("filter-detail"), kinds.map((k) => ({ value: k, label: k.charAt(0).toUpperCase() + k.slice(1) })), "All details", state.filters.detail);
   const catNames = [...state.rules.map((r) => r.name), "Uncategorized"];
   fillSelect($("filter-category"), catNames.map((n) => ({ value: n, label: n })), "All categories", state.filters.category);
 }
@@ -1133,6 +1185,8 @@ function fillSelect(sel, items, allLabel, current) {
 function syncFilterInputs() {
   $("filter-app").value = state.filters.app;
   $("filter-site").value = state.filters.site;
+  $("filter-browser").value = state.filters.browser;
+  $("filter-detail").value = state.filters.detail;
   $("filter-category").value = state.filters.category;
   $("filter-device").value = state.filters.device;
   $("filter-q").value = state.filters.q;
@@ -1143,7 +1197,8 @@ function renderFilterChips() {
   box.innerHTML = "";
   const f = state.filters;
   const entries = [
-    ["app", "App", f.app], ["site", "Site", f.site], ["category", "Category", f.category],
+    ["app", "App", f.app], ["site", "Site", f.site], ["browser", "Browser", f.browser],
+    ["detail", "Detail", f.detail], ["category", "Category", f.category],
     ["device", "Device", f.device], ["q", "Search", f.q],
   ].filter(([, , v]) => v);
   if (!entries.length) return;
@@ -1165,7 +1220,7 @@ function renderFilterChips() {
   clear.className = "chip-clear";
   clear.textContent = "Clear all";
   clear.addEventListener("click", () => {
-    state.filters = { app: "", site: "", category: "", device: "", q: "" };
+    state.filters = { app: "", site: "", category: "", device: "", q: "", browser: "", detail: "" };
     syncFilterInputs();
     renderFilterChips();
     syncHash();
@@ -1183,6 +1238,8 @@ function initAnalyticsFilters() {
   };
   $("filter-app").addEventListener("change", onChange("app"));
   $("filter-site").addEventListener("change", onChange("site"));
+  $("filter-browser").addEventListener("change", onChange("browser"));
+  $("filter-detail").addEventListener("change", onChange("detail"));
   $("filter-category").addEventListener("change", onChange("category"));
   $("filter-device").addEventListener("change", onChange("device"));
   $("filter-q").addEventListener("input", debounce(onChange("q"), 400));
@@ -1202,8 +1259,9 @@ function initAnalyticsFilters() {
 
 async function loadTrend() {
   const [start, end] = periodRange();
+  const f = state.filters;
   try {
-    const r = await api(`/api/v2/analytics/trends${qs({ start_ms: start, end_ms: end, granularity: state.granularity, category: state.filters.category || undefined, device: state.filters.device || undefined })}`);
+    const r = await api(`/api/v2/analytics/trends${qs({ start_ms: start, end_ms: end, granularity: state.granularity, category: f.category || undefined, device: f.device || undefined, browser: f.browser || undefined, detail_kind: f.detail || undefined })}`);
     state.cache.trend = { periods: r.periods || [], granularity: r.granularity };
     scheduleChart($("trend-chart"), () => renderTrendArea($("trend-chart"), $("trend-summary"), r.periods || [], r.granularity));
   } catch (e) {
@@ -1213,8 +1271,9 @@ async function loadTrend() {
 
 async function loadDaily() {
   const [start, end] = periodRange();
+  const f = state.filters;
   try {
-    const r = await api(`/api/v2/analytics/daily${qs({ start_ms: start, end_ms: end, category: state.filters.category || undefined, device: state.filters.device || undefined })}`);
+    const r = await api(`/api/v2/analytics/daily${qs({ start_ms: start, end_ms: end, category: f.category || undefined, device: f.device || undefined, browser: f.browser || undefined, detail_kind: f.detail || undefined })}`);
     state.cache.daily = { days: r.days || [] };
     scheduleChart($("daily-chart"), () => renderStackedDaily($("daily-chart"), $("daily-legend"), $("daily-summary"), r.days || []));
   } catch (e) {
@@ -1224,8 +1283,9 @@ async function loadDaily() {
 
 async function loadHeatmap() {
   const [start, end] = periodRange();
+  const f = state.filters;
   try {
-    const r = await api(`/api/v2/analytics/heatmap${qs({ start_ms: start, end_ms: end, device: state.filters.device || undefined })}`);
+    const r = await api(`/api/v2/analytics/heatmap${qs({ start_ms: start, end_ms: end, device: f.device || undefined, browser: f.browser || undefined, detail_kind: f.detail || undefined })}`);
     state.cache.heatmap = { days: r.days || [] };
     scheduleChart($("heatmap-chart"), () => renderHeatmap($("heatmap-chart"), r.days || []));
   } catch (e) {
@@ -1235,8 +1295,9 @@ async function loadHeatmap() {
 
 async function loadTreemap() {
   const [start, end] = periodRange();
+  const f = state.filters;
   try {
-    const r = await api(`/api/v2/analytics/sunburst${qs({ start_ms: start, end_ms: end, device: state.filters.device || undefined })}`);
+    const r = await api(`/api/v2/analytics/sunburst${qs({ start_ms: start, end_ms: end, device: f.device || undefined, browser: f.browser || undefined, detail_kind: f.detail || undefined })}`);
     state.cache.tree = { raw: r.tree || [] };
     scheduleChart($("treemap-chart"), () => renderTreemap($("treemap-chart"), $("treemap-legend"), filterTree(r.tree || [])));
   } catch (e) {
@@ -1248,7 +1309,7 @@ async function loadAnalyticsTimeline() {
   const [start, end] = periodRange();
   const f = state.filters;
   try {
-    const r = await api(`/api/v2/timeline${qs({ start_ms: start, end_ms: end, device: f.device || undefined, category: f.category || undefined })}`);
+    const r = await api(`/api/v2/timeline${qs({ start_ms: start, end_ms: end, device: f.device || undefined, category: f.category || undefined, browser: f.browser || undefined, detail_kind: f.detail || undefined })}`);
     state.cache.atimeline = { segs: r.intervals || [], start: r.start_ms, end: r.end_ms };
     scheduleChart($("analytics-timeline"), () => renderTimelineBand($("analytics-timeline"), $("analytics-timeline-hours"), $("analytics-timeline-summary"),
       filterSegments(r.intervals || []), r.start_ms, r.end_ms));

@@ -7,6 +7,10 @@
 //! - Browser events enriched (domain/site from url).
 //! - Negative durations → 400 (pinned). HONOR PAUSE: while the user is paused,
 //!   nothing is inserted and the response carries `paused:true`.
+//! - PER-DEVICE TOGGLE: a device disabled via PUT /api/v2/devices/:id/enabled
+//!   has its batches IGNORED — nothing inserted/merged/registered/extended,
+//!   the device row is kept, and the response carries `device_disabled:true`
+//!   (agents can use that flag to stop forwarding for that device).
 
 use axum::extract::{Extension, State};
 use axum::Json;
@@ -34,6 +38,13 @@ pub struct DeviceBody {
     pub id: String,
     pub hostname: Option<String>,
     pub os: Option<String>,
+    /// Device's local UTC offset in minutes (positive = east of UTC) + timezone
+    /// name — shipped by the agent on EVERY batch so day-bounds follow the
+    /// device's clock. Optional for compatibility with older agents.
+    #[serde(default)]
+    pub tz_offset_min: Option<i32>,
+    #[serde(default)]
+    pub tz_name: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -112,10 +123,29 @@ pub async fn ingest(
         id: body.device.id.trim().to_string(),
         hostname: body.device.hostname.clone(),
         os: body.device.os.clone(),
+        tz_offset_min: body.device.tz_offset_min,
+        tz_name: body.device.tz_name.clone(),
     };
-    let (inserted, merged) = state.db.ingest(principal.user_id, device, events).await?;
+    let (inserted, merged, device_disabled) = state.db.ingest(principal.user_id, device, events).await?;
 
-    Ok(Json(json!({ "paused": false, "inserted": inserted, "merged": merged, "rejected": rejected })))
+    // Disabled device → batch ignored entirely (no register/extend/insert).
+    if device_disabled {
+        return Ok(Json(json!({
+            "paused": false,
+            "inserted": 0,
+            "merged": 0,
+            "rejected": 0,
+            "device_disabled": true,
+        })));
+    }
+
+    Ok(Json(json!({
+        "paused": false,
+        "inserted": inserted,
+        "merged": merged,
+        "rejected": rejected,
+        "device_disabled": false,
+    })))
 }
 
 #[cfg(test)]
@@ -124,7 +154,13 @@ mod tests {
 
     fn body(events: Vec<EventBody>) -> IngestBody {
         IngestBody {
-            device: DeviceBody { id: "dev1".to_string(), hostname: Some("pc".into()), os: Some("win".into()) },
+            device: DeviceBody {
+                id: "dev1".to_string(),
+                hostname: Some("pc".into()),
+                os: Some("win".into()),
+                tz_offset_min: None,
+                tz_name: None,
+            },
             events,
         }
     }
@@ -173,9 +209,80 @@ mod tests {
     }
 
     #[test]
+    fn web_events_get_detail_and_browser_passthrough() {
+        // data.browser from the extension is stored as-is; known-site URLs gain
+        // detail/detail_kind at ingest.
+        let (events, _) = validate_ingest(&body(vec![ev(
+            "aw-watcher-web",
+            1000,
+            500,
+            Some(json!({"url": "https://youtube.com/@LTT", "title": "LTT", "browser": "Librewolf"})),
+        )]))
+        .unwrap();
+        let v: Value = serde_json::from_str(&events[0].data).unwrap();
+        assert_eq!(v["site"].as_str(), Some("YouTube"));
+        assert_eq!(v["detail"].as_str(), Some("LTT"));
+        assert_eq!(v["detail_kind"].as_str(), Some("channel"));
+        assert_eq!(v["browser"].as_str(), Some("Librewolf"));
+
+        let (events, _) = validate_ingest(&body(vec![ev(
+            "aw-watcher-web",
+            1000,
+            500,
+            Some(json!({"url": "https://reddit.com/r/rust", "browser": "Firefox"})),
+        )]))
+        .unwrap();
+        let v: Value = serde_json::from_str(&events[0].data).unwrap();
+        assert_eq!(v["site"].as_str(), Some("Reddit"));
+        assert_eq!(v["detail"].as_str(), Some("rust"));
+        assert_eq!(v["detail_kind"].as_str(), Some("subreddit"));
+        assert_eq!(v["browser"].as_str(), Some("Firefox"));
+
+        // /watch stays site-only (no detail keys), browser still stored.
+        let (events, _) = validate_ingest(&body(vec![ev(
+            "aw-watcher-web",
+            1000,
+            500,
+            Some(json!({"url": "https://youtube.com/watch?v=abc", "browser": "Opera"})),
+        )]))
+        .unwrap();
+        let v: Value = serde_json::from_str(&events[0].data).unwrap();
+        assert_eq!(v["site"].as_str(), Some("YouTube"));
+        assert!(v.get("detail").is_none());
+        assert_eq!(v["browser"].as_str(), Some("Opera"));
+    }
+
+    #[test]
     fn non_object_data_becomes_empty_map() {
         let (events, _) = validate_ingest(&body(vec![ev("aw-watcher-window", 1000, 500, Some(json!("nope")))]))
             .unwrap();
         assert_eq!(events[0].data, "{}");
+    }
+
+    #[test]
+    fn device_block_accepts_local_clock_fields() {
+        // The agent ships tz_offset_min/tz_name on every batch (§5.4 extension).
+        let parsed: IngestBody = serde_json::from_value(json!({
+            "device": {
+                "id": "dev-ist",
+                "hostname": "laptop",
+                "os": "windows-x86_64",
+                "tz_offset_min": -330,
+                "tz_name": "India Standard Time",
+            },
+            "events": [{ "bucket": "aw-watcher-window", "timestamp_ms": 1000, "duration_ms": 500, "data": { "app": "A" } }],
+        }))
+        .unwrap();
+        assert_eq!(parsed.device.tz_offset_min, Some(-330));
+        assert_eq!(parsed.device.tz_name.as_deref(), Some("India Standard Time"));
+
+        // Older agents omit them → None (compat).
+        let parsed2: IngestBody = serde_json::from_value(json!({
+            "device": { "id": "old", "hostname": null, "os": null },
+            "events": [],
+        }))
+        .unwrap();
+        assert_eq!(parsed2.device.tz_offset_min, None);
+        assert_eq!(parsed2.device.tz_name, None);
     }
 }

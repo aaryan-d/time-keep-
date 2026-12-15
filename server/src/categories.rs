@@ -169,6 +169,80 @@ pub fn categorize<'a>(rules: &'a [CategoryRule], data: &Value) -> Option<&'a Cat
     rules.iter().find(|r| r.matches(data))
 }
 
+// ---------------------------------------------------------------------------
+// Default category presets (out-of-the-box categorization, plan §8 P1.1)
+// ---------------------------------------------------------------------------
+
+/// One default preset rule — seeded for users that have no categories yet so
+/// categorization works immediately without manual setup. Rules are applied at
+/// QUERY time, so seeding is retroactive for existing events too.
+#[derive(Debug, Clone, Copy)]
+pub struct DefaultCategory {
+    pub name: &'static str,
+    pub color: &'static str,
+    pub priority: i64,
+    pub match_field: MatchField,
+    pub match_type: MatchType,
+    pub pattern: &'static str,
+    pub productivity: Option<&'static str>,
+}
+
+/// The default preset set. Colors are drawn from the curated `PALETTE` (all
+/// distinct). Multi-value categories use one case-insensitive regex rule each
+/// (`(?i)` prefix) instead of several contains-rules — first-match-wins keeps
+/// them tidy in the settings UI. Note: the Social "x" preset is bounded to
+/// `\bx\.com\b` so it matches x.com without catching every domain containing
+/// the letter x (foxnews, express, …).
+pub fn default_presets() -> &'static [DefaultCategory] {
+    &[
+        DefaultCategory {
+            name: "Work",
+            color: "#38bdf8", // sky — office suite exes
+            priority: 1,
+            match_field: MatchField::Exe,
+            match_type: MatchType::Regex,
+            pattern: r"(?i)(code|winword|excel|powerpnt|photoshop)",
+            productivity: Some("focus"),
+        },
+        DefaultCategory {
+            name: "Dev",
+            color: "#4ade80", // green — code hosting / Q&A sites
+            priority: 2,
+            match_field: MatchField::Domain,
+            match_type: MatchType::Regex,
+            pattern: r"(?i)(github|gitlab|stackoverflow)",
+            productivity: Some("focus"),
+        },
+        DefaultCategory {
+            name: "Social",
+            color: "#f472b6", // pink — social networks
+            priority: 3,
+            match_field: MatchField::Domain,
+            match_type: MatchType::Regex,
+            pattern: r"(?i)(reddit|twitter|\bx\.com\b|facebook|fb\.com|instagram|discord)",
+            productivity: Some("distracting"),
+        },
+        DefaultCategory {
+            name: "Media",
+            color: "#c084fc", // purple — streaming / music
+            priority: 4,
+            match_field: MatchField::Domain,
+            match_type: MatchType::Regex,
+            pattern: r"(?i)(youtube|netflix|spotify|twitch)",
+            productivity: Some("distracting"),
+        },
+        DefaultCategory {
+            name: "Communication",
+            color: "#fb923c", // orange — chat apps
+            priority: 5,
+            match_field: MatchField::Exe,
+            match_type: MatchType::Regex,
+            pattern: r"(?i)(slack|teams|telegram|whatsapp)",
+            productivity: Some("neutral"),
+        },
+    ]
+}
+
 /// Muted gray for idle blocks (colorful-dark theme: idle stays muted).
 pub const IDLE_COLOR: &str = "#52525b";
 /// Neutral gray for uncategorized activity.
@@ -260,5 +334,65 @@ mod tests {
         assert_eq!(hue_color("GitHub"), hue_color("GitHub"));
         assert!(PALETTE.contains(&hue_color("GitHub").as_str()));
         assert_ne!(hue_color("GitHub"), hue_color("YouTube")); // not guaranteed but holds for this pair
+    }
+
+    #[test]
+    fn default_presets_are_valid_rules_with_distinct_palette_colors() {
+        let presets = default_presets();
+        assert_eq!(presets.len(), 5);
+        let mut colors: Vec<&str> = Vec::new();
+        for p in presets {
+            // Every preset must compile as a rule (regex valid, fields known).
+            let rule = CategoryRule::new(0, p.name, p.color, p.priority, p.match_field, p.match_type, p.pattern, p.productivity.map(str::to_string));
+            assert!(rule.is_ok(), "preset '{}' invalid: {:?}", p.name, rule.err().map(|e| e.to_string()));
+            // Colors come from the curated palette and are all distinct.
+            assert!(PALETTE.contains(&p.color), "preset '{}' color {} not in palette", p.name, p.color);
+            colors.push(p.color);
+        }
+        let unique: std::collections::HashSet<&&str> = colors.iter().collect();
+        assert_eq!(unique.len(), colors.len(), "preset colors must be distinct");
+    }
+
+    #[test]
+    fn default_presets_match_representative_events() {
+        let presets = default_presets();
+        let rules: Vec<CategoryRule> = presets
+            .iter()
+            .enumerate()
+            .map(|(i, p)| CategoryRule::new(i as i64 + 1, p.name, p.color, p.priority, p.match_field, p.match_type, p.pattern, p.productivity.map(str::to_string)).unwrap())
+            .collect();
+
+        // Work: office-suite exes (agent sends exe basenames).
+        let cat = categorize(&rules, &json!({"app": "Word", "title": "doc", "exe": "WINWORD.EXE"}));
+        assert_eq!(cat.map(|c| c.name.as_str()), Some("Work"));
+        let cat = categorize(&rules, &json!({"app": "VS Code", "title": "main.rs", "exe": "Code.exe"}));
+        assert_eq!(cat.map(|c| c.name.as_str()), Some("Work"));
+
+        // Dev: code hosting / Q&A domains (enriched from url at ingest).
+        let cat = categorize(&rules, &json!({"domain": "github.com", "site": "GitHub"}));
+        assert_eq!(cat.map(|c| c.name.as_str()), Some("Dev"));
+        let cat = categorize(&rules, &json!({"domain": "stackoverflow.com"}));
+        assert_eq!(cat.map(|c| c.name.as_str()), Some("Dev"));
+
+        // Social: networks — and bare 'x' must NOT catch unrelated domains.
+        let cat = categorize(&rules, &json!({"domain": "reddit.com"}));
+        assert_eq!(cat.map(|c| c.name.as_str()), Some("Social"));
+        let cat = categorize(&rules, &json!({"domain": "x.com"}));
+        assert_eq!(cat.map(|c| c.name.as_str()), Some("Social"));
+        // 'x' is bounded: foxnews.com must NOT match Social.
+        assert!(categorize(&rules, &json!({"domain": "foxnews.com"})).is_none());
+
+        // Media: streaming / music.
+        let cat = categorize(&rules, &json!({"domain": "music.youtube.com"}));
+        assert_eq!(cat.map(|c| c.name.as_str()), Some("Media"));
+        let cat = categorize(&rules, &json!({"domain": "spotify.com"}));
+        assert_eq!(cat.map(|c| c.name.as_str()), Some("Media"));
+
+        // Communication: chat app exes.
+        let cat = categorize(&rules, &json!({"app": "Slack", "title": "chat", "exe": "slack.exe"}));
+        assert_eq!(cat.map(|c| c.name.as_str()), Some("Communication"));
+
+        // Unrelated activity stays uncategorized.
+        assert!(categorize(&rules, &json!({"app": "Steam", "title": "game", "exe": "steam.exe"})).is_none());
     }
 }

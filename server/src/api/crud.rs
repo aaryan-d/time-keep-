@@ -7,6 +7,7 @@ use axum::http::StatusCode;
 use axum::Json;
 use serde::Deserialize;
 use serde_json::{json, Value};
+use std::collections::HashMap;
 
 use crate::api::read_json;
 use crate::auth::Principal;
@@ -15,6 +16,7 @@ use crate::db::{CategoryInsert, GoalInsert, GoalUpdate};
 use crate::error::AppError;
 use crate::state::AppState;
 use crate::timeutil;
+use crate::{BUCKET_WEB, BUCKET_WINDOW};
 
 // ---------------------------------------------------------------------------
 // Categories (§5.6: GET/PUT — PUT replaces the rule set)
@@ -380,20 +382,26 @@ pub async fn goals_progress(
     Query(q): Query<ProgressQuery>,
 ) -> Result<Json<Value>, AppError> {
     let settings = state.db.get_settings(principal.user_id)?;
-    let (start, end) = crate::api::resolve_range(q.start_ms, q.end_ms, settings.day_start_hour)?;
+    let offset = state.db.resolve_offset_ms(principal.user_id, None, &settings);
+    let (start, end) = crate::api::resolve_range(q.start_ms, q.end_ms, settings.day_start_hour, offset)?;
 
     let goals = state.db.list_goals(principal.user_id)?;
     if goals.is_empty() {
         return Ok(Json(json!({ "start_ms": start, "end_ms": end, "progress": [] })));
     }
 
-    // One row fetch serves all goals.
+    // One row fetch serves all goals. Goal progress uses the SAME active-time
+    // math as the summary: idle overlaps clipped out and browser-exe window
+    // rows cancelled against same-device web intervals, so goals never count
+    // time the dashboard excludes.
     let rows = state.db.events_in_range(principal.user_id, start, end, None)?;
     let rules = crate::api::analytics::load_rules(&state.db, principal.user_id)?;
+    let idle = crate::api::analytics::idle_intervals_from(&rows);
+    let web_by_device: HashMap<String, Vec<(i64, i64)>> = crate::api::analytics::web_intervals_by_device(&rows);
 
     let mut out = Vec::with_capacity(goals.len());
     for g in &goals {
-        let current_ms = goal_current_ms(&rows, &rules, g);
+        let current_ms = goal_current_ms(&rows, &rules, &idle, &web_by_device, g);
         let pct = if g.target_ms > 0 { (current_ms as f64 / g.target_ms as f64) * 100.0 } else { 0.0 };
         let hit = if g.direction == "more" { current_ms >= g.target_ms } else { current_ms <= g.target_ms };
         out.push(json!({
@@ -407,17 +415,25 @@ pub async fn goals_progress(
     Ok(Json(json!({ "start_ms": start, "end_ms": end, "progress": out })))
 }
 
-/// Current ms for one goal over the fetched (already clipped) rows.
-fn goal_current_ms(rows: &[crate::db::EventRow], rules: &[CategoryRule], g: &crate::db::GoalRow) -> i64 {
+/// Current ms for one goal over the fetched rows — ACTIVE-clipped exactly like
+/// the summary (idle overlaps removed; browser-exe window rows cancelled against
+/// same-device web events). Only active-bucket rows count: afk rows (idle or
+/// not-idle) never contribute, so a "total" goal equals the summary's tracked ms.
+fn goal_current_ms(
+    rows: &[crate::db::EventRow],
+    rules: &[CategoryRule],
+    idle: &[(i64, i64)],
+    web_by_device: &HashMap<String, Vec<(i64, i64)>>,
+    g: &crate::db::GoalRow,
+) -> i64 {
     let mut total = 0i64;
     for row in rows {
-        let dur = row.endtime_ms - row.starttime_ms;
+        if row.bucket_id != BUCKET_WINDOW && row.bucket_id != BUCKET_WEB {
+            continue; // afk idle / not-idle rows never count toward goals
+        }
+        let dur = crate::api::analytics::effective_ms(row, idle, web_by_device);
         if dur <= 0 {
             continue;
-        }
-        let is_idle = row.bucket_id == crate::BUCKET_AFK && row.data.get("status").and_then(Value::as_str) == Some("idle");
-        if is_idle {
-            continue; // goals track active time only
         }
         match g.target_kind.as_str() {
             "total" => total += dur,
@@ -433,7 +449,7 @@ fn goal_current_ms(rows: &[crate::db::EventRow], rules: &[CategoryRule], g: &cra
             }
             "app" => {
                 let app = row.data.get("app").and_then(Value::as_str).unwrap_or("");
-                if app.eq_ignore_ascii_case(g.target_ref.as_deref().unwrap_or("")) && row.bucket_id == crate::BUCKET_WINDOW {
+                if app.eq_ignore_ascii_case(g.target_ref.as_deref().unwrap_or("")) && row.bucket_id == BUCKET_WINDOW {
                     total += dur;
                 }
             }
@@ -441,7 +457,7 @@ fn goal_current_ms(rows: &[crate::db::EventRow], rules: &[CategoryRule], g: &cra
                 let site = row.data.get("site").and_then(Value::as_str).unwrap_or("");
                 let domain = row.data.get("domain").and_then(Value::as_str).unwrap_or("");
                 let want = g.target_ref.as_deref().unwrap_or("");
-                if row.bucket_id == crate::BUCKET_WEB && (site.eq_ignore_ascii_case(want) || domain.eq_ignore_ascii_case(want)) {
+                if row.bucket_id == BUCKET_WEB && (site.eq_ignore_ascii_case(want) || domain.eq_ignore_ascii_case(want)) {
                     total += dur;
                 }
             }
@@ -449,6 +465,36 @@ fn goal_current_ms(rows: &[crate::db::EventRow], rules: &[CategoryRule], g: &cra
         }
     }
     total
+}
+
+// ---------------------------------------------------------------------------
+// Devices — per-device tracking toggle
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Deserialize)]
+pub struct DeviceEnabledIn {
+    pub enabled: bool,
+}
+
+/// PUT /api/v2/devices/:id/enabled — `{enabled: bool}`. Disabled devices are
+/// ignored at ingest (response carries `device_disabled:true`) and their rows
+/// are excluded from summaries/analytics; the device row itself is kept.
+pub async fn set_device_enabled(
+    State(state): State<AppState>,
+    Extension(principal): Extension<Principal>,
+    Path(id): Path<String>,
+    req: axum::extract::Request,
+) -> Result<Json<Value>, AppError> {
+    let body: DeviceEnabledIn = read_json(req).await?;
+    let id = id.trim();
+    if id.is_empty() {
+        return Err(AppError::bad_request("device id must not be empty"));
+    }
+    let existed = state.db.set_device_enabled(principal.user_id, id, body.enabled).await?;
+    if !existed {
+        return Err(AppError::not_found("device not found"));
+    }
+    Ok(Json(json!({ "id": id, "enabled": body.enabled })))
 }
 
 // ---------------------------------------------------------------------------
@@ -524,6 +570,11 @@ pub struct SettingsIn {
     pub idle_threshold_secs: Option<i64>,
     #[serde(default)]
     pub day_start_hour: Option<u32>,
+    // NOTE: `timezone_offset_min` is deliberately NOT a typed field here —
+    // serde's Option<T> collapses JSON null and "absent" into the same None.
+    // put_settings inspects the raw body map instead so the three cases stay
+    // distinguishable: absent = leave unchanged, null = clear (back to
+    // single-device/server-local fallback), number = set (-720..=840).
 }
 
 fn settings_json(s: &crate::db::UserSettings) -> Value {
@@ -531,6 +582,7 @@ fn settings_json(s: &crate::db::UserSettings) -> Value {
         "retention_days": s.retention_days,
         "idle_threshold_secs": s.idle_threshold_secs,
         "day_start_hour": s.day_start_hour,
+        "timezone_offset_min": s.tz_offset_min,
     })
 }
 
@@ -543,13 +595,17 @@ pub async fn get_settings(
     Ok(Json(settings_json(&s)))
 }
 
-/// PUT /api/v2/settings — partial update with range validation.
+/// PUT /api/v2/settings — partial update with range validation. The raw body is
+/// inspected as JSON so `timezone_offset_min` can distinguish absent (leave
+/// unchanged) from null (clear) — serde's Option<T> would collapse both.
 pub async fn put_settings(
     State(state): State<AppState>,
     Extension(principal): Extension<Principal>,
     req: axum::extract::Request,
 ) -> Result<Json<Value>, AppError> {
-    let body: SettingsIn = read_json(req).await?;
+    let raw: Value = read_json(req).await?;
+    let body: SettingsIn = serde_json::from_value(raw.clone())
+        .map_err(|e| AppError::bad_request(format!("invalid settings body: {e}")))?;
 
     if let Some(d) = body.retention_days {
         if !(1..=3650).contains(&d) {
@@ -573,6 +629,20 @@ pub async fn put_settings(
     }
     if let Some(h) = body.day_start_hour {
         pairs.push(("day_start_hour".to_string(), h.to_string()));
+    }
+    match raw.get("timezone_offset_min") {
+        // null → clear (stored empty; get_settings reads it back as None).
+        Some(Value::Null) => pairs.push(("timezone_offset_min".to_string(), String::new())),
+        Some(v) => {
+            let m = v
+                .as_i64()
+                .ok_or_else(|| AppError::bad_request("timezone_offset_min must be an integer (minutes) or null"))?;
+            if !(-720..=840).contains(&m) {
+                return Err(AppError::bad_request("timezone_offset_min must be between -720 and 840"));
+            }
+            pairs.push(("timezone_offset_min".to_string(), m.to_string()));
+        }
+        None => {} // absent → leave unchanged
     }
 
     state.db.upsert_settings(principal.user_id, pairs, body.retention_days).await?;

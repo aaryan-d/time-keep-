@@ -110,6 +110,7 @@
             <p id="hero-sub" class="muted"></p>
             <div class="hero-meta">
               <span id="hero-category" class="cat-chip" hidden></span>
+              <span id="hero-browser" class="browser-badge" hidden></span>
               <span id="hero-device" class="muted"></span>
             </div>
           </div>
@@ -117,14 +118,14 @@
 
         <section class="stat-row" aria-label="Period totals">
           <div class="card stat">
-            <span class="stat-label">Tracked</span>
+            <span class="stat-label">Active</span>
             <span id="stat-tracked" class="stat-value">&mdash;</span>
-            <span class="stat-hint">apps + websites in range</span>
+            <span class="stat-hint">apps + websites · idle excluded</span>
           </div>
           <div class="card stat">
             <span class="stat-label">Idle</span>
             <span id="stat-idle" class="stat-value">&mdash;</span>
-            <span class="stat-hint">no input detected</span>
+            <span class="stat-hint">away · no input detected</span>
           </div>
           <div class="card stat">
             <span class="stat-label">Devices</span>
@@ -164,7 +165,7 @@
 
         <div class="grid-2">
           <section class="card">
-            <div class="card-head"><h3>This week</h3><span class="muted card-hint">daily tracked time, by category</span></div>
+            <div class="card-head"><h3>This week</h3><span class="muted card-hint">daily active time, by category</span></div>
             <div id="week-chart" class="week-bars"></div>
             <p id="week-summary" class="chart-note muted"></p>
           </section>
@@ -186,6 +187,14 @@
             <label class="filter-field">
               <span>Site</span>
               <select id="filter-site"><option value="">All sites</option></select>
+            </label>
+            <label class="filter-field">
+              <span>Browser</span>
+              <select id="filter-browser"><option value="">All browsers</option></select>
+            </label>
+            <label class="filter-field">
+              <span>Detail</span>
+              <select id="filter-detail"><option value="">All details</option></select>
             </label>
             <label class="filter-field">
               <span>Category</span>
@@ -233,7 +242,7 @@
         <section class="card">
           <div class="card-head">
             <h3>Calendar heatmap</h3>
-            <span class="muted card-hint">tracked time per day &mdash; always all activity</span>
+            <span class="muted card-hint">tracked time per day</span>
           </div>
           <div id="heatmap-chart" class="chart-box"></div>
           <div class="heatmap-scale" aria-hidden="true">
@@ -339,12 +348,17 @@
                 <input type="number" id="set-daystart" min="0" max="23" step="1" />
                 <small>Boundary between &ldquo;yesterday&rdquo; and &ldquo;today&rdquo; (0&ndash;23).</small>
               </label>
+              <label class="field">
+                <span>Timezone offset (minutes, optional)</span>
+                <input type="number" id="set-tzoffset" min="-720" max="840" step="15" placeholder="auto" />
+                <small>Day boundaries for the merged multi-device view. Empty = follow a single device&rsquo;s clock, or the server&rsquo;s when ambiguous.</small>
+              </label>
               <button type="submit" class="btn btn-primary">Save settings</button>
             </form>
           </section>
 
           <section class="card">
-            <div class="card-head"><h3>Devices</h3><span class="muted card-hint">agents reporting to this server</span></div>
+            <div class="card-head"><h3>Devices</h3><span class="muted card-hint">toggle a device off to stop ingesting it &mdash; its time is excluded from totals</span></div>
             <div id="device-list" class="device-list"></div>
           </section>
         </div>

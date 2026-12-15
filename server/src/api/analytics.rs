@@ -1,8 +1,19 @@
 //! §5.5 Data & analytics — all user-scoped (SQL `user_id` scoping everywhere;
-//! client-supplied user ids are never trusted). Aggregation is SQL-side GROUP BY
-//! on the fast path; the category rule engine runs in Rust at query time
-//! (retroactive for free — SQLite has no regex), so filtered paths aggregate
-//! from clipped rows. Default range = today (local day boundary) → now.
+//! client-supplied user ids are never trusted). The category rule engine runs
+//! in Rust at query time (retroactive for free — SQLite has no regex).
+//!
+//! IDLE-AWARE ACTIVE TIME: every tracked total is clipped against the merged
+//! idle intervals from `aw-watcher-afk` "idle" events (`idle_clip` helpers), so
+//! unattended app/web time never counts as active. Clipping happens at QUERY
+//! time — raw events are untouched (no data loss, retroactive). Default range =
+//! today (local day boundary) → now.
+//!
+//! BROWSER CANCEL-OUT (§18 parity): browser-exe window rows overlapping their
+//! OWN device's web-event intervals are clipped out at query time too, so
+//! browser time is never double-counted as both an app row and website rows —
+//! including historical data ingested before agent-side suppression landed.
+//! Web events also carry `detail`/`detail_kind` (channel/subreddit/account) and
+//! `browser`, exposed via by_site/by_browser + `browser`/`detail_kind` filters.
 
 use std::collections::{BTreeMap, HashMap};
 
@@ -16,6 +27,8 @@ use serde_json::{json, Map, Value};
 use crate::categories::{categorize, CategoryRule, MatchField, MatchType, IDLE_COLOR, UNCATEGORIZED_COLOR};
 use crate::db::{Db, EventRow};
 use crate::error::AppError;
+use crate::idle_clip::{build_idle_intervals, clip_to_active, merge_intervals};
+use crate::names::is_browser_app;
 use crate::state::AppState;
 use crate::timeutil;
 use crate::{BUCKET_AFK, BUCKET_WEB, BUCKET_WINDOW};
@@ -25,6 +38,10 @@ pub struct RangeQuery {
     pub start_ms: Option<i64>,
     pub end_ms: Option<i64>,
     pub device: Option<String>,
+    /// Browser filter (data.browser, e.g. "Librewolf") — ignored by /current.
+    pub browser: Option<String>,
+    /// Detail-kind filter ("channel" | "subreddit" | "account").
+    pub detail_kind: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -37,6 +54,10 @@ pub struct SummaryQuery {
     pub site: Option<String>,
     /// Keyword search over app/site/title/domain/url (§8 P1.8).
     pub q: Option<String>,
+    /// Browser filter (data.browser shipped by the extension, e.g. "Librewolf").
+    pub browser: Option<String>,
+    /// Detail-kind filter ("channel" | "subreddit" | "account").
+    pub detail_kind: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -46,6 +67,8 @@ pub struct TimelineQuery {
     pub device: Option<String>,
     pub bucket: Option<String>,
     pub category: Option<String>,
+    pub browser: Option<String>,
+    pub detail_kind: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -53,6 +76,11 @@ pub struct CategoryRangeQuery {
     pub start_ms: Option<i64>,
     pub end_ms: Option<i64>,
     pub category: Option<String>,
+    /// Optional device filter — day-bounds follow that device's clock and the
+    /// rows are scoped to it (device dimension feeds every chart, §7).
+    pub device: Option<String>,
+    pub browser: Option<String>,
+    pub detail_kind: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -62,6 +90,9 @@ pub struct TrendsQuery {
     /// day | week | month (default day).
     pub granularity: Option<String>,
     pub category: Option<String>,
+    pub device: Option<String>,
+    pub browser: Option<String>,
+    pub detail_kind: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -143,6 +174,90 @@ fn is_active_bucket(bucket_id: &str) -> bool {
     bucket_id == BUCKET_WINDOW || bucket_id == BUCKET_WEB
 }
 
+/// Merged idle intervals `[start_ms, end_ms]` from afk "idle" rows (rows are
+/// already clipped to the queried range by `events_in_range`). Sorted + disjoint.
+pub(crate) fn idle_intervals_from(rows: &[EventRow]) -> Vec<(i64, i64)> {
+    // build_idle_intervals takes pinned-shape (timestamp_ms, duration_ms) pairs.
+    let raw: Vec<(i64, i64)> = rows
+        .iter()
+        .filter(|r| r.bucket_id == BUCKET_AFK && r.data.get("status").and_then(Value::as_str) == Some("idle"))
+        .map(|r| (r.starttime_ms, r.endtime_ms - r.starttime_ms))
+        .collect();
+    build_idle_intervals(&raw)
+}
+
+/// Total length of a merged idle union (= idle ms within the range).
+fn idle_union_ms(idle: &[(i64, i64)]) -> i64 {
+    idle.iter().map(|(s, e)| e - s).sum()
+}
+
+// ---------------------------------------------------------------------------
+// Browser cancel-out (§18 parity, query-time — works for historical data)
+// ---------------------------------------------------------------------------
+
+/// Merged web-event intervals PER DEVICE. The cancel-out source for browser-exe
+/// app rows: a browser's window time overlapping its OWN device's web events is
+/// cancelled at query time so it isn't double-counted as both an app row and
+/// website rows (the agent suppresses these live; this covers data ingested
+/// before that landed). Per-device scoping keeps another device's browsing from
+/// cancelling this device's browser window.
+pub(crate) fn web_intervals_by_device(rows: &[EventRow]) -> HashMap<String, Vec<(i64, i64)>> {
+    let mut raw: HashMap<String, Vec<(i64, i64)>> = HashMap::new();
+    for r in rows {
+        if r.bucket_id == BUCKET_WEB {
+            raw.entry(r.device_id.clone()).or_default().push((r.starttime_ms, r.endtime_ms));
+        }
+    }
+    for intervals in raw.values_mut() {
+        *intervals = merge_intervals(std::mem::take(intervals));
+    }
+    raw
+}
+
+/// Effective (counted) sub-intervals of a row: idle overlaps are always removed;
+/// browser-exe WINDOW rows additionally have their same-device web intervals
+/// removed (cancel-out — see [`web_intervals_by_device`]). Web/afk rows only
+/// lose idle overlap.
+fn effective_intervals(
+    row: &EventRow,
+    idle: &[(i64, i64)],
+    web_by_device: &HashMap<String, Vec<(i64, i64)>>,
+) -> Vec<(i64, i64)> {
+    let mut excl: Vec<(i64, i64)> = idle.to_vec();
+    if row.bucket_id == BUCKET_WINDOW {
+        let app = row.data.get("app").and_then(Value::as_str).unwrap_or("");
+        let exe = row.data.get("exe").and_then(Value::as_str).unwrap_or("");
+        if is_browser_app(app, exe) {
+            if let Some(web) = web_by_device.get(&row.device_id) {
+                excl.extend_from_slice(web);
+            }
+        }
+    }
+    if excl.is_empty() {
+        return clip_to_active(row.starttime_ms, row.endtime_ms, &[]);
+    }
+    let merged = merge_intervals(excl);
+    clip_to_active(row.starttime_ms, row.endtime_ms, &merged)
+}
+
+/// Sum of effective sub-interval lengths (active ms after idle + cancel-out).
+pub(crate) fn effective_ms(row: &EventRow, idle: &[(i64, i64)], web_by_device: &HashMap<String, Vec<(i64, i64)>>) -> i64 {
+    effective_intervals(row, idle, web_by_device)
+        .iter()
+        .map(|(s, e)| e - s)
+        .sum()
+}
+
+/// Row-level browser filter match (data.browser, case-insensitive).
+fn row_matches_browser(row: &EventRow, want: &str) -> bool {
+    row.data.get("browser").and_then(Value::as_str).is_some_and(|v| v.eq_ignore_ascii_case(want))
+}
+
+/// Row-level detail-kind filter match (data.detail_kind, case-insensitive).
+fn row_matches_detail_kind(row: &EventRow, want: &str) -> bool {
+    row.data.get("detail_kind").and_then(Value::as_str).is_some_and(|v| v.eq_ignore_ascii_case(want))
+}
+
 /// Category name for an event (rule engine, query time → retroactive).
 fn category_name(rules: &[CategoryRule], row: &EventRow) -> String {
     categorize(rules, &row.data)
@@ -160,41 +275,80 @@ fn category_color(rules: &[CategoryRule], name: &str) -> String {
         .unwrap_or_else(|| if name == "Uncategorized" { UNCATEGORIZED_COLOR.to_string() } else { crate::categories::hue_color(name) })
 }
 
-/// Row-level aggregation used by filtered paths and category breakdowns.
+/// One top-site row: site brand + optional detail (channel/subreddit/account)
+/// with a per-browser breakdown (`data.browser` from the extension).
+struct SiteRow {
+    name: String,
+    domain: String,
+    detail: String,
+    detail_kind: String,
+    ms: i64,
+    browsers: Vec<(String, i64)>, // sorted desc by ms; empty when no browser reported
+}
+
+/// Row-level aggregation used by all summary paths. Active rows are clipped
+/// against the merged idle union (`idle`) so unattended time never counts, AND
+/// browser-exe app rows are cancelled against same-device web intervals
+/// (`web_by_device`) so browser time isn't double-counted as both an app row
+/// and website rows. `idle_ms` is the union length (never a raw sum).
 struct RowAgg {
     total_ms: i64,
     idle_ms: i64,
     by_app: Vec<(String, i64)>,
-    by_site: Vec<(String, String, i64)>,
+    by_site: Vec<SiteRow>,
+    by_browser: Vec<(String, i64)>,
     by_device: Vec<(String, i64)>,
     by_category: Vec<(String, i64)>,
 }
 
-fn aggregate_rows(rows: &[EventRow], rules: &[CategoryRule]) -> RowAgg {
+fn aggregate_rows(
+    rows: &[EventRow],
+    rules: &[CategoryRule],
+    idle: &[(i64, i64)],
+    web_by_device: &HashMap<String, Vec<(i64, i64)>>,
+) -> RowAgg {
     let mut total = 0i64;
-    let mut idle = 0i64;
     let mut apps: HashMap<String, i64> = HashMap::new();
-    let mut sites: HashMap<(String, String), i64> = HashMap::new();
+    // (site name, domain, detail) → (ms, detail_kind, per-browser ms)
+    let mut sites: HashMap<(String, String, String), (i64, String, HashMap<String, i64>)> = HashMap::new();
+    let mut browsers: HashMap<String, i64> = HashMap::new();
     let mut devices: HashMap<String, i64> = HashMap::new();
     let mut cats: HashMap<String, i64> = HashMap::new();
 
     for row in rows {
-        let dur = row.endtime_ms - row.starttime_ms;
-        if dur <= 0 {
-            continue;
-        }
         match classify(row) {
-            Some(Activity::Idle) => idle += dur,
+            // Idle is accounted once via the merged union below (not per row).
+            Some(Activity::Idle) => {}
             Some(Activity::App(name)) => {
+                let dur = effective_ms(row, idle, web_by_device);
+                if dur <= 0 {
+                    continue;
+                }
                 total += dur;
                 *apps.entry(name).or_insert(0) += dur;
                 *devices.entry(row.device_id.clone()).or_insert(0) += dur;
                 *cats.entry(category_name(rules, row)).or_insert(0) += dur;
             }
             Some(Activity::Browser(name)) => {
+                let dur = effective_ms(row, idle, web_by_device);
+                if dur <= 0 {
+                    continue;
+                }
                 total += dur;
                 let domain = row.data.get("domain").and_then(Value::as_str).unwrap_or("").to_string();
-                *sites.entry((name, domain)).or_insert(0) += dur;
+                let detail = row.data.get("detail").and_then(Value::as_str).unwrap_or("").to_string();
+                let kind = row.data.get("detail_kind").and_then(Value::as_str).unwrap_or("");
+                let entry = sites.entry((name, domain, detail)).or_insert_with(|| (0, String::new(), HashMap::new()));
+                entry.0 += dur;
+                if entry.1.is_empty() && !kind.is_empty() {
+                    entry.1 = kind.to_string();
+                }
+                if let Some(b) = row.data.get("browser").and_then(Value::as_str) {
+                    if !b.is_empty() {
+                        *entry.2.entry(b.to_string()).or_insert(0) += dur;
+                        *browsers.entry(b.to_string()).or_insert(0) += dur;
+                    }
+                }
                 *devices.entry(row.device_id.clone()).or_insert(0) += dur;
                 *cats.entry(category_name(rules, row)).or_insert(0) += dur;
             }
@@ -204,24 +358,33 @@ fn aggregate_rows(rows: &[EventRow], rules: &[CategoryRule]) -> RowAgg {
 
     let mut by_app: Vec<(String, i64)> = apps.into_iter().collect();
     by_app.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
-    let mut by_site: Vec<(String, String, i64)> = sites
+    let mut by_site: Vec<SiteRow> = sites
         .into_iter()
-        .map(|((name, domain), ms)| (name, domain, ms))
+        .map(|((name, domain, detail), (ms, kind, browser_map))| {
+            let mut browsers: Vec<(String, i64)> = browser_map.into_iter().collect();
+            browsers.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+            SiteRow { name, domain, detail, detail_kind: kind, ms, browsers }
+        })
         .collect();
-    by_site.sort_by(|a, b| b.2.cmp(&a.2).then(a.0.cmp(&b.0)));
+    by_site.sort_by(|a, b| b.ms.cmp(&a.ms).then(a.name.cmp(&b.name)).then(a.detail.cmp(&b.detail)));
+    let mut by_browser: Vec<(String, i64)> = browsers.into_iter().collect();
+    by_browser.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
     let mut by_device: Vec<(String, i64)> = devices.into_iter().collect();
     by_device.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
     let mut by_category: Vec<(String, i64)> = cats.into_iter().collect();
     by_category.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
 
-    RowAgg { total_ms: total, idle_ms: idle, by_app, by_site, by_device, by_category }
+    RowAgg { total_ms: total, idle_ms: idle_union_ms(idle), by_app, by_site, by_browser, by_device, by_category }
 }
 
-/// Apply summary filters (category/app/site/q) to rows. AND-combined.
+/// Apply summary filters (category/app/site/browser/detail_kind/q) to rows.
+/// AND-combined.
 fn apply_filters(rows: Vec<EventRow>, rules: &[CategoryRule], q: &SummaryQuery) -> Vec<EventRow> {
     let cat_filter = q.category.as_deref();
     let app_filter = q.app.as_deref();
     let site_filter = q.site.as_deref();
+    let browser_filter = q.browser.as_deref();
+    let kind_filter = q.detail_kind.as_deref();
     let kw = q.q.as_deref().map(|s| s.to_lowercase());
 
     rows.into_iter()
@@ -254,10 +417,22 @@ fn apply_filters(rows: Vec<EventRow>, rules: &[CategoryRule], q: &SummaryQuery) 
                     return false;
                 }
             }
+            if let Some(bf) = browser_filter {
+                if !row_matches_browser(row, bf) {
+                    return false;
+                }
+            }
+            if let Some(kf) = kind_filter {
+                if !row_matches_detail_kind(row, kf) {
+                    return false;
+                }
+            }
             if let Some(k) = &kw {
                 let hay = [
                     row.data.get("app").and_then(Value::as_str).unwrap_or("").to_lowercase(),
                     row.data.get("site").and_then(Value::as_str).unwrap_or("").to_lowercase(),
+                    row.data.get("detail").and_then(Value::as_str).unwrap_or("").to_lowercase(),
+                    row.data.get("browser").and_then(Value::as_str).unwrap_or("").to_lowercase(),
                     row.data.get("title").and_then(Value::as_str).unwrap_or("").to_lowercase(),
                     row.data.get("domain").and_then(Value::as_str).unwrap_or("").to_lowercase(),
                     row.data.get("url").and_then(Value::as_str).unwrap_or("").to_lowercase(),
@@ -283,7 +458,19 @@ struct Segment {
 
 const TIMELINE_CAP: usize = 2000;
 
-fn build_timeline(rows: &[EventRow], rules: &[CategoryRule], bucket_filter: Option<&str>) -> Vec<Segment> {
+/// Timeline segments: active app/web rows are CLIPPED against the idle union
+/// (idle overlaps become gaps) — and browser-exe app rows are additionally
+/// cancelled against same-device web intervals (cancel-out, see
+/// [`effective_intervals`]) — and afk "idle" rows render as muted "idle"
+/// segments, so the band shows exactly what was watched vs. away without
+/// double-counting browser time.
+fn build_timeline(
+    rows: &[EventRow],
+    rules: &[CategoryRule],
+    bucket_filter: Option<&str>,
+    idle: &[(i64, i64)],
+    web_by_device: &HashMap<String, Vec<(i64, i64)>>,
+) -> Vec<Segment> {
     let mut raw: Vec<(i64, i64, String, String, String)> = Vec::new(); // start,end,kind,name,color
     for row in rows {
         if let Some(b) = bucket_filter {
@@ -291,22 +478,30 @@ fn build_timeline(rows: &[EventRow], rules: &[CategoryRule], bucket_filter: Opti
                 continue;
             }
         }
-        let (kind, name) = match classify(row) {
+        let activity = classify(row);
+        let (kind, name) = match activity {
             Some(Activity::Idle) => ("idle", "Idle".to_string()),
             Some(Activity::App(n)) => ("app", n),
             Some(Activity::Browser(n)) => ("browser", n),
-            None => continue,
+            None => continue, // afk not-idle: skipped (v1 semantics)
         };
         let color = if kind == "idle" {
             IDLE_COLOR.to_string()
         } else {
-            let cat = categorize(rules, &row.data);
-            match cat {
+            match categorize(rules, &row.data) {
                 Some(r) => r.color.clone(),
                 None => crate::categories::hue_color(&name),
             }
         };
-        raw.push((row.starttime_ms, row.endtime_ms, kind.to_string(), name, color));
+        if kind == "idle" {
+            raw.push((row.starttime_ms, row.endtime_ms, kind.to_string(), name, color));
+        } else {
+            // Active rows: idle overlaps become gaps; browser-exe rows also lose
+            // their same-device web overlap (cancel-out).
+            for (s, e) in effective_intervals(row, idle, web_by_device) {
+                raw.push((s, e, kind.to_string(), name.clone(), color.clone()));
+            }
+        }
     }
 
     // Sort by start; merge adjacent intervals with the same (kind, name).
@@ -341,48 +536,67 @@ fn date_str_from_day_index(idx: i64) -> String {
 // GET /api/v2/current — live latest merged event (§5.5)
 // ---------------------------------------------------------------------------
 
+/// Elapsed for the latest row (§16.2 emission model — mirrors the agent's read
+/// side): an agent-bucket row (window/afk) still reading duration 0 is an OPEN
+/// segment — the activity continues until `now`, so elapsed = now - starttime.
+/// Closed rows pass through with their recorded duration; extension-fed web
+/// rows carry real durations from their own heartbeats and are untouched.
+fn current_elapsed(row: &EventRow, now_ms: i64) -> i64 {
+    let dur = row.endtime_ms - row.starttime_ms;
+    if dur == 0 && (row.bucket_id == BUCKET_WINDOW || row.bucket_id == BUCKET_AFK) {
+        return (now_ms - row.starttime_ms).max(0);
+    }
+    dur
+}
+
 pub async fn current(
     State(state): State<AppState>,
     Extension(principal): Extension<crate::auth::Principal>,
     Query(q): Query<RangeQuery>,
 ) -> Result<Json<Value>, AppError> {
     let rows = state.db.recent_events(principal.user_id, q.device.as_deref(), 50)?;
+    let now = timeutil::now_ms();
 
-    // Latest active (window/web) event and latest idle afk event.
+    // Latest active (window/web) event and the LATEST afk event (any status —
+    // a newer "not-idle" means the user is back, even if an older idle row exists).
     let mut active: Option<&EventRow> = None;
-    let mut idle: Option<&EventRow> = None;
+    let mut afk_latest: Option<&EventRow> = None;
     for row in &rows {
         if active.is_none() && is_active_bucket(&row.bucket_id) {
             active = Some(row);
         }
-        if idle.is_none() && row.bucket_id == BUCKET_AFK && row.data.get("status").and_then(Value::as_str) == Some("idle") {
-            idle = Some(row);
+        if afk_latest.is_none() && row.bucket_id == BUCKET_AFK {
+            afk_latest = Some(row);
         }
-        if active.is_some() && idle.is_some() {
+        if active.is_some() && afk_latest.is_some() {
             break;
         }
     }
 
-    // Idle wins when the most recent idle started at/after the last activity.
-    let idle_wins = match (active, idle) {
-        (_, Some(i)) => match active {
-            Some(a) => i.starttime_ms >= a.starttime_ms,
+    // Idle wins when the latest afk event is "idle" AND its interval overlaps
+    // the latest activity (or there is no activity) — an app segment overlapping
+    // idle is reported as idle, not active.
+    let idle_wins = match (active, afk_latest) {
+        (_, Some(a)) if a.data.get("status").and_then(Value::as_str) == Some("idle") => match active {
+            Some(act) => a.starttime_ms <= act.endtime_ms && a.endtime_ms >= act.starttime_ms,
             None => true,
         },
         _ => false,
     };
 
     if idle_wins {
-        let i = idle.unwrap();
+        let i = afk_latest.unwrap();
         return Ok(Json(json!({
             "type": "idle", "app": null, "title": null, "url": null, "domain": null, "site": null,
-            "since_ms": i.starttime_ms, "duration_ms": i.endtime_ms - i.starttime_ms, "device": i.device_id,
+            "detail": null, "detail_kind": null, "browser": null,
+            "since_ms": i.starttime_ms, "duration_ms": current_elapsed(i, now), "device": i.device_id,
         })));
     }
 
     match active {
         None => Ok(Json(json!({
             "type": null, "app": null, "title": null, "url": null, "domain": null, "site": null,
+            "detail": null, "detail_kind": null, "browser": null,
             "since_ms": null, "duration_ms": 0, "device": q.device.clone(),
         }))),
         Some(a) => {
@@ -394,8 +608,14 @@ pub async fn current(
                 "url": a.data.get("url").and_then(Value::as_str),
                 "domain": a.data.get("domain").and_then(Value::as_str),
                 "site": a.data.get("site").and_then(Value::as_str),
+                // Website detail (channel/subreddit/account) + browser dimension.
+                "detail": a.data.get("detail").and_then(Value::as_str),
+                "detail_kind": a.data.get("detail_kind").and_then(Value::as_str),
+                "browser": a.data.get("browser").and_then(Value::as_str),
                 "since_ms": a.starttime_ms,
-                "duration_ms": a.endtime_ms - a.starttime_ms,
+                // OPEN segments report continuous elapsed (now - since); closed
+                // rows report their recorded duration.
+                "duration_ms": current_elapsed(a, now),
                 "device": a.device_id,
             })))
         }
@@ -412,51 +632,42 @@ pub async fn summary(
     Query(q): Query<SummaryQuery>,
 ) -> Result<Json<Value>, AppError> {
     let settings = state.db.get_settings(principal.user_id)?;
-    let (start, end) = crate::api::resolve_range(q.start_ms, q.end_ms, settings.day_start_hour)?;
     let device = q.device.as_deref();
+    // Day bounds follow the selected device's clock (merged → user setting /
+    // single-device fallback / server-local).
+    let offset = state.db.resolve_offset_ms(principal.user_id, device, &settings);
+    let (start, end) = crate::api::resolve_range(q.start_ms, q.end_ms, settings.day_start_hour, offset)?;
     let rules = load_rules(&state.db, principal.user_id)?;
 
-    let filtered_path = q.category.is_some() || q.app.is_some() || q.site.is_some() || q.q.is_some();
-
-    if filtered_path {
-        // Rule-engine/keyword filters can't run in SQLite → aggregate rows.
-        let rows = state.db.events_in_range(principal.user_id, start, end, device)?;
-        let rows = apply_filters(rows, &rules, &q);
-        let agg = aggregate_rows(&rows, &rules);
-
-        let devices = state.db.list_devices(principal.user_id)?;
-        let host: HashMap<String, String> = devices
-            .into_iter()
-            .map(|d| (d.id.clone(), d.hostname.unwrap_or(d.id)))
-            .collect();
-        let devices_json: Vec<Value> = agg
-            .by_device
-            .iter()
-            .map(|(id, ms)| json!({ "id": id, "hostname": host.get(id).cloned().unwrap_or_else(|| id.clone()), "ms": ms }))
-            .collect();
-
-        let timeline = build_timeline(&rows, &rules, None);
-        return Ok(Json(summary_json(start, end, &agg.by_app, &agg.by_site, &agg.by_category, &agg.total_ms, &agg.idle_ms, &devices_json, &timeline, &rules)));
-    }
-
-    // Fast path: SQL-side GROUP BY aggregations + rows for timeline/categories.
-    let total = state.db.sum_active(principal.user_id, start, end, device)?;
-    let idle = state.db.sum_idle(principal.user_id, start, end, device)?;
-    let by_app = state.db.group_by_app(principal.user_id, start, end, device)?;
-    let by_site = state.db.group_by_site(principal.user_id, start, end, device)?;
-    let by_device = state.db.group_by_device(principal.user_id, start, end)?;
-
-    // Timeline + category breakdown need row-level data (rule engine).
+    // One row-level pass backs every path: idle clipping is interval math that
+    // SQL GROUP BY can't express, and the rule engine needs rows anyway. The
+    // cancel-out source (web intervals per device) is computed from the UNFILTERED
+    // rows so filtering never changes what gets cancelled.
     let rows = state.db.events_in_range(principal.user_id, start, end, device)?;
-    let agg = aggregate_rows(&rows, &rules);
-    let timeline = build_timeline(&rows, &rules, None);
+    let idle = idle_intervals_from(&rows);
+    let web_by_device = web_intervals_by_device(&rows);
 
-    let devices_json: Vec<Value> = by_device
+    let filtered_path =
+        q.category.is_some() || q.app.is_some() || q.site.is_some() || q.q.is_some() || q.browser.is_some() || q.detail_kind.is_some();
+    let rows = if filtered_path { apply_filters(rows, &rules, &q) } else { rows };
+    let agg = aggregate_rows(&rows, &rules, &idle, &web_by_device);
+
+    let devices = state.db.list_devices(principal.user_id)?;
+    let host: HashMap<String, String> = devices
+        .into_iter()
+        .map(|d| (d.id.clone(), d.hostname.unwrap_or(d.id)))
+        .collect();
+    let devices_json: Vec<Value> = agg
+        .by_device
         .iter()
-        .map(|(id, hostname, ms)| json!({ "id": id, "hostname": hostname, "ms": ms }))
+        .map(|(id, ms)| json!({ "id": id, "hostname": host.get(id).cloned().unwrap_or_else(|| id.clone()), "ms": ms }))
         .collect();
 
-    Ok(Json(summary_json(start, end, &by_app, &by_site, &agg.by_category, &total, &idle, &devices_json, &timeline, &rules)))
+    let timeline = build_timeline(&rows, &rules, None, &idle, &web_by_device);
+    Ok(Json(summary_json(
+        start, end, &agg.by_app, &agg.by_site, &agg.by_browser, &agg.by_category,
+        &agg.total_ms, &agg.idle_ms, &devices_json, &timeline, &rules,
+    )))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -464,7 +675,8 @@ fn summary_json(
     start: i64,
     end: i64,
     by_app: &[(String, i64)],
-    by_site: &[(String, String, i64)],
+    by_site: &[SiteRow],
+    by_browser: &[(String, i64)],
     by_category: &[(String, i64)],
     total_ms: &i64,
     idle_ms: &i64,
@@ -478,7 +690,17 @@ fn summary_json(
         "total_ms": total_ms,
         "idle_ms": idle_ms,
         "by_app": by_app.iter().map(|(name, ms)| json!({ "name": name, "ms": ms })).collect::<Vec<_>>(),
-        "by_site": by_site.iter().map(|(name, domain, ms)| json!({ "name": name, "domain": domain, "ms": ms })).collect::<Vec<_>>(),
+        // Sites carry the optional detail (channel/subreddit/account) + per-browser split.
+        "by_site": by_site.iter().map(|s| json!({
+            "name": s.name,
+            "domain": s.domain,
+            "detail": if s.detail.is_empty() { Value::Null } else { Value::String(s.detail.clone()) },
+            "detail_kind": if s.detail_kind.is_empty() { Value::Null } else { Value::String(s.detail_kind.clone()) },
+            "ms": s.ms,
+            "browsers": s.browsers.iter().map(|(b, ms)| json!({ "browser": b, "ms": ms })).collect::<Vec<_>>(),
+        })).collect::<Vec<_>>(),
+        // Per-browser totals (data.browser shipped by the extension on web events).
+        "by_browser": by_browser.iter().map(|(b, ms)| json!({ "browser": b, "ms": ms })).collect::<Vec<_>>(),
         "by_category": by_category
             .iter()
             .map(|(name, ms)| json!({ "name": name, "color": category_color(rules, name), "ms": ms }))
@@ -498,15 +720,25 @@ pub async fn timeline(
     Query(q): Query<TimelineQuery>,
 ) -> Result<Json<Value>, AppError> {
     let settings = state.db.get_settings(principal.user_id)?;
-    let (start, end) = crate::api::resolve_range(q.start_ms, q.end_ms, settings.day_start_hour)?;
+    let offset = state.db.resolve_offset_ms(principal.user_id, q.device.as_deref(), &settings);
+    let (start, end) = crate::api::resolve_range(q.start_ms, q.end_ms, settings.day_start_hour, offset)?;
     let rules = load_rules(&state.db, principal.user_id)?;
     let mut rows = state.db.events_in_range(principal.user_id, start, end, q.device.as_deref())?;
+    let idle = idle_intervals_from(&rows);
+    // Cancel-out source from UNFILTERED rows (filters never change cancellations).
+    let web_by_device = web_intervals_by_device(&rows);
 
     if let Some(cf) = q.category.as_deref() {
         rows.retain(|r| is_active_bucket(&r.bucket_id) && category_name(&rules, r).eq_ignore_ascii_case(cf));
     }
+    if let Some(bf) = q.browser.as_deref() {
+        rows.retain(|r| row_matches_browser(r, bf));
+    }
+    if let Some(kf) = q.detail_kind.as_deref() {
+        rows.retain(|r| row_matches_detail_kind(r, kf));
+    }
 
-    let segments = build_timeline(&rows, &rules, q.bucket.as_deref());
+    let segments = build_timeline(&rows, &rules, q.bucket.as_deref(), &idle, &web_by_device);
     Ok(Json(json!({ "start_ms": start, "end_ms": end, "intervals": segments.iter().map(segment_json).collect::<Vec<_>>() })))
 }
 
@@ -520,26 +752,45 @@ pub async fn daily(
     Query(q): Query<CategoryRangeQuery>,
 ) -> Result<Json<Value>, AppError> {
     let settings = state.db.get_settings(principal.user_id)?;
-    let (start, end) = crate::api::resolve_range(q.start_ms, q.end_ms, settings.day_start_hour)?;
-    let offset = timeutil::local_offset_ms();
+    // Day-bucketing follows the selected device's clock when filtered; merged
+    // views use the user setting / single-device fallback / server-local.
+    let offset = state.db.resolve_offset_ms(principal.user_id, q.device.as_deref(), &settings);
+    let (start, end) = crate::api::resolve_range(q.start_ms, q.end_ms, settings.day_start_hour, offset)?;
     let h = settings.day_start_hour;
     let rules = load_rules(&state.db, principal.user_id)?;
-    let rows = state.db.events_in_range(principal.user_id, start, end, None)?;
+    let mut rows = state.db.events_in_range(principal.user_id, start, end, q.device.as_deref())?;
+    let idle = idle_intervals_from(&rows);
+    let web_by_device = web_intervals_by_device(&rows);
+    if let Some(bf) = q.browser.as_deref() {
+        rows.retain(|r| row_matches_browser(r, bf));
+    }
+    if let Some(kf) = q.detail_kind.as_deref() {
+        rows.retain(|r| row_matches_detail_kind(r, kf));
+    }
 
-    // shifted day_idx → (total, category ms) — buckets respect day_start_hour.
+    // shifted day_idx → (active total, category ms). Active rows are clipped
+    // against idle (+ cancel-out for browser-exe rows) and split at day
+    // boundaries so midnight-spanning activity lands on both days. Buckets
+    // respect day_start_hour.
     let mut per_day: BTreeMap<i64, (i64, BTreeMap<String, i64>)> = BTreeMap::new();
     for row in &rows {
         if !is_active_bucket(&row.bucket_id) {
             continue;
         }
-        let dur = row.endtime_ms - row.starttime_ms;
-        if dur <= 0 {
-            continue;
+        let cat = category_name(&rules, row);
+        for (s, e) in effective_intervals(row, &idle, &web_by_device) {
+            let mut cursor = s;
+            while cursor < e {
+                let idx = timeutil::shifted_day_index(cursor, offset, h);
+                let day_end = timeutil::shifted_day_start(idx + 1, offset, h);
+                let piece_end = e.min(day_end);
+                let dur = piece_end - cursor;
+                let entry = per_day.entry(idx).or_insert((0, BTreeMap::new()));
+                entry.0 += dur;
+                *entry.1.entry(cat.clone()).or_insert(0) += dur;
+                cursor = piece_end;
+            }
         }
-        let idx = timeutil::shifted_day_index(row.starttime_ms, offset, h);
-        let entry = per_day.entry(idx).or_insert((0, BTreeMap::new()));
-        entry.0 += dur;
-        *entry.1.entry(category_name(&rules, row)).or_insert(0) += dur;
     }
 
     let end_idx = timeutil::shifted_day_index(end, offset, h);
@@ -576,15 +827,38 @@ pub async fn heatmap(
     Query(q): Query<RangeQuery>,
 ) -> Result<Json<Value>, AppError> {
     let settings = state.db.get_settings(principal.user_id)?;
-    let (start, end) = crate::api::resolve_range(q.start_ms, q.end_ms, settings.day_start_hour)?;
-    let offset = timeutil::local_offset_ms();
+    let offset = state.db.resolve_offset_ms(principal.user_id, q.device.as_deref(), &settings);
+    let (start, end) = crate::api::resolve_range(q.start_ms, q.end_ms, settings.day_start_hour, offset)?;
     let h = settings.day_start_hour;
 
-    // SQL-side GROUP BY on day buckets. Passing `offset - h*HOUR` makes the
-    // SQL day index match `shifted_day_index` (day boundaries at h:00 local).
-    let shifted_offset = offset - i64::from(h) * timeutil::HOUR_MS;
-    let by_day = state.db.group_by_day_totals(principal.user_id, start, end, shifted_offset)?;
-    let map: HashMap<i64, i64> = by_day.into_iter().collect();
+    // Row-level ACTIVE totals per day: idle overlaps are clipped out (and
+    // browser-exe rows cancelled against same-device web events), pieces are
+    // split at shifted-day boundaries (same partition as `shifted_day_index`).
+    let mut rows = state.db.events_in_range(principal.user_id, start, end, q.device.as_deref())?;
+    let idle = idle_intervals_from(&rows);
+    let web_by_device = web_intervals_by_device(&rows);
+    if let Some(bf) = q.browser.as_deref() {
+        rows.retain(|r| row_matches_browser(r, bf));
+    }
+    if let Some(kf) = q.detail_kind.as_deref() {
+        rows.retain(|r| row_matches_detail_kind(r, kf));
+    }
+    let mut map: HashMap<i64, i64> = HashMap::new();
+    for row in &rows {
+        if !is_active_bucket(&row.bucket_id) {
+            continue;
+        }
+        for (s, e) in effective_intervals(row, &idle, &web_by_device) {
+            let mut cursor = s;
+            while cursor < e {
+                let idx = timeutil::shifted_day_index(cursor, offset, h);
+                let day_end = timeutil::shifted_day_start(idx + 1, offset, h);
+                let piece_end = e.min(day_end);
+                *map.entry(idx).or_insert(0) += piece_end - cursor;
+                cursor = piece_end;
+            }
+        }
+    }
     let max_ms = map.values().copied().max().unwrap_or(0);
 
     let end_idx = timeutil::shifted_day_index(end, offset, h);
@@ -613,9 +887,18 @@ pub async fn sunburst(
     Query(q): Query<RangeQuery>,
 ) -> Result<Json<Value>, AppError> {
     let settings = state.db.get_settings(principal.user_id)?;
-    let (start, end) = crate::api::resolve_range(q.start_ms, q.end_ms, settings.day_start_hour)?;
+    let offset = state.db.resolve_offset_ms(principal.user_id, q.device.as_deref(), &settings);
+    let (start, end) = crate::api::resolve_range(q.start_ms, q.end_ms, settings.day_start_hour, offset)?;
     let rules = load_rules(&state.db, principal.user_id)?;
-    let rows = state.db.events_in_range(principal.user_id, start, end, None)?;
+    let mut rows = state.db.events_in_range(principal.user_id, start, end, q.device.as_deref())?;
+    let idle = idle_intervals_from(&rows);
+    let web_by_device = web_intervals_by_device(&rows);
+    if let Some(bf) = q.browser.as_deref() {
+        rows.retain(|r| row_matches_browser(r, bf));
+    }
+    if let Some(kf) = q.detail_kind.as_deref() {
+        rows.retain(|r| row_matches_detail_kind(r, kf));
+    }
 
     struct CatAgg {
         ms: i64,
@@ -628,7 +911,9 @@ pub async fn sunburst(
         if !is_active_bucket(&row.bucket_id) {
             continue;
         }
-        let dur = row.endtime_ms - row.starttime_ms;
+        // ACTIVE ms only — idle overlap excluded; browser-exe rows also cancelled
+        // against same-device web intervals (cancel-out).
+        let dur = effective_ms(row, &idle, &web_by_device);
         if dur <= 0 {
             continue;
         }
@@ -676,10 +961,18 @@ pub async fn trends(
         return Err(AppError::bad_request("granularity must be day, week or month"));
     }
     let settings = state.db.get_settings(principal.user_id)?;
-    let (start, end) = crate::api::resolve_range(q.start_ms, q.end_ms, settings.day_start_hour)?;
-    let offset = timeutil::local_offset_ms();
+    let offset = state.db.resolve_offset_ms(principal.user_id, q.device.as_deref(), &settings);
+    let (start, end) = crate::api::resolve_range(q.start_ms, q.end_ms, settings.day_start_hour, offset)?;
     let rules = load_rules(&state.db, principal.user_id)?;
-    let rows = state.db.events_in_range(principal.user_id, start, end, None)?;
+    let mut rows = state.db.events_in_range(principal.user_id, start, end, q.device.as_deref())?;
+    let idle = idle_intervals_from(&rows);
+    let web_by_device = web_intervals_by_device(&rows);
+    if let Some(bf) = q.browser.as_deref() {
+        rows.retain(|r| row_matches_browser(r, bf));
+    }
+    if let Some(kf) = q.detail_kind.as_deref() {
+        rows.retain(|r| row_matches_detail_kind(r, kf));
+    }
 
     let period_of = |ms: i64| -> i64 {
         match gran {
@@ -688,20 +981,40 @@ pub async fn trends(
             _ => timeutil::day_start_ms(ms, offset, settings.day_start_hour),
         }
     };
+    // Start of the period AFTER `ps` (ps is already a period boundary).
+    let next_period = |ps: i64| -> i64 {
+        match gran {
+            "week" => ps + 7 * timeutil::DAY_MS,
+            "month" => {
+                let (y, m, _) = timeutil::civil_from_days(timeutil::local_day_index(ps, offset));
+                let (ny, nm) = if m == 12 { (y + 1, 1) } else { (y, m + 1) };
+                timeutil::days_from_civil(ny, nm, 1) * timeutil::DAY_MS - offset
+            }
+            _ => ps + timeutil::DAY_MS,
+        }
+    };
 
+    // ACTIVE ms per period: idle overlaps clipped out (+ cancel-out for
+    // browser-exe rows), pieces split at period boundaries so boundary-spanning
+    // activity lands on both periods.
     let mut per_period: BTreeMap<i64, (i64, BTreeMap<String, i64>)> = BTreeMap::new();
     for row in &rows {
         if !is_active_bucket(&row.bucket_id) {
             continue;
         }
-        let dur = row.endtime_ms - row.starttime_ms;
-        if dur <= 0 {
-            continue;
+        let cat = category_name(&rules, row);
+        for (s, e) in effective_intervals(row, &idle, &web_by_device) {
+            let mut cursor = s;
+            while cursor < e {
+                let ps = period_of(cursor);
+                let piece_end = e.min(next_period(ps));
+                let dur = piece_end - cursor;
+                let entry = per_period.entry(ps).or_insert((0, BTreeMap::new()));
+                entry.0 += dur;
+                *entry.1.entry(cat.clone()).or_insert(0) += dur;
+                cursor = piece_end;
+            }
         }
-        let ps = period_of(row.starttime_ms);
-        let entry = per_period.entry(ps).or_insert((0, BTreeMap::new()));
-        entry.0 += dur;
-        *entry.1.entry(category_name(&rules, row)).or_insert(0) += dur;
     }
 
     // Walk every period in the range (include empty ones for chart continuity).
@@ -743,7 +1056,18 @@ pub async fn devices(
     let rows = state.db.list_devices(principal.user_id)?;
     let out: Vec<Value> = rows
         .iter()
-        .map(|d| json!({ "id": d.id, "hostname": d.hostname, "os": d.os, "last_seen_ms": d.last_seen_ms }))
+        .map(|d| {
+            json!({
+                "id": d.id,
+                "hostname": d.hostname,
+                "os": d.os,
+                "last_seen_ms": d.last_seen_ms,
+                "enabled": d.enabled,
+                // Device's local clock (shipped on ingest) — None until reported.
+                "tz_offset_min": d.tz_offset_min,
+                "tz_name": d.tz_name,
+            })
+        })
         .collect();
     Ok(Json(json!({ "devices": out })))
 }
@@ -762,8 +1086,9 @@ pub async fn export(
         return Err(AppError::bad_request("format must be json or csv"));
     }
     let settings = state.db.get_settings(principal.user_id)?;
-    let (start, end) = crate::api::resolve_range(q.start_ms, q.end_ms, settings.day_start_hour)?;
-    let offset = timeutil::local_offset_ms();
+    // Row dates follow the selected device's clock when filtered.
+    let offset = state.db.resolve_offset_ms(principal.user_id, q.device.as_deref(), &settings);
+    let (start, end) = crate::api::resolve_range(q.start_ms, q.end_ms, settings.day_start_hour, offset)?;
     let rules = load_rules(&state.db, principal.user_id)?;
 
     let mut rows = state.db.events_in_range(principal.user_id, start, end, q.device.as_deref())?;
@@ -864,7 +1189,10 @@ pub async fn insights_weekly(
     Extension(principal): Extension<crate::auth::Principal>,
     Query(q): Query<WeeklyQuery>,
 ) -> Result<Json<Value>, AppError> {
-    let offset = timeutil::local_offset_ms();
+    let settings = state.db.get_settings(principal.user_id)?;
+    // Week boundaries follow the merged-view offset (user setting / single-device
+    // fallback / server-local).
+    let offset = state.db.resolve_offset_ms(principal.user_id, None, &settings);
     let now = timeutil::now_ms();
     let ws = match q.week_start_ms {
         Some(t) => timeutil::week_start_ms(t, offset),
@@ -876,10 +1204,17 @@ pub async fn insights_weekly(
     let rows = state.db.events_in_range(principal.user_id, ws, we, None)?;
     let prev_rows = state.db.events_in_range(principal.user_id, ws - 7 * timeutil::DAY_MS, ws, None)?;
 
-    let agg = aggregate_rows(&rows, &rules);
-    let prev_agg = aggregate_rows(&prev_rows, &rules);
+    // ACTIVE-clipped totals for this week and the previous one (idle clipping +
+    // browser-exe cancel-out against same-device web intervals).
+    let idle = idle_intervals_from(&rows);
+    let prev_idle = idle_intervals_from(&prev_rows);
+    let web_by_device = web_intervals_by_device(&rows);
+    let prev_web_by_device = web_intervals_by_device(&prev_rows);
+    let agg = aggregate_rows(&rows, &rules, &idle, &web_by_device);
+    let prev_agg = aggregate_rows(&prev_rows, &rules, &prev_idle, &prev_web_by_device);
 
-    // Days tracked + best focus hours (local hour-of-day over active ms).
+    // Days tracked + best focus hours (local hour-of-day over ACTIVE ms:
+    // idle overlaps clipped out per piece, browser-exe rows cancelled).
     let mut days: std::collections::HashSet<i64> = std::collections::HashSet::new();
     let mut hour_ms = [0i64; 24];
     let mut distraction_ms = 0i64;
@@ -887,14 +1222,13 @@ pub async fn insights_weekly(
         if !is_active_bucket(&row.bucket_id) {
             continue;
         }
-        let dur = row.endtime_ms - row.starttime_ms;
-        if dur <= 0 {
-            continue;
-        }
-        days.insert(timeutil::local_day_index(row.starttime_ms, offset));
-        hour_ms[timeutil::local_hour(row.starttime_ms, offset).clamp(0, 23) as usize] += dur;
-        if let Some(rule) = categorize(&rules, &row.data) {
-            if rule.productivity.as_deref() == Some("distracting") {
+        let distracting = categorize(&rules, &row.data)
+            .is_some_and(|rule| rule.productivity.as_deref() == Some("distracting"));
+        for (s, e) in effective_intervals(row, &idle, &web_by_device) {
+            let dur = e - s;
+            days.insert(timeutil::local_day_index(s, offset));
+            hour_ms[timeutil::local_hour(s, offset).clamp(0, 23) as usize] += dur;
+            if distracting {
                 distraction_ms += dur;
             }
         }
@@ -914,7 +1248,13 @@ pub async fn insights_weekly(
         .by_site
         .iter()
         .take(5)
-        .map(|(n, d, ms)| json!({ "name": n, "domain": d, "ms": ms }))
+        .map(|s| json!({
+            "name": s.name,
+            "domain": s.domain,
+            "detail": if s.detail.is_empty() { Value::Null } else { Value::String(s.detail.clone()) },
+            "detail_kind": if s.detail_kind.is_empty() { Value::Null } else { Value::String(s.detail_kind.clone()) },
+            "ms": s.ms,
+        }))
         .collect();
     let top_categories: Vec<Value> = agg
         .by_category
@@ -960,8 +1300,69 @@ pub async fn info(
         "port": state.port,
         "retention_days": settings.retention_days,
         "paused": settings.is_paused_at(timeutil::now_ms()),
+        // Server-local UTC offset (minutes) — lets the UI mirror the day-boundary
+        // fallback exactly when a device never reported its clock.
+        "server_tz_offset_min": timeutil::local_offset_ms() / 60_000,
         "buckets": buckets.into_iter().map(|(id, t)| json!({ "id": id, "type": t })).collect::<Vec<_>>(),
-        "devices": devices.iter().map(|d| json!({ "id": d.id, "hostname": d.hostname, "os": d.os, "last_seen_ms": d.last_seen_ms })).collect::<Vec<_>>(),
+        "devices": devices.iter().map(|d| json!({ "id": d.id, "hostname": d.hostname, "os": d.os, "last_seen_ms": d.last_seen_ms, "enabled": d.enabled, "tz_offset_min": d.tz_offset_min, "tz_name": d.tz_name })).collect::<Vec<_>>(),
     })))
+}
+
+// ---------------------------------------------------------------------------
+// Tests: /current open-segment elapsed derivation (§16.2 parity with agent)
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn row(bucket: &str, start: i64, dur: i64) -> EventRow {
+        EventRow {
+            id: 1,
+            bucket_id: bucket.to_string(),
+            device_id: "dev".to_string(),
+            starttime_ms: start,
+            endtime_ms: start + dur,
+            data: json!({}),
+        }
+    }
+
+    #[test]
+    fn open_window_segment_reports_continuous_elapsed() {
+        // Duration-0 window row = OPEN segment → elapsed = now - since.
+        let r = row(BUCKET_WINDOW, 1_000, 0);
+        assert_eq!(current_elapsed(&r, 5_000), 4_000);
+    }
+
+    #[test]
+    fn open_afk_segment_reports_continuous_elapsed() {
+        let r = row(BUCKET_AFK, 1_000, 0);
+        assert_eq!(current_elapsed(&r, 5_000), 4_000);
+    }
+
+    #[test]
+    fn closed_rows_pass_through_untouched() {
+        let w = row(BUCKET_WINDOW, 1_000, 3_000);
+        assert_eq!(current_elapsed(&w, 9_000), 3_000); // recorded extent, not now-start
+        let a = row(BUCKET_AFK, 1_000, 2_000);
+        assert_eq!(current_elapsed(&a, 9_000), 2_000);
+    }
+
+    #[test]
+    fn web_rows_keep_their_real_durations() {
+        // Extension-fed web rows are not agent buckets — even a 0-duration row
+        // passes through (web heartbeats carry real extents).
+        let w = row(BUCKET_WEB, 1_000, 500);
+        assert_eq!(current_elapsed(&w, 9_000), 500);
+        let z = row(BUCKET_WEB, 1_000, 0);
+        assert_eq!(current_elapsed(&z, 9_000), 0);
+    }
+
+    #[test]
+    fn elapsed_never_goes_negative() {
+        // Clock skew guard (since_ms slightly ahead of now).
+        let r = row(BUCKET_WINDOW, 9_000, 0);
+        assert_eq!(current_elapsed(&r, 5_000), 0);
+    }
 }
 

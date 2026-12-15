@@ -1,7 +1,8 @@
 //! End-to-end API tests (plan §5 contract) driving the real router in-process.
 //! Covers: auth + rate limiting, admin user management + privacy rule, API keys,
 //! ingest with heartbeat merge + pause honoring, per-user scoping isolation,
-//! category rules at query time, analytics shapes, export, goals/settings/tags.
+//! category rules at query time (+ default presets), per-device enable/disable
+//! gating, analytics shapes, export, goals/settings/tags.
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, Ordering as AtomicOrdering};
@@ -299,11 +300,14 @@ async fn full_contract_flow() {
     // ---- summary (user-scoped) --------------------------------------------
     let r = call(&mut app, Method::GET, &summary_uri, Some(&alice_token), None).await;
     assert_eq!(r.status, StatusCode::OK);
-    // merged window 45s + web 20s + dev-beta 5s.
-    assert_eq!(r.body["total_ms"].as_i64().unwrap(), 45_000 + 20_000 + 5_000);
+    // Merged Chrome window 45 s — but its 15 s overlap with this device's GitHub
+    // web row [now-30s, now-10s] is CANCELLED out (browser-exe double-count
+    // guard) → 30 s; + web 20 s + dev-beta Firefox 5 s (no web rows on that
+    // device → no cancellation) = 55 s.
+    assert_eq!(r.body["total_ms"].as_i64().unwrap(), 30_000 + 20_000 + 5_000);
     let by_app = r.body["by_app"].as_array().unwrap();
     assert_eq!(by_app[0]["name"], json!("Chrome"));
-    assert_eq!(by_app[0]["ms"], json!(45_000));
+    assert_eq!(by_app[0]["ms"], json!(30_000), "Chrome row cancelled against its own device's web overlap");
     let by_site = r.body["by_site"].as_array().unwrap();
     assert_eq!(by_site[0]["name"], json!("GitHub")); // enriched from url at ingest
     assert_eq!(by_site[0]["domain"], json!("github.com"));
@@ -314,7 +318,7 @@ async fn full_contract_flow() {
     // Same data via API key on /summary (the AI-agent path).
     let r = call_xapikey(&mut app, Method::GET, &summary_uri, &api_key, None).await;
     assert_eq!(r.status, StatusCode::OK);
-    assert_eq!(r.body["total_ms"], json!(45_000 + 20_000 + 5_000));
+    assert_eq!(r.body["total_ms"], json!(30_000 + 20_000 + 5_000));
 
     // ---- per-user scoping isolation ---------------------------------------
     let r = call(
@@ -454,7 +458,9 @@ async fn full_contract_flow() {
     assert_eq!(r.status, StatusCode::OK);
     let progress = r.body["progress"].as_array().unwrap();
     assert_eq!(progress.len(), 1);
-    assert_eq!(progress[0]["current_ms"].as_i64().unwrap(), 45_000); // Chrome window time
+    // Goals use the same active math as the summary: Chrome's 15 s browser-exe
+    // overlap with the web row is cancelled → 30 s, not the raw 45 s.
+    assert_eq!(progress[0]["current_ms"].as_i64().unwrap(), 30_000); // Chrome window time (cancel-out applied)
     assert_eq!(progress[0]["hit"], json!(true));
 
     let r = call(
@@ -591,6 +597,112 @@ async fn full_contract_flow() {
     assert_eq!(r.status, StatusCode::BAD_REQUEST);
 }
 
+/// Idle-aware ACTIVE accounting: a window event overlapping an afk "idle"
+/// interval must be reduced by the idle overlap in summary/timeline/analytics,
+/// while raw events stay untouched (query-time clipping only).
+#[tokio::test]
+async fn idle_intervals_clip_active_time() {
+    let (mut app, _path) = test_app_seeded("idleclip", "admin", "admin-pass-1").await;
+
+    // Login → token.
+    let r = call(
+        &mut app,
+        Method::POST,
+        "/api/v2/auth/login",
+        None,
+        Some(json!({ "username": "admin", "password": "admin-pass-1" })),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK);
+    let token = r.body["token"].as_str().unwrap().to_string();
+
+    let now = timeutil::now_ms();
+    let range_end = now + 60_000;
+
+    // Window [now-60s, now] Chrome (60 s) + idle [now-40s, now-20s] (20 s) inside it.
+    let r = call(
+        &mut app,
+        Method::POST,
+        "/api/v2/ingest",
+        Some(&token),
+        Some(json!({
+            "device": { "id": "dev-idle", "hostname": "idle-pc", "os": "windows" },
+            "events": [
+                {
+                    "bucket": "aw-watcher-window",
+                    "timestamp_ms": now - 60_000,
+                    "duration_ms": 60_000,
+                    "data": { "app": "Chrome", "title": "docs" },
+                },
+                {
+                    "bucket": "aw-watcher-afk",
+                    "timestamp_ms": now - 40_000,
+                    "duration_ms": 20_000,
+                    "data": { "status": "idle" },
+                },
+            ],
+        })),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert_eq!(r.body["inserted"], json!(2));
+
+    let summary_uri = format!("/api/v2/summary?start_ms=0&end_ms={range_end}");
+
+    // ---- summary: active excludes the 20 s idle overlap -------------------
+    let r = call(&mut app, Method::GET, &summary_uri, Some(&token), None).await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert_eq!(r.body["total_ms"].as_i64().unwrap(), 40_000); // 60 s - 20 s idle
+    assert_eq!(r.body["idle_ms"].as_i64().unwrap(), 20_000);
+    let by_app = r.body["by_app"].as_array().unwrap();
+    assert_eq!(by_app[0]["name"], json!("Chrome"));
+    assert_eq!(by_app[0]["ms"], json!(40_000)); // reduced by the idle overlap
+
+    // Timeline: Chrome split into [now-60s, now-40s] + [now-20s, now], with the
+    // idle gap rendered as its own muted segment.
+    let timeline = r.body["timeline"].as_array().unwrap();
+    let chrome_parts: Vec<&Value> = timeline.iter().filter(|t| t["name"] == json!("Chrome")).collect();
+    assert_eq!(chrome_parts.len(), 2);
+    let idle_seg = timeline.iter().find(|t| t["type"] == json!("idle")).expect("idle gap in timeline");
+    assert_eq!(idle_seg["start_ms"].as_i64().unwrap(), now - 40_000);
+    assert_eq!(idle_seg["end_ms"].as_i64().unwrap(), now - 20_000);
+
+    // ---- analytics endpoints are clipped too (explicit range: deterministic)
+    let r = call(
+        &mut app,
+        Method::GET,
+        &format!("/api/v2/analytics/sunburst?start_ms=0&end_ms={range_end}"),
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK);
+    let tree = r.body["tree"].as_array().unwrap();
+    let chrome_total: i64 = tree
+        .iter()
+        .flat_map(|c| c["children"].as_array().unwrap())
+        .filter(|ch| ch["name"] == json!("Chrome"))
+        .map(|ch| ch["ms"].as_i64().unwrap())
+        .sum();
+    assert_eq!(chrome_total, 40_000);
+
+    // ---- raw events untouched: export still shows the full 60 s row -------
+    let r = call(
+        &mut app,
+        Method::GET,
+        &format!("/api/v2/export?start_ms=0&end_ms={range_end}&format=json"),
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK);
+    let rows = r.body["rows"].as_array().unwrap();
+    let window_row = rows.iter().find(|row| row["type"] == json!("app")).expect("window row in export");
+    assert_eq!(window_row["duration_ms"].as_i64().unwrap(), 60_000); // raw, unclipped
+    let idle_row = rows.iter().find(|row| row["type"] == json!("idle")).expect("idle row in export");
+    assert_eq!(idle_row["duration_ms"].as_i64().unwrap(), 20_000);
+}
+
 #[tokio::test]
 async fn login_rate_limit_429() {
     let (mut app, _path) = test_app_seeded("ratelimit", "admin", "admin-pass-1").await;
@@ -637,4 +749,566 @@ async fn unknown_api_paths_are_json_404() {
     let r = call(&mut app, Method::GET, "/api/v2/nope", None, None).await;
     assert_eq!(r.status, StatusCode::NOT_FOUND);
     assert_eq!(r.body["error"]["code"], json!("not_found"));
+}
+
+/// Per-device toggle: a disabled device's ingest is ignored entirely
+/// (`device_disabled:true`, nothing inserted/merged/registered), its existing
+/// rows drop out of summaries, and re-enabling restores everything.
+#[tokio::test]
+async fn device_toggle_gates_ingest_and_summaries() {
+    let (mut app, _path) = test_app_seeded("devtoggle", "admin", "admin-pass-1").await;
+
+    let r = call(
+        &mut app,
+        Method::POST,
+        "/api/v2/auth/login",
+        None,
+        Some(json!({ "username": "admin", "password": "admin-pass-1" })),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK);
+    let token = r.body["token"].as_str().unwrap().to_string();
+
+    let now = timeutil::now_ms();
+    let range_end = now + 60_000;
+    let summary_uri = format!("/api/v2/summary?start_ms=0&end_ms={range_end}");
+
+    // Register the device via ingest (enabled by default).
+    let r = call(
+        &mut app,
+        Method::POST,
+        "/api/v2/ingest",
+        Some(&token),
+        Some(json!({
+            "device": { "id": "dev-toggle", "hostname": "toggle-pc", "os": "windows" },
+            "events": [{
+                "bucket": "aw-watcher-window",
+                "timestamp_ms": now - 30_000,
+                "duration_ms": 10_000,
+                "data": { "app": "Chrome", "title": "docs" },
+            }],
+        })),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert_eq!(r.body["inserted"], json!(1));
+    assert_eq!(r.body["device_disabled"], json!(false));
+
+    // Devices list exposes the enabled flag.
+    let r = call(&mut app, Method::GET, "/api/v2/devices", Some(&token), None).await;
+    let devs = r.body["devices"].as_array().unwrap();
+    assert_eq!(devs.len(), 1);
+    assert_eq!(devs[0]["enabled"], json!(true));
+
+    // Summary counts the device's time.
+    let r = call(&mut app, Method::GET, &summary_uri, Some(&token), None).await;
+    assert_eq!(r.body["total_ms"].as_i64().unwrap(), 10_000);
+
+    // Disable it.
+    let r = call(
+        &mut app,
+        Method::PUT,
+        "/api/v2/devices/dev-toggle/enabled",
+        Some(&token),
+        Some(json!({ "enabled": false })),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert_eq!(r.body["id"], json!("dev-toggle"));
+    assert_eq!(r.body["enabled"], json!(false));
+
+    // Re-ingest → IGNORED: inserted 0, merged 0, device_disabled true.
+    let r = call(
+        &mut app,
+        Method::POST,
+        "/api/v2/ingest",
+        Some(&token),
+        Some(json!({
+            "device": { "id": "dev-toggle" },
+            "events": [{
+                "bucket": "aw-watcher-window",
+                "timestamp_ms": now - 10_000,
+                "duration_ms": 5_000,
+                "data": { "app": "Firefox", "title": "wiki" },
+            }],
+        })),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert_eq!(r.body["inserted"], json!(0));
+    assert_eq!(r.body["merged"], json!(0));
+    assert_eq!(r.body["device_disabled"], json!(true));
+
+    // Existing rows are excluded from summaries while disabled.
+    let r = call(&mut app, Method::GET, &summary_uri, Some(&token), None).await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert_eq!(r.body["total_ms"].as_i64().unwrap(), 0);
+    assert!(r.body["by_app"].as_array().unwrap().is_empty());
+    assert!(r.body["devices"].as_array().unwrap().is_empty());
+
+    // Device row is kept (still listed, enabled=false).
+    let r = call(&mut app, Method::GET, "/api/v2/devices", Some(&token), None).await;
+    let devs = r.body["devices"].as_array().unwrap();
+    assert_eq!(devs.len(), 1);
+    assert_eq!(devs[0]["enabled"], json!(false));
+
+    // Re-enable → ingest accepted again + old rows visible.
+    let r = call(
+        &mut app,
+        Method::PUT,
+        "/api/v2/devices/dev-toggle/enabled",
+        Some(&token),
+        Some(json!({ "enabled": true })),
+    )
+    .await;
+    assert_eq!(r.body["enabled"], json!(true));
+
+    let r = call(
+        &mut app,
+        Method::POST,
+        "/api/v2/ingest",
+        Some(&token),
+        Some(json!({
+            "device": { "id": "dev-toggle" },
+            "events": [{
+                "bucket": "aw-watcher-window",
+                "timestamp_ms": now - 5_000,
+                "duration_ms": 1_000,
+                "data": { "app": "Firefox", "title": "wiki" },
+            }],
+        })),
+    )
+    .await;
+    assert_eq!(r.body["inserted"], json!(1));
+    assert_eq!(r.body["device_disabled"], json!(false));
+
+    let r = call(&mut app, Method::GET, &summary_uri, Some(&token), None).await;
+    assert_eq!(r.body["total_ms"].as_i64().unwrap(), 11_000); // old row back + new one
+
+    // Unknown device → 404.
+    let r = call(
+        &mut app,
+        Method::PUT,
+        "/api/v2/devices/no-such-device/enabled",
+        Some(&token),
+        Some(json!({ "enabled": false })),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND);
+
+    // Non-bool body → 400.
+    let r = call(
+        &mut app,
+        Method::PUT,
+        "/api/v2/devices/dev-toggle/enabled",
+        Some(&token),
+        Some(json!({ "enabled": "yes" })),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+}
+
+/// Default category presets: seeded on a fresh DB, exposed via /categories with
+/// distinct palette colors, and applied retroactively in by_category.
+#[tokio::test]
+async fn default_category_presets_present_and_classify() {
+    let (mut app, _path) = test_app_seeded("presets", "admin", "admin-pass-1").await;
+
+    let r = call(
+        &mut app,
+        Method::POST,
+        "/api/v2/auth/login",
+        None,
+        Some(json!({ "username": "admin", "password": "admin-pass-1" })),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK);
+    let token = r.body["token"].as_str().unwrap().to_string();
+
+    // Presets are present on a fresh DB (seeded with the bootstrap admin).
+    let r = call(&mut app, Method::GET, "/api/v2/categories", Some(&token), None).await;
+    assert_eq!(r.status, StatusCode::OK);
+    let cats = r.body["categories"].as_array().unwrap();
+    assert_eq!(cats.len(), 5);
+    let names: Vec<&str> = cats.iter().map(|c| c["name"].as_str().unwrap()).collect();
+    for want in ["Work", "Dev", "Social", "Media", "Communication"] {
+        assert!(names.contains(&want), "preset '{want}' missing");
+    }
+    let mut colors: Vec<&str> = cats.iter().map(|c| c["color"].as_str().unwrap()).collect();
+    colors.sort();
+    colors.dedup();
+    assert_eq!(colors.len(), 5, "preset colors must be distinct");
+
+    // Ingest events matching presets (exe rule + enriched domains).
+    let now = timeutil::now_ms();
+    let range_end = now + 60_000;
+    let r = call(
+        &mut app,
+        Method::POST,
+        "/api/v2/ingest",
+        Some(&token),
+        Some(json!({
+            "device": { "id": "dev-presets" },
+            "events": [
+                {
+                    "bucket": "aw-watcher-window",
+                    "timestamp_ms": now - 60_000,
+                    "duration_ms": 15_000,
+                    "data": { "app": "Word", "title": "report", "exe": "WINWORD.EXE" },
+                },
+                {
+                    "bucket": "aw-watcher-web",
+                    "timestamp_ms": now - 40_000,
+                    "duration_ms": 10_000,
+                    "data": { "url": "https://github.com/aaryan-d/time-keep-", "title": "repo" },
+                },
+                {
+                    "bucket": "aw-watcher-web",
+                    "timestamp_ms": now - 25_000,
+                    "duration_ms": 8_000,
+                    "data": { "url": "https://www.reddit.com/r/rust/", "title": "rust" },
+                },
+            ],
+        })),
+    )
+    .await;
+    assert_eq!(r.body["inserted"], json!(3));
+
+    // by_category reflects the presets retroactively, with their palette colors.
+    let r = call(
+        &mut app,
+        Method::GET,
+        &format!("/api/v2/summary?start_ms=0&end_ms={range_end}"),
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK);
+    let by_cat = r.body["by_category"].as_array().unwrap();
+    let work = by_cat.iter().find(|c| c["name"] == json!("Work")).expect("Work category present");
+    assert_eq!(work["ms"], json!(15_000));
+    assert_eq!(work["color"], json!("#38bdf8"));
+    let dev = by_cat.iter().find(|c| c["name"] == json!("Dev")).expect("Dev category present");
+    assert_eq!(dev["ms"], json!(10_000));
+    assert_eq!(dev["color"], json!("#4ade80"));
+    let social = by_cat.iter().find(|c| c["name"] == json!("Social")).expect("Social category present");
+    assert_eq!(social["ms"], json!(8_000));
+
+    // Totals are unaffected by categorization.
+    assert_eq!(r.body["total_ms"].as_i64().unwrap(), 33_000);
+}
+
+/// Device-clock shipping: the agent sends tz_offset_min/tz_name on ingest; the
+/// server stores them, /devices + /info expose them, day-bucketing follows the
+/// selected device's clock, and the merged default uses settings.timezone_offset_min
+/// (or falls back to the single-device tz when exactly one device has data).
+#[tokio::test]
+async fn device_timezone_drives_day_boundaries() {
+    let (mut app, _path) = test_app_seeded("dev-tz", "admin", "admin-pass-1").await;
+
+    let r = call(
+        &mut app,
+        Method::POST,
+        "/api/v2/auth/login",
+        None,
+        Some(json!({ "username": "admin", "password": "admin-pass-1" })),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK);
+    let token = r.body["token"].as_str().unwrap().to_string();
+
+    let day = timeutil::DAY_MS;
+    let offset_ms: i64 = -330 * 60_000; // the device's clock (task example)
+    let now = timeutil::now_ms();
+    // Local midnight of a day safely in the past (3 local days back at that offset).
+    let base_day = timeutil::day_start_ms(now, offset_ms, 0) - 3 * day;
+
+    // Event A: 1 h into `base_day`'s local day. Event B: 2 h before it → the
+    // PREVIOUS local day at the device's offset (same UTC instants would group
+    // differently under server-local bucketing).
+    let r = call(
+        &mut app,
+        Method::POST,
+        "/api/v2/ingest",
+        Some(&token),
+        Some(json!({
+            "device": {
+                "id": "dev-tz", "hostname": "tz-pc", "os": "windows-x86_64",
+                "tz_offset_min": -330, "tz_name": "Example/Device-TZ",
+            },
+            "events": [
+                { "bucket": "aw-watcher-window", "timestamp_ms": base_day + 3_600_000, "duration_ms": 1_800_000, "data": { "app": "Chrome" } },
+                { "bucket": "aw-watcher-window", "timestamp_ms": base_day - 7_200_000, "duration_ms": 1_200_000, "data": { "app": "Firefox" } },
+            ],
+        })),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert_eq!(r.body["inserted"], json!(2));
+
+    // /devices exposes the device's local clock.
+    let r = call(&mut app, Method::GET, "/api/v2/devices", Some(&token), None).await;
+    let devs = r.body["devices"].as_array().unwrap();
+    assert_eq!(devs.len(), 1);
+    assert_eq!(devs[0]["tz_offset_min"], json!(-330));
+    assert_eq!(devs[0]["tz_name"], json!("Example/Device-TZ"));
+
+    // /info exposes it too.
+    let r = call(&mut app, Method::GET, "/api/v2/info", Some(&token), None).await;
+    let info_devs = r.body["devices"].as_array().unwrap();
+    assert_eq!(info_devs[0]["tz_offset_min"], json!(-330));
+    assert_eq!(info_devs[0]["tz_name"], json!("Example/Device-TZ"));
+
+    // /daily with the device filter → grouped by THAT device's local day.
+    let uri = format!("/api/v2/analytics/daily?start_ms={}&end_ms={}&device=dev-tz", base_day - 2 * day, now + 60_000);
+    let r = call(&mut app, Method::GET, &uri, Some(&token), None).await;
+    assert_eq!(r.status, StatusCode::OK);
+    let days = r.body["days"].as_array().unwrap();
+    // Every boundary sits on device-local midnight: (day_ms_date + offset) % DAY == 0.
+    for d in days {
+        let ms = d["day_ms_date"].as_i64().unwrap();
+        assert_eq!((ms + offset_ms) % day, 0, "day boundary {ms} not on device-local midnight");
+    }
+    let day_total = |target: i64| {
+        days.iter()
+            .find(|d| d["day_ms_date"].as_i64() == Some(target))
+            .and_then(|d| d["total_ms"].as_i64())
+            .unwrap_or(0)
+    };
+    assert!(day_total(base_day) >= 1_800_000, "event A must land on the device's local day");
+    assert!(day_total(base_day - day) >= 1_200_000, "event B must land on the previous local day");
+
+    // Merged default (no device filter): exactly one device has data → same tz.
+    let uri_merged = format!("/api/v2/analytics/daily?start_ms={}&end_ms={}", base_day - 2 * day, now + 60_000);
+    let r = call(&mut app, Method::GET, &uri_merged, Some(&token), None).await;
+    let days = r.body["days"].as_array().unwrap();
+    for d in days {
+        let ms = d["day_ms_date"].as_i64().unwrap();
+        assert_eq!((ms + offset_ms) % day, 0, "merged default must follow the single device's tz");
+    }
+
+    // Settings offset changes the merged default (+60 min).
+    let r = call(
+        &mut app,
+        Method::PUT,
+        "/api/v2/settings",
+        Some(&token),
+        Some(json!({ "timezone_offset_min": 60 })),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert_eq!(r.body["timezone_offset_min"], json!(60));
+
+    let r = call(&mut app, Method::GET, "/api/v2/settings", Some(&token), None).await;
+    assert_eq!(r.body["timezone_offset_min"], json!(60));
+
+    let r = call(&mut app, Method::GET, &uri_merged, Some(&token), None).await;
+    let days = r.body["days"].as_array().unwrap();
+    for d in days {
+        let ms = d["day_ms_date"].as_i64().unwrap();
+        assert_eq!((ms + 3_600_000) % day, 0, "merged default must follow settings offset +60");
+    }
+
+    // Out-of-range offsets are rejected (400).
+    let r = call(
+        &mut app,
+        Method::PUT,
+        "/api/v2/settings",
+        Some(&token),
+        Some(json!({ "timezone_offset_min": 900 })),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+
+    // Clearing (null) → back to the single-device fallback.
+    let r = call(
+        &mut app,
+        Method::PUT,
+        "/api/v2/settings",
+        Some(&token),
+        Some(json!({ "timezone_offset_min": null })),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert_eq!(r.body["timezone_offset_min"], Value::Null);
+
+    let r = call(&mut app, Method::GET, &uri_merged, Some(&token), None).await;
+    let days = r.body["days"].as_array().unwrap();
+    for d in days {
+        let ms = d["day_ms_date"].as_i64().unwrap();
+        assert_eq!((ms + offset_ms) % day, 0, "cleared setting must fall back to the device tz");
+    }
+}
+
+#[tokio::test]
+async fn website_detail_browser_dimension_and_cancel_out() {
+    let (mut app, _path) = test_app_seeded("detail", "admin", "admin-pass-1").await;
+
+    let r = call(
+        &mut app,
+        Method::POST,
+        "/api/v2/auth/login",
+        None,
+        Some(json!({ "username": "admin", "password": "admin-pass-1" })),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK);
+    let token = r.body["token"].as_str().unwrap().to_string();
+
+    let now = timeutil::now_ms();
+    let base = now - 300_000; // 5 min ago — everything lands inside [0, now+60s]
+    let range_end = now + 60_000;
+
+    // dev-detail timeline (base-relative):
+    //   A web  [0s, 60s]   youtube.com/@LTT      browser=Librewolf → detail LTT/channel
+    //   B win  [30s, 90s]  Firefox (firefox.exe) → overlaps A by 30 s → CANCELLED to 30 s
+    //   E web  [100s, 120s] youtube.com/watch     browser=Librewolf → site-only (no detail)
+    //   C web  [150s, 180s] reddit.com/r/rust     browser=Firefox   → detail rust/subreddit
+    // dev-other (NO web events — cancel-out is per-device):
+    //   D win  [30s, 90s]  Chrome (chrome.exe)    → NOT cancelled → full 60 s
+    let r = call(
+        &mut app,
+        Method::POST,
+        "/api/v2/ingest",
+        Some(&token),
+        Some(json!({
+            "device": { "id": "dev-detail", "hostname": "detail-pc", "os": "windows" },
+            "events": [
+                { "bucket": "aw-watcher-web", "timestamp_ms": base, "duration_ms": 60_000,
+                  "data": { "url": "https://youtube.com/@LTT", "title": "LTT", "browser": "Librewolf" } },
+                { "bucket": "aw-watcher-window", "timestamp_ms": base + 30_000, "duration_ms": 60_000,
+                  "data": { "app": "Firefox", "exe": "firefox.exe", "title": "reddit" } },
+                { "bucket": "aw-watcher-web", "timestamp_ms": base + 100_000, "duration_ms": 20_000,
+                  "data": { "url": "https://youtube.com/watch?v=abc", "browser": "Librewolf" } },
+                { "bucket": "aw-watcher-web", "timestamp_ms": base + 150_000, "duration_ms": 30_000,
+                  "data": { "url": "https://reddit.com/r/rust", "browser": "Firefox" } },
+            ],
+        })),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert_eq!(r.body["inserted"], json!(4));
+
+    let r = call(
+        &mut app,
+        Method::POST,
+        "/api/v2/ingest",
+        Some(&token),
+        Some(json!({
+            "device": { "id": "dev-other", "hostname": "other-pc", "os": "windows" },
+            "events": [
+                { "bucket": "aw-watcher-window", "timestamp_ms": base + 30_000, "duration_ms": 60_000,
+                  "data": { "app": "Chrome", "exe": "chrome.exe", "title": "docs" } },
+            ],
+        })),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert_eq!(r.body["inserted"], json!(1));
+
+    let summary_uri = format!("/api/v2/summary?start_ms=0&end_ms={range_end}");
+
+    // ---- unfiltered summary: detail + browser dimension + cancel-out -------
+    let r = call(&mut app, Method::GET, &summary_uri, Some(&token), None).await;
+    assert_eq!(r.status, StatusCode::OK);
+    // total = A 60s + B-cancelled-to 30s + E 20s + C 30s + D 60s = 200 s.
+    assert_eq!(r.body["total_ms"].as_i64().unwrap(), 200_000);
+    assert_eq!(r.body["idle_ms"].as_i64().unwrap(), 0);
+
+    // by_app: the browser-exe row overlapping web events is cancelled (Firefox
+    // keeps only its 30 s outside A); Chrome on a device with no web events is
+    // untouched (per-device cancel-out).
+    let by_app = r.body["by_app"].as_array().unwrap();
+    let app_ms = |name: &str| by_app.iter().find(|a| a["name"] == json!(name)).map(|a| a["ms"].as_i64().unwrap()).unwrap_or(-1);
+    assert_eq!(app_ms("Firefox"), 30_000, "browser-exe row must be cancelled against same-device web intervals");
+    assert_eq!(app_ms("Chrome"), 60_000, "other device's browser row must NOT be cancelled by another device's web events");
+
+    // by_site: detail + per-browser breakdown.
+    let by_site = r.body["by_site"].as_array().unwrap();
+    let ltt = by_site.iter().find(|s| s["detail"] == json!("LTT")).expect("YouTube LTT site row");
+    assert_eq!(ltt["name"], json!("YouTube"));
+    assert_eq!(ltt["domain"], json!("youtube.com"));
+    assert_eq!(ltt["detail_kind"], json!("channel"));
+    assert_eq!(ltt["ms"], json!(60_000));
+    assert_eq!(ltt["browsers"], json!([{"browser": "Librewolf", "ms": 60_000}]));
+
+    let rust = by_site.iter().find(|s| s["detail"] == json!("rust")).expect("reddit r/rust site row");
+    assert_eq!(rust["name"], json!("Reddit"));
+    assert_eq!(rust["detail_kind"], json!("subreddit"));
+    assert_eq!(rust["ms"], json!(30_000));
+    assert_eq!(rust["browsers"], json!([{"browser": "Firefox", "ms": 30_000}]));
+
+    // /watch stays site-only: detail is null, still grouped under YouTube.
+    let watch = by_site.iter().find(|s| s["name"] == json!("YouTube") && s["detail"].is_null()).expect("site-only YouTube row");
+    assert_eq!(watch["ms"], json!(20_000));
+
+    // by_browser: per-browser totals from data.browser (sorted desc by ms).
+    let by_browser = r.body["by_browser"].as_array().unwrap();
+    let expected_browsers = vec![json!({"browser": "Librewolf", "ms": 80_000}), json!({"browser": "Firefox", "ms": 30_000})];
+    assert_eq!(by_browser, &expected_browsers);
+
+    // Timeline (device-filtered): Firefox on dev-detail is clipped to its 30 s
+    // OUTSIDE the web overlap — without cancel-out it would span [30s,90s].
+    let r = call(
+        &mut app,
+        Method::GET,
+        &format!("/api/v2/timeline?start_ms=0&end_ms={range_end}&device=dev-detail"),
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK);
+    let intervals = r.body["intervals"].as_array().unwrap();
+    let firefox = intervals.iter().find(|t| t["name"] == json!("Firefox")).expect("Firefox segment on dev-detail");
+    assert_eq!(firefox["start_ms"].as_i64().unwrap(), base + 60_000, "the [30s,60s] web overlap must be cancelled out");
+    assert_eq!(firefox["end_ms"].as_i64().unwrap(), base + 90_000);
+
+    // ---- browser filter ----------------------------------------------------
+    let r = call(&mut app, Method::GET, &format!("{summary_uri}&browser=Librewolf"), Some(&token), None).await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert_eq!(r.body["total_ms"].as_i64().unwrap(), 80_000); // A + E only
+    assert!(r.body["by_app"].as_array().unwrap().is_empty()); // window rows have no browser
+    let by_site = r.body["by_site"].as_array().unwrap();
+    assert_eq!(by_site.len(), 2); // YouTube LTT + site-only YouTube
+    assert_eq!(r.body["by_browser"], json!([{"browser": "Librewolf", "ms": 80_000}]));
+
+    // ---- detail-kind filter -------------------------------------------------
+    let r = call(&mut app, Method::GET, &format!("{summary_uri}&detail_kind=subreddit"), Some(&token), None).await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert_eq!(r.body["total_ms"].as_i64().unwrap(), 30_000); // reddit r/rust only
+    let by_site = r.body["by_site"].as_array().unwrap();
+    assert_eq!(by_site.len(), 1);
+    assert_eq!(by_site[0]["detail"], json!("rust"));
+
+    // Combined: Firefox + channel kind → nothing matches.
+    let r = call(&mut app, Method::GET, &format!("{summary_uri}&browser=Firefox&detail_kind=channel"), Some(&token), None).await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert_eq!(r.body["total_ms"].as_i64().unwrap(), 0);
+
+    // Timeline endpoint honours the browser filter too: only Firefox's web row
+    // (reddit r/rust) remains — window rows carry no browser and drop out.
+    let r = call(
+        &mut app,
+        Method::GET,
+        &format!("/api/v2/timeline?start_ms=0&end_ms={range_end}&browser=Firefox"),
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK);
+    let intervals = r.body["intervals"].as_array().unwrap();
+    assert_eq!(intervals.len(), 1);
+    assert_eq!(intervals[0]["name"], json!("Reddit"));
+    assert_eq!(intervals[0]["start_ms"].as_i64().unwrap(), base + 150_000);
+    assert_eq!(intervals[0]["end_ms"].as_i64().unwrap(), base + 180_000);
+
+    // ---- /current exposes detail + browser ----------------------------------
+    let r = call(&mut app, Method::GET, "/api/v2/current", Some(&token), None).await;
+    assert_eq!(r.status, StatusCode::OK);
+    // Latest active row = C (reddit r/rust, starts latest).
+    assert_eq!(r.body["type"], json!("browser"));
+    assert_eq!(r.body["site"], json!("Reddit"));
+    assert_eq!(r.body["detail"], json!("rust"));
+    assert_eq!(r.body["detail_kind"], json!("subreddit"));
+    assert_eq!(r.body["browser"], json!("Firefox"));
 }

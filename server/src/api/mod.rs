@@ -78,6 +78,7 @@ fn build_api(state: AppState) -> Router<AppState> {
         .route("/api/v2/analytics/sunburst", get(analytics::sunburst))
         .route("/api/v2/analytics/trends", get(analytics::trends))
         .route("/api/v2/devices", get(analytics::devices))
+        .route("/api/v2/devices/:id/enabled", axum::routing::put(crud::set_device_enabled))
         .route("/api/v2/export", get(analytics::export))
         .route("/api/v2/insights/weekly", get(analytics::insights_weekly))
         .route("/api/v2/info", get(analytics::info))
@@ -183,15 +184,18 @@ pub fn require_admin(principal: &Principal) -> Result<(), AppError> {
 }
 
 /// Resolve a [start_ms, end_ms] range; default = today (local day boundary via
-/// the user's `day_start_hour`) → now (§5.5).
+/// the user's `day_start_hour`) → now (§5.5). `offset_ms` is the UTC offset the
+/// day boundary follows — resolved per request from the device filter / user
+/// setting / single-device fallback (see `Db::resolve_offset_ms`), so "today"
+/// means the DEVICE's today, not just the server's.
 pub fn resolve_range(
     start_ms: Option<i64>,
     end_ms: Option<i64>,
     day_start_hour: u32,
+    offset_ms: i64,
 ) -> Result<(i64, i64), AppError> {
     let now = timeutil::now_ms();
-    let offset = timeutil::local_offset_ms();
-    let start = start_ms.unwrap_or_else(|| timeutil::day_start_ms(now, offset, day_start_hour));
+    let start = start_ms.unwrap_or_else(|| timeutil::day_start_ms(now, offset_ms, day_start_hour));
     let end = end_ms.unwrap_or(now);
     if end < start {
         return Err(AppError::bad_request("end_ms before start_ms"));

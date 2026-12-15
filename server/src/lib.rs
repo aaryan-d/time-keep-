@@ -12,6 +12,8 @@ pub mod auth;
 pub mod categories;
 pub mod db;
 pub mod error;
+/// Idle-aware active-time accounting (mirrored in `agent/src/idle_clip.rs`).
+pub mod idle_clip;
 pub mod names;
 pub mod state;
 pub mod timeutil;
