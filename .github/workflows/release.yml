@@ -10,6 +10,9 @@ name: agent-release
 #   cargo build --release --manifest-path agent/Cargo.toml
 #   gh release create v2.2.0 agent/target/release/activity-timer-agent.exe
 
+permissions:
+  contents: write
+
 on:
   push:
     tags: ["v*"]
