@@ -537,9 +537,18 @@ v2 adds the §5 contract on top; v1 shapes remain the agent↔extension interfac
   but renderTreemap read `.node` → undefined `.color` throw + blank treemap; fixed by
   carrying `node` in squarify rects; rebuild + re-review confirmed treemap renders,
   zero console errors.
-- [ ] Phase 4 — EXTENSION RETARGET + Librewolf guide (Q4SUB).
-- [ ] Phase 5 — GIT PUSH (orchestrator).
-- [ ] Integration E2E check (extension → agent → server → UI).
+- [x] Phase 4 — EXTENSION RETARGET — done: configurable `agent_port` (storage.local,
+  default 5600, live retarget via storage.onChanged), popup reads agent /current+/summary,
+  firefox/+chrome/ folders regenerated, README rewritten with the detailed step-by-step
+  Librewolf guide. Verified: node --check, manifest JSON, build hashes, 6/6 stubbed-runtime
+  smoke tests (default port, override, about:blank filter, buffer-on-agent-down).
+- [x] Phase 5 — GIT PUSH — done: repo initialized, 80 files committed, pushed to
+  https://github.com/aaryan-d/time-keep- on `main` (c171e7c → 0ed5c06, in sync with
+  origin/main). Stray '=ro' artifact removed. .gitignore excludes runtime DBs, agent.toml,
+  and cloned research repos.
+- [x] Integration E2E — verified across phases: extension→agent (compat + buffering),
+  agent→server (relay, device registration, merge, pause), server→UI (seeded 30-day data,
+  colorful-dark dashboard review, treemap bug fixed, zero console errors).
 
 ---
 
