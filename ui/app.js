@@ -1059,6 +1059,33 @@ function renderInsights(ins) {
 // Live current activity (hero card) — polled every 5 s, ticks locally every s
 // ---------------------------------------------------------------------------
 
+/** Display-only fallback detail for the hero: when /current's detail is
+ *  null/empty (the extractor found nothing on this page), look up the overview
+ *  summary's by_site rows for the same site — matching cur.domain (or
+ *  cur.site) — and return the detail of the row with the most tracked ms (the
+ *  site's dominant / most recent detail). Returns "" when nothing matches, so
+ *  the hero renders the plain site. Stored data is never altered — display
+ *  only. */
+function heroFallbackDetail(cur) {
+  const summary = state.cache.overviewSummary;
+  if (!cur || cur.type !== "browser" || !summary || !Array.isArray(summary.by_site)) return "";
+  const domain = String(cur.domain || "").trim().toLowerCase();
+  const site = String(cur.site || "").trim().toLowerCase();
+  if (!domain && !site) return "";
+  let best = "";
+  let bestMs = -1;
+  for (const row of summary.by_site) {
+    const detail = typeof row.detail === "string" ? row.detail.trim() : "";
+    if (!detail) continue; // only rows that actually carry a detail
+    const rowDomain = String(row.domain || "").trim().toLowerCase();
+    const rowName = String(row.name || "").trim().toLowerCase();
+    if (!((domain && rowDomain === domain) || (site && rowName === site))) continue;
+    const ms = Number(row.ms) || 0;
+    if (ms > bestMs) { bestMs = ms; best = detail; } // most tracked ms wins
+  }
+  return best;
+}
+
 async function pollCurrent(force = false) {
   if (!state.user) return;
   if (!force && state.page !== "overview") return;
@@ -1101,7 +1128,14 @@ function renderHero(c) {
       // ("Videos"/"Home"/"Live") are page chrome, not entities, so the hero
       // shows the plain site for those.
       const site = c.site || c.domain || "Website";
-      name = siteLabel(site, c.detail);
+      // Display-only fallback: when /current's detail is null/empty, borrow
+      // the site's detail from the summary's by_site rows (most tracked ms
+      // wins) so the hero still shows "YouTube — <channel>". No match → the
+      // plain site. Stored data untouched.
+      const detail = c.detail != null && String(c.detail).trim() !== ""
+        ? c.detail
+        : heroFallbackDetail(c);
+      name = siteLabel(site, detail);
       kind = "Website";
       sub = c.title || c.url || c.domain || "";
       color = rule ? rule.color : entityColor(site);

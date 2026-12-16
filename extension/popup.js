@@ -127,14 +127,45 @@ function setStatus(online, results) {
   }
 }
 
-function renderCurrent(cur) {
+/** Display-only fallback detail for the CURRENT line: when /current carries no
+ *  detail (cur.type === "browser" with detail null/empty — the extractor found
+ *  nothing on this page), borrow the detail from the summary's by_site rows for
+ *  the same site — matching cur.domain (or cur.site) — preferring the row with
+ *  the most tracked ms (the site's dominant / most recent detail). Returns ""
+ *  when no by_site row carries a detail, so the line renders site-only.
+ *  Stored data is never altered — this only changes what is displayed. */
+function summarySiteDetail(summary, cur) {
+  if (!cur || cur.type !== "browser" || !summary || !Array.isArray(summary.by_site)) return "";
+  const domain = String(cur.domain || "").trim().toLowerCase();
+  const site = String(cur.site || "").trim().toLowerCase();
+  if (!domain && !site) return "";
+  let best = "";
+  let bestMs = -1;
+  for (const row of summary.by_site) {
+    const detail = typeof row.detail === "string" ? row.detail.trim() : "";
+    if (!detail) continue; // only rows that actually carry a detail
+    const rowDomain = String(row.domain || "").trim().toLowerCase();
+    const rowName = String(row.name || "").trim().toLowerCase();
+    if (!((domain && rowDomain === domain) || (site && rowName === site))) continue;
+    const ms = Number(row.ms) || 0;
+    if (ms > bestMs) { bestMs = ms; best = detail; } // most tracked ms wins
+  }
+  return best;
+}
+
+function renderCurrent(cur, summary) {
   const hasData = !!cur && (cur.site || cur.app || cur.url || cur.type === "idle");
   let name = !hasData
     ? "No activity yet"
     : cur.site || cur.app || domainOf(cur.url) || (cur.type === "idle" ? "Idle" : "Unknown");
   // Website detail (channel/subreddit/account) — e.g. YouTube /watch shows
   // "YouTube — <channel>" so the user can verify the content-script extraction directly.
-  const detail = cur && typeof cur.detail === "string" ? cur.detail.trim() : "";
+  let detail = cur && typeof cur.detail === "string" ? cur.detail.trim() : "";
+  if (!detail && cur && cur.type === "browser") {
+    // /current's detail is null/empty → fall back to the summary's by_site
+    // detail for the same site (display-only; site-only when nothing matches).
+    detail = summarySiteDetail(summary, cur);
+  }
   if (detail && name && name !== "No activity yet") {
     name = `${name} — ${detail}`;
   }
@@ -225,7 +256,9 @@ async function refresh() {
   setStatus(online, [currentRes, summaryRes]);
 
   if (currentRes.status === "fulfilled") {
-    renderCurrent(currentRes.value);
+    // The summary rides along so renderCurrent can fall back to a by_site
+    // detail when /current's own detail is null/empty (display-only).
+    renderCurrent(currentRes.value, summaryRes.status === "fulfilled" ? summaryRes.value : null);
   } else {
     $("current-name").textContent = "\u2014";
     $("current-title").textContent = "";
