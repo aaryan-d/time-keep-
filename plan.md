@@ -549,6 +549,50 @@ v2 adds the §5 contract on top; v1 shapes remain the agent↔extension interfac
 - [x] Integration E2E — verified across phases: extension→agent (compat + buffering),
   agent→server (relay, device registration, merge, pause), server→UI (seeded 30-day data,
   colorful-dark dashboard review, treemap bug fixed, zero console errors).
+- [x] Idle-aware active time — done: mirrored `idle_clip` helper (merge/build/active_ms/
+  clip_to_active) in server+agent; all analytics ACTIVE-clipped at query time (raw events
+  untouched); `/current` overlap rule; UI relabeled Active vs Idle (idle excluded from
+  tracked). 50 server + 67 agent tests; live-verified clip (window 60s + idle 20s → active
+  40s, idle 20s, timeline split, export raw). E0 gate for §16 efficiency rework satisfied.
+- [x] §16 efficiency rework — done (agent\): event-driven SetWinEventHook foreground +
+  EVENT_OBJECT_NAMECHANGE on a GetMessage/MsgWaitForMultipleObjects thread, 400 ms debounce,
+  20 s safety poll + polling fallback, adaptive idle cadence (2 s active / 30 s idle) +
+  WM_POWERBROADCAST/WTS lock suspension, message-driven writer (killed 30-wakeups/min timer),
+  bounded caches, relaxed relay flush. MEASURED live: rss ~11.2 MB (<20 MB), 0 ms CPU/min
+  stationary, 4–6 wakeups/min idle (<10). 86/86 tests, 1.99 MB binary, zero warnings.
+  /health gains rss_kb/cpu_ms_last_min/wakeups_last_min.
+- [x] Category presets + per-device toggle — done (server\ + ui\): 5 default category
+  presets (Work/Dev/Social/Media/Communication) seeded per-user idempotently, retroactive;
+  devices.enabled column + ingest gate + UI on/off switch; disabled device excluded from
+  totals (rows kept, re-enable restores). 55 lib + 6 e2e tests; live 21/21.
+- [x] Docker image — built + pushed to Docker Hub as `doomboom/activitytimer:latest`
+  and `:v2.1.0` (digest sha256:fbbe498f…; earlier v2.0.0 = c9a6d4ca…, superseded). Multi-stage
+  Dockerfile (rust:bookworm build → debian-slim runtime, non-root, volume /data, curl
+  healthcheck on /api/v2/health). v2.1.0 includes idle-clipping, category presets, device
+  toggle, and timezone shipping. Deploy: `docker run -d -p 5600:5600 -v
+  activitytimer-data:/data doomboom/activitytimer:latest`.
+- [x] Local-clock/timezone shipping — done: agent computes local_tz (GetLocalTime vs UTC +
+  GetDynamicTimeZoneInformation) and ships tz_offset_min/tz_name in every ingest device block;
+  server stores devices.timezone_offset_min/tz_name (migration-safe) + resolve_offset_ms
+  (device filter → device tz; merged → settings → single-device → server-local); all
+  day-bounds/insights use it; UI mirrors resolution + shows per-device tz + settings field.
+  agent 89/89, server 57 lib + 7 e2e; live-verified offset-driven day boundaries + real agent.
+  SERVER SIDE FULLY COMPLETE.
+- [x] Agent setup website + .exe packaging (v2.2.0) — done: setup mode `/setup` form
+  (server host/port/API key/username/password), auto-created API key, `agent.toml` beside exe,
+  status page, release workflow; 107 tests; live-verified setup→relay→attribution.
+- [x] Agent improvements — done: `taskmgr.exe`→"Task Manager"; browser cancel-out (extension
+  active ⇒ generic browser app row suppressed, browser time directed by extension); GUI
+  subsystem (no console window); tray icon (Open status / Pause / Quit); HKCU autostart;
+  123 tests; live-verified tray + cancel-out + autostart; RSS ~13.7 MB. Committed 9ac8587.
+- [x] Extension browser brand — done: `data.browser` on every event; case-insensitive
+  Librewolf detection (LibreWolf/librewolf); 10/10 brand-matrix pass.
+- [x] Release v2.2.1 published — exe downloadable at
+  `…/releases/download/v2.2.1/activity-timer-agent.exe`.
+- [x] Docs — README/CHANGELOG updated for agent (GUI/tray/autostart/cancel-out/taskmgr) +
+  extension brand. Committed c9f0205.
+- [ ] Server+UI website detail (channel/subreddit/account) + browser dimension + cancel-out
+  clipping + hero-timer continuous fix + UI labels/badges/filters — Q4B running.
 
 ---
 
@@ -569,3 +613,629 @@ E:\projects\time usage tracker\        (repo: aaryan-d/time-keep-)
 ├── data\                    (runtime SQLite — gitignored)
 └── README.md                (install/run/API/extension/install/git notes)
 ```
+
+---
+
+## 16 — Local Windows Agent: efficiency plan (v2.1)
+
+**Scope:** a REWORK of `activity-timer-agent` (`agent\src\`) for maximum efficiency on a laptop.
+Everything above (§1–§15) stays intact; this section only re-plans the agent's internals.
+Current measured baseline (from source inspection of `agent\src\`, 2026-12-15):
+
+- Window watcher polls the foreground window every **1 s** (`watchers/window.rs`) — 86,400 wakeups/day.
+- Idle watcher polls `GetLastInputInfo` every **5 s** (`watchers/idle.rs`) — 17,280 wakeups/day.
+- DB writer batches every **2 s / 100 rows** (`db.rs`); WAL, `synchronous=NORMAL`, `cache_size=-4000` (~4 MB page cache).
+- Relay flushes every **10 s / 50 rows** with heartbeat collapse + backoff 1 s → 60 s (`relay.rs`).
+- tokio runtime with 2 worker threads; 7-day local cache ring purged hourly; no UI.
+
+### 16.1 Goals & budgets (hard targets)
+
+| Budget | Target | Notes |
+|---|---|---|
+| RAM (working set, steady state) | **< ~20 MB**, ideal < 15 MB | measured via `GetProcessMemoryInfo` / Task Manager; `/health` exposes `rss_kb` |
+| CPU when stationary (idle laptop, no window changes) | **near-idle**: < 0.1 % avg, < 1 ms CPU/min | no per-second timers; event-driven capture |
+| CPU when active | bounded, < 1 % avg | event handling is O(changes), not O(time) |
+| Wakeups (timer ticks + DB commits + HTTP posts) | **< 10/min idle**, ~1/min active | the real battery metric on a laptop |
+| Battery drain | minimal: agent must not measurably shorten battery life vs. off | verified per §16.6 |
+| Footprint | single binary, no UI, loopback-only HTTP (`127.0.0.1`), same v1 contract (§6/§13) | unchanged |
+
+### 16.2 Tracking architecture decision — RECOMMENDED: event-driven + slow safety poll
+
+Options compared:
+
+| Option | Wakeups when stationary | Accuracy | Risk | Battery verdict |
+|---|---|---|---|---|
+| **A. 1 s polling (current)** | ~86,400/day window polls + 17,280/day idle polls; CPU wakes every tick regardless of change | good (1 s granularity) | none new | **worst** — constant timer wakeups keep the CPU out of deep C-states even when nothing changes |
+| **B. Event-driven `SetWinEventHook(EVENT_SYSTEM_FOREGROUND)` (+ `EVENT_OBJECT_NAMECHANGE` scoped to the foreground window)** | ~0 when stationary; one callback per real change | exact (fires on the change itself); title changes captured via NAMECHANGE on the focused hwnd only | hook needs its own message-pump thread; possible missed events → keep a slow safety poll; UAC/lock-screen hwnd==0 handled explicitly | **best** — zero work until something actually changes |
+| **C. Adaptive polling (poll fast when active, slow when idle)** | fewer wakeups than A, but still periodic | coarser during idle | moderate complexity | middle ground; helps idle, not stationary-active desk |
+
+**Decision: B (event-driven window capture) + adaptive idle polling (see 16.3), with a slow
+safety poll (every 15–30 s) under B as a missed-event backstop.** Justification (first
+principles, pending research confirmation — see note below):
+
+1. On a laptop the dominant cost is *wakeup count*, not per-tick CPU. A 1 s poll costs a
+   C-state exit + cache refill every second even when the user stares at an unchanged window.
+   Event hooks cost nothing until a real change occurs.
+2. `EVENT_SYSTEM_FOREGROUND` fires only on focus change — exactly the moments the window
+   watcher must act (open/close segments). Title churn is covered by `EVENT_OBJECT_NAMECHANGE`
+   filtered to the current foreground hwnd (avoids spam from background windows).
+3. Missed-event risk is bounded by the safety poll: if the hook stream ever stalls, the
+   15–30 s poll re-syncs state. This keeps v2 correctness (no lost segments) at ~1/30th the
+   wakeup cost of polling.
+4. Segment semantics stay identical to today (open segment + merge-on-change): on a change
+   event, close the old segment with `duration = now - start` and open a new one. **Per-second
+   heartbeats disappear entirely** → far fewer SQLite writes, fewer relay rows, and the
+   existing `merge_batch` heartbeat-collapse becomes mostly dead code (kept for extension
+   heartbeats, which still arrive per-browser-heartbeat).
+5. Implementation shape: dedicated OS thread calling `SetWinEventHook` with its own
+   `PeekMessage`/`GetMessage` pump (hooks deliver callbacks on the installing thread);
+   events are forwarded to the async side over a bounded `mpsc` channel; the watcher task
+   consumes them and emits through the existing `Sink`. No new dependencies (windows-sys
+   already present).
+
+**Research note:** `research\agent-efficiency-research.md` does not exist yet. The design above
+is reasoned from first principles; a research sub-agent should produce that file (WinEventHook
+reliability/cadence practice, Activity Watcher cadence, laptop wakeup/battery studies) and
+§16.2 must be re-confirmed or amended once it lands. Marked **PENDING RESEARCH CONFIRMATION**.
+
+### 16.3 Idle detection — `GetLastInputInfo` with adaptive cadence
+
+Keep the existing `GetLastInputInfo` + `GetTickCount64` logic (mod-2³² wrap, input-ahead
+guard, threshold read dynamically — all already correct in `watchers/idle.rs`), but make the
+cadence adaptive instead of fixed 5 s:
+
+| State | Poll cadence | Why |
+|---|---|---|
+| Active (`idle_ms < threshold`) | **2 s** | cheap syscall (~µs); keeps transition detection tight |
+| Just crossed threshold (idle event about to emit) | 2 s until the idle transition is emitted, then relax | emission must not lag |
+| Idle (status == idle, stable) | **30 s** | accuracy is unaffected: idle-event timestamps use `last_input_time`, so a 30 s detection lag only delays *emission*, never the recorded time |
+
+Config additions in `agent.toml` (defaults shown):
+
+```toml
+idle_threshold_secs   = 180     # existing
+idle_poll_active_secs = 2       # new
+idle_poll_idle_secs   = 30      # new
+safety_poll_secs      = 20      # new — window-hook missed-event backstop (16.2)
+```
+
+While paused: both watchers stay silent (existing behavior). While the agent is idle, the
+idle poll at 30 s plus zero window polling means the whole agent can sit at < 1 wakeup/min.
+
+### 16.4 Write / relay batching policy (keep wakeups low)
+
+- **Local DB writer (`db.rs`):** keep the batch window (2 s / row-limit) and the dedicated
+  writer thread + prepared statements (already implemented). With event-driven capture the
+  op volume collapses to "per real change", so the 2 s window costs almost nothing. Keep
+  reply-forcing immediate flush for extension ingest (already implemented).
+- **Relay (`relay.rs`):** keep flush-every-10 s / ≥50 rows + offline queue + backoff 1 s→60 s
+  (all existing). Add **idle-aware relaxation**: when the window hook has reported no change
+  and idle status is stable for > 2 min, stretch the flush interval to **30 s** (one small
+  HTTP POST instead of six). Radio/WiFi wakeups are the real battery cost; fewer POSTs matter.
+  Empty queue → skip the POST (verify/ensure current code does this; if not, add it).
+- **Queue discipline:** offline queue never purged (existing); bounded per-cycle drain (existing);
+  heartbeat collapse on batch (existing — now mostly moot for window/idle heartbeats, still
+  needed for extension web heartbeats).
+- **Disk:** WAL + `PASSIVE` checkpoint per flush (existing); add `PRAGMA wal_checkpoint`
+  cap via `journal_size_limit` so the WAL can't grow unbounded during long offline periods.
+
+### 16.5 Memory design (RAM < ~20 MB)
+
+- **Fixed caches:** the pid→exe `HashMap` in `window.rs` is currently unbounded — cap it
+  (e.g. 256 entries, evict-oldest on overflow). Exe-name map (`names.rs`) is static/loaded once.
+- **Prepared statements:** already used by the writer (`WriteStmts`) — keep; no per-op SQL text.
+- **Bounded ring:** 7-day cache ring + hourly purge (existing). Under event-driven capture the
+  row count is tiny (only real changes), so the ring stays a few MB at most. Optionally shrink
+  to 3 days if measurement shows the DB file is the RAM/disk hog — keep 7 d unless data says otherwise.
+- **Modest SQLite pragmas (existing, tuned):** `journal_mode=WAL`, `synchronous=NORMAL`,
+  `cache_size=-2000` (reduce from -4000 → ~2 MB page cache; measured impact on `/current`
+  latency must be checked — revert to -4000 if queries regress). Add `busy_timeout=2000`.
+- **Runtime:** keep tokio `worker_threads = 2` (api + relay); the hook thread is a plain OS
+  thread (no tokio cost). No jemalloc / no global allocators — default is fine at this scale.
+- **Allocation hygiene:** event-driven path removes the per-second `json!` heartbeat allocation;
+  reuse buffers where trivial, don't micro-optimize beyond that.
+
+### 16.6 Measurement / verification plan (prove the budgets)
+
+1. **Self-reported stats:** extend `GET /health` with `rss_kb` (via `K32GetProcessMemoryInfo`
+   working set), `cpu_ms_last_min` (delta of `GetProcessTimes` kernel+user over 60 s),
+   `wakeups_last_min` (instrumented counters: timer ticks, DB commits, HTTP posts), and
+   `queued_events`. This is the built-in verification harness.
+2. **External checks:** PowerShell `Get-Process activity-timer-agent | Select WorkingSet64, CPU`
+   and `Get-Counter '\Process(activity-timer-agent)\% Processor Time'`; Task Manager as fallback.
+3. **A/B protocol:** run old agent (1 s poll) and reworked agent side-by-side for 30 min
+   stationary-idle + 30 min active use each; record `/health` stats and `agent.db` size.
+   Accept when: stationary RSS < 20 MB, stationary CPU < 1 ms/min, wakeups < 10/min idle.
+4. **Battery:** optional long test — leave agent running on battery 1 h vs. agent off 1 h and
+   compare drain (or use `powercfg /energy` report). Proxy metric (wakeups/min) is the primary
+   acceptance criterion; battery test is confirmatory.
+5. **Regression guard:** all existing 54 agent tests must stay green; add unit tests for the
+   adaptive-cadence state machine and the event→segment mapping (pure functions, testable
+   without a live hook); live smoke test for the hook thread (focus-change + title-change
+   produce correct segments; safety poll re-syncs after a simulated stall).
+
+### 16.7 Zen browser note (Gecko → Firefox extension reuse; integration DEFERRED)
+
+- **Zen is Gecko-based** (a Firefox fork), so the existing **Firefox MV3 extension**
+  (`extension\firefox\`, built by `build-extension.ps1`) works on Zen unchanged — load via
+  `about:debugging#/runtime/this-firefox` → "Load Temporary Add-on" (same caveat as Librewolf:
+  temporary add-ons unload on Zen restart; permanent install later = AMO-signed zip, out of scope).
+- **Browser integration is DEFERRED for this rework.** Priority: the desktop collector
+  (window watcher) first — it already captures browser windows by app/title from the OS side.
+- **Reuse path when we do integrate:** Zen loads `extension\firefox\` → posts tab events to
+  `POST http://127.0.0.1:5600/api/v1/buckets/aw-watcher-web/events` (existing v1 contract, §6/§13)
+  → agent caches + relays. No new code required beyond the configurable port (already done in Phase 4).
+
+### 16.8 Phases & sub-agent assignments (DEFERRED until the in-flight idle-aware agent finishes)
+
+**Gate:** the currently-running agent task is still editing `agent\`. Do NOT start any of the
+phases below until that work has landed and `agent\src\` is re-read at kickoff — otherwise we
+will collide on `watchers/`, `db.rs`, `relay.rs`, `main.rs`.
+
+| Phase | Scope | Assignee | Deliverable |
+|---|---|---|---|
+| **E0 — Gate & re-survey** | Wait for idle-aware agent edits to land; re-read `agent\src\`; confirm no open file locks | orchestrator | go/no-go note appended to §15 log |
+| **E1 — Event-driven window watcher** | New `watchers/eventwin.rs`: dedicated thread, `SetWinEventHook(EVENT_SYSTEM_FOREGROUND + EVENT_OBJECT_NAMECHANGE scoped to foreground hwnd)`, message pump, mpsc → async task; segment open/close on events (no per-second heartbeats); bounded pid cache; 15–30 s safety poll backstop; UAC/hwnd==0 + lock-screen handling; pause silent | Q4SUB | replaces `window.rs` polling; unit tests for event→segment mapping; live focus/title-change smoke test |
+| **E2 — Adaptive idle watcher** | `idle.rs` cadence states (2 s active / 30 s idle per §16.3); new config keys; keep existing seed/clamp logic and tests | Q4SUB | adaptive idle polling; cadence unit tests |
+| **E3 — Batch/memory tuning + stats** | Relay idle-relaxation (30 s when quiet) + empty-queue skip; `cache_size=-2000` + `journal_size_limit` + `busy_timeout`; `/health` stats (`rss_kb`, `cpu_ms_last_min`, `wakeups_last_min`); allocation hygiene pass | Q4SUB | tuned relay/db + stats endpoint; existing tests green |
+| **E4 — Measurement & verification** | Run §16.6 A/B protocol; produce before/after table; amend §16.2 once `research\agent-efficiency-research.md` lands (or author it via a research sub-agent) | Q4SUB (+ research sub-agent for the research file) | verification report appended to §15; budgets met or gaps documented |
+
+Phases E1→E2→E3 are sequential (shared files); E4 after E3. All under binary
+`activity-timer-agent`; no contract changes (§6/§13 stay pinned).
+
+### 16.9 Status
+
+- [ ] §16 written (efficiency rework plan). Implementation **deferred** until the in-flight
+  idle-aware agent finishes editing `agent\` (file-conflict gate, §16.8 E0).
+- [ ] `research\agent-efficiency-research.md` — **pending**; must confirm/amend §16.2.
+
+---
+
+## 17 — Local agent as a downloadable .exe with a minimal setup website (v2.2)
+
+**Goal:** the user DOWNLOADS a single Rust binary — `activity-timer-agent.exe` — and RUNS it on
+their desktop (the old ActivityWatch installer experience). On first run (no saved config) the
+agent serves a **tiny localhost setup page**; after setup it serves a **simple status page**.
+There is NO full dashboard in the agent — the dashboard stays on the main server (§7). The
+agent's §16 efficiency budgets are reused unchanged: **< ~20 MB RAM, near-idle CPU when
+stationary, < 10 wakeups/min idle** (§16.1 — already measured at 11.2 MB RSS / 0 ms CPU/min /
+4–6 wakeups/min after the §16 rework; the setup/status pages add no timers and no steady-state
+cost — they only respond to requests).
+
+### 17.1 First-run detection & trigger condition
+
+Trigger (from the current `agent\src\config.rs` behavior): the agent enters **setup mode** when
+BOTH hold:
+
+1. `config::find_config_file()` finds **no `agent.toml`** (not in CWD, not next to the exe, not
+   two levels up), AND
+2. the resolved `api_key` is empty (today `main.rs` prints "NO api_key configured (local cache
+   only, relay disabled)" — setup mode replaces that dead-end state).
+
+With a config file present (or `--api-key` passed on the CLI), setup mode is OFF and the agent
+runs exactly as today — the existing `agent.toml`/CLI path keeps working unchanged.
+
+### 17.2 Setup flow — the minimal setup website
+
+- Agent serves on `127.0.0.1:<local_port>` (loopback only, unchanged bind):
+  - `GET /setup` — a minimal HTML form (single page, ~one file embedded via rust-embed):
+    **server host**, **server port**, **API key** (optional), **username**, **password**.
+  - `POST /setup` — the agent validates against the main server, then SAVES the config.
+  - `GET /` and `GET /status` — after setup, the root/status page replaces the setup form
+    (see 17.4). While unconfigured, `/` redirects to `/setup`.
+- **Validation sequence** (against the user-entered host:port, using the §5 server contract):
+  1. `GET http://host:port/api/v2/health` → server reachable? (fail → "server not reachable").
+  2. `POST /api/v2/auth/login` `{username, password}` → `200 {token, user}`; 401 → "bad
+     credentials". Display the returned `user.username` in the page so the user sees WHO owns
+     the data.
+  3. `GET /api/v2/auth/me` with `Bearer <token>` → confirms identity/role.
+  4. **API key**: if the user pasted an existing `atk_...` key, verify it with
+     `GET /api/v2/auth/me` + `Bearer <key>`. If the field is left EMPTY, the agent
+     **auto-creates a key** using the login session: `POST /api/v2/keys`
+     `{name: "agent-<hostname>"}` → the shown-once `atk_...` is captured by the agent and
+     persisted (never shown back in the browser).
+- **Saving:** the agent writes a standard `agent.toml` (same schema as `agent.example.toml`:
+  `server_host`, `server_port`, `api_key`, `device_id = "auto"`, `local_port`, plus the §16.3
+  cadence keys at defaults) **next to the executable** — `find_config_file()`'s exe-dir candidate
+  then matches on every later run, and `default_data_dir` resolves to `<exe dir>/db`. Setup also
+  records `setup_done` + setup timestamp in `agent.db` meta as a redundant marker. The page shows
+  "Setup saved — tracking started" and then swaps to the status view.
+- **Applying the config in-process:** `Config` is already `Arc<Config>`; on save the agent
+  replaces the arc contents (ArcSwap-style swap or re-resolve + restart of the relay/pause
+  tasks). Fallback if the swap proves fiddly: print "restart the agent to apply" — acceptable
+  for a double-click exe. Watchers' cadence keys are read once at spawn, so a restart is the
+  safe default; hot-swap is the polish.
+- **Security:** setup POST is loopback-only and rate-limited (e.g. 10/min); the API key is never
+  echoed back to the page after saving; `agent.toml` stays gitignored if the exe lives inside the
+  repo (it normally lives in the download/stable folder — see 17.5).
+
+### 17.3 Data attribution
+
+Events land under **the user owning the API key / the logged-in username**: the agent relays to
+`POST /api/v2/ingest` with `Authorization: Bearer atk_...`; the server scopes ingest to that
+key's `user_id` (§5.4 — never trust client-supplied user ids). The device row is registered under
+that user too, so the server UI shows the device + events for exactly that login. One exe per PC;
+the same exe on another PC with the same key joins the same user's device list (§5.5 devices).
+
+### 17.4 Post-setup status page (NOT a dashboard)
+
+`GET /` (or `/status`) renders one small page — a few cards, no charts:
+
+| Field | Source |
+|---|---|
+| Server reachable + server host:port | `RuntimeFlags.server_reachable` (relay/pause poller) |
+| Queued events | `db.queue_count()` |
+| Paused | `RuntimeFlags.paused` |
+| Device id / hostname / OS / tz | `AppState` (already on `/health`) |
+| RSS / CPU / wakeups last minute | §16.6 stats (already on `/health`) |
+| Agent port + version | `local_port`, `VERSION` — also tells the user what `agent_port` to set in extensions (§18) |
+
+The page polls the agent's own `/health` JSON every ~5 s with a few lines of vanilla JS — no new
+endpoints, no server round-trips from the browser. This is deliberately minimal: analytics,
+charts, categories, and history all live on the main server's UI (§7).
+
+### 17.5 Distribution — how the user obtains the .exe
+
+- **Build (documented):** `cargo build --release -p activity-timer-agent` →
+  `target/release/activity-timer-agent.exe` → rename/copy to `activity-timer-agent.exe`.
+  **Windows x86_64 only** (win32 watchers); no cross-platform build claimed.
+- **GitHub Release asset (recommended):** attach the exe to a release on
+  `aaryan-d/time-keep-` — manual `gh release create v2.2.0 activity-timer-agent.exe`, or a
+  GitHub Actions workflow (`windows-latest`, release build, upload asset). Users download from
+  the Releases page; no installer, no MSI — just run the exe (ActivityWatch-style simplicity).
+- **User experience:** download → double-click → browser opens `http://127.0.0.1:5600/setup`
+  (agent prints the URL on launch) → fill in host/port/key/username/password → tracking starts.
+- **Autostart:** existing `scripts\autostart.ps1` (renamed binary path) — update it to point at
+  the downloaded exe location; document a Startup-folder shortcut as the no-script alternative.
+- **Upgrades:** replacing the exe keeps `agent.toml` + `agent.db` (exe dir / data dir), so setup
+  survives upgrades; recommend keeping the exe in a stable folder (e.g. `%LOCALAPPDATA%\ActivityTimer\`).
+
+### 17.6 Phases & sub-agent assignments
+
+| Phase | Scope | Assignee | Deliverable |
+|---|---|---|---|
+| **S1 — Setup website + first-run flow** | `api.rs`: `/setup` page + `POST /setup` (validate via §5 login/me/keys, auto-create key when empty), config writer (agent.toml next to exe + `setup_done` meta), in-process config apply (or restart prompt), `/status` minimal page; setup-mode trigger in `main.rs`; rate-limit the POST; unit tests for validation-failure paths + config file written in the exact `agent.example.toml` schema | **Q4SUB** | setup/status routes live; fresh exe with no config reaches setup page; saved toml is re-readable by `config::resolve()` |
+| **S2 — .exe packaging + release** | release build script (`scripts\build-agent-exe.ps1`: build → rename → copy out), GitHub Release asset via `gh` (or Actions workflow), update `scripts\autostart.ps1` + README download/run instructions | **Q4SUB** | `activity-timer-agent.exe` downloadable from the repo's Releases; autostart script matches the exe path |
+| **S3 — Live verification** | fresh exe, no config → setup page → login validation → key auto-created → agent.toml written → relay delivers events under the logged-in user (server UI shows device + events); status page fields correct; budgets re-measured (§16.1 unchanged) | **Q4SUB** | end-to-end report appended to §15; `/health` stats still within budgets |
+
+S1 → S2 → S3 sequential (S2 packages what S1 builds). No contract changes: §6/§13 stay pinned;
+the setup/status routes are agent-local additions, and the CLI/`agent.toml` precedence
+(`CLI > file > defaults`) is untouched.
+
+### 17.7 Status log
+
+- [ ] 2026-12-15: §17 written — downloadable-exe agent + minimal localhost setup/status website
+  (validated login + API key, attribution under the logged-in user, GitHub Release distribution).
+  Implementation **pending** (phases S1–S3, Q4SUB). §16 budgets reused unchanged.
+
+---
+
+## 18 — Browser / extension integration process (Librewolf, Opera, **Zen**)
+
+**Ordering (user requirement): browser integration comes AFTER the desktop agent (.exe).** The
+agent must be built, downloaded, and set up (§17) before any extension matters — extensions post
+tab events to the LOCAL agent only, never to the server directly (§3.3, unchanged).
+
+### 18.1 Browser matrix — which extension folder each browser loads
+
+| Browser | Engine | Extension folder | Load method |
+|---|---|---|---|
+| **Librewolf** | Gecko (Firefox fork) | `extension\firefox\` | `about:debugging` → Load Temporary Add-on |
+| **Zen** | **Gecko-based (Firefox fork)** | `extension\firefox\` — **unchanged, no new code** | `about:debugging` → Load Temporary Add-on (same as Librewolf) |
+| **Opera** | Chromium | `extension\chrome\` | `opera://extensions` → Developer mode → Load unpacked |
+
+Zen needs **zero new code**: it is Gecko-based, so the existing Firefox MV3 extension
+(`extension\firefox\`, built by `build-extension.ps1`) loads on it unchanged — per §16.7. The
+temporary-add-on caveat applies identically: **temporary add-ons are removed when the browser
+restarts** — re-load after every restart. Permanent install later = zip the `firefox/` folder and
+submit to AMO for signing (out of scope; noted in guides).
+
+### 18.2 Extension ↔ agent wiring (already implemented in Phase 4 — reused as-is)
+
+- `background.js` posts to `POST http://127.0.0.1:<agent_port>/api/v1/buckets/aw-watcher-web/events`
+  where `agent_port` is configurable in `storage.local` (**default 5600**, live retarget via
+  `storage.onChanged`). The agent's port is whatever `local_port` says in `agent.toml` — the §17
+  status page displays it so the user can copy it into the extension's port setting.
+- Buffering/retry against the agent is unchanged; the agent itself relays to the server (§3.2/§6).
+- Popup widget reads the agent's `/api/v1/current` + `/api/v1/summary` — unchanged.
+- Manifests unchanged (Firefox `background.scripts` MV3 / Chromium `service_worker` MV3);
+  explicit `host_permissions` for `http://127.0.0.1:*` remain (Librewolf's hardened policies and
+  Chromium local-address gating are covered by that declaration).
+
+### 18.3 Step-by-step install guides (per browser)
+
+**Step 0 — build (always first, all browsers):**
+```powershell
+cd "E:\projects\time usage tracker"
+powershell -ExecutionPolicy Bypass -File extension\build-extension.ps1
+```
+Outputs loadable folders `extension\firefox\` (Librewolf + Zen) and `extension\chrome\` (Opera).
+
+**Step 0.5 — agent prerequisite (all browsers):** the §17 exe is downloaded, run, and set up
+(`agent.toml` saved, relay active). Confirm with `curl http://127.0.0.1:5600/health` →
+`{ok:true, server_reachable:true}`.
+
+**Librewolf:**
+1. `about:debugging#/runtime/this-firefox` → **Load Temporary Add-on…** → select
+   `extension\firefox\manifest.json`.
+2. Toolbar icon → popup shows current site + today's totals (agent `/current` + `/summary`).
+3. Verify: open a website → agent `/health` shows it flowing; server-side event appears after the
+   agent's ~10 s forward flush under the setup user (§17.3).
+4. Caveat: re-load after every Librewolf restart (temporary add-on).
+5. Privacy: `resistFingerprinting` does not block localhost fetches; if a hardened policy blocks
+   extension network access, allowlist the extension id (§9 notes carry over).
+
+**Zen (Gecko — identical to Librewolf):**
+1. `about:debugging#/runtime/this-firefox` → **Load Temporary Add-on…** → select
+   `extension\firefox\manifest.json` (same built folder — no Zen-specific build exists).
+2. Same popup + verification steps as Librewolf.
+3. Caveat: temporary add-ons unload on **Zen restart** — re-load after every restart; permanent
+   install later = AMO-signed zip (out of scope).
+4. Note: Zen's privacy defaults are stricter than stock Firefox; the extension's explicit
+   `127.0.0.1` `host_permissions` are the exemption path — if tab events don't arrive, check the
+   browser's network/content-block settings for the extension id (same check as Librewolf step 5).
+
+**Opera (Chromium):**
+1. `opera://extensions` → enable **Developer mode** → **Load unpacked** → select
+   `extension\chrome\`.
+2. Same popup + verification steps.
+3. Recent Chromium builds gate local-address access; extensions with explicit localhost
+   `host_permissions` are normally exempt — verify if data isn't arriving (§9 note).
+4. After code changes: refresh icon on the extension (no restart caveat — unpacked persists).
+
+**Verification checklist (every browser):**
+- Agent `/health` reachable and `server_reachable:true`.
+- Popup widget shows the open site (agent-side, instant).
+- Agent `/api/v1/summary` includes the site within seconds (local cache).
+- Server-side: event appears in the server UI under the §17 setup user within ~10 s (relay flush),
+  with domain/site enrichment applied.
+
+### 18.4 Phases & sub-agent assignments
+
+| Phase | Scope | Assignee | Deliverable |
+|---|---|---|---|
+| **B1 — Guides: Zen + per-browser README** | Add the Zen section (Gecko reuse, temporary-add-on restart caveat, stricter-privacy check) to `extension\README` + a §18-style guide in plan; confirm `build-extension.ps1` output is unchanged (no Zen-specific build needed); document the agent-port source (`agent.toml` `local_port` / §17 status page) | **Q4SUB** | updated extension README + guide; build script re-verified |
+| **B2 — Live per-browser verification** | Load the built folders into Librewolf, Zen, and Opera against the live §17 agent; run the §18.3 verification checklist on each; record results | **Q4SUB** | three-browser verification report appended to §15 |
+
+B1 and B2 run only after §17 (S1–S3) lands — the ordering requirement. No new agent endpoints
+and no manifest changes are expected; if Zen's privacy defaults block the localhost POST, the fix
+is documentation/allowlisting, not code.
+
+### 18.5 Status log
+
+- [ ] 2026-12-15: §18 written — browser integration process incl. **Zen** (Gecko → reuses
+  `extension\firefox\` unchanged via `about:debugging`, temporary-add-on restart caveat), Opera
+  via `extension\chrome\`, agent-port config (`storage.local`, default 5600), per-browser install
+  guides + verification checklist. Integration runs **after** the §17 desktop agent (.exe).
+  Implementation **pending** (phases B1–B2, Q4SUB).
+
+---
+
+## 19 — Extension target modes, authoritative dedupe, port separation, Librewolf release/install (v2.3)
+
+**Scope:** amends the §3.3/§18 rule "extensions post to the LOCAL agent only, never to the server
+directly" — the extension gains a second, opt-in target mode (DIRECT to the main server) plus a
+**server-authoritative dedupe** so browser time is never recorded twice when the agent AND the
+extension are both active. Port separation and the Librewolf release/install path are formalized.
+Everything above (§1–§18) stays intact; this section only ADDS behavior. Verified against the
+current code first: `extension\background.js` (event-driven, `agent_port` via `storage.local`,
+default 5600), `server\src\api\analytics.rs` (query-time browser cancel-out already implemented),
+`agent\src\extension.rs` (live cancel-out stamp).
+
+### 19.1 Extension target modes (storage.local, live-switchable)
+
+Two modes, one codebase (`background.js` + `popup.js`):
+
+| Mode | storage.local keys | Event POST | Popup reads |
+|---|---|---|---|
+| **agent** — DEFAULT (existing, unchanged) | `agent_port` (default 5600) | `POST http://127.0.0.1:<agent_port>/api/v1/buckets/aw-watcher-web/events` | agent `/api/v1/current` + `/api/v1/summary` |
+| **server** — DIRECT (new, opt-in) | `target_mode="server"`, `server_host`, `server_port` (default 5600), `api_key` (`atk_...`), `device_id` | `POST http://<server_host>:<server_port>/api/v2/ingest` with `Authorization: Bearer <api_key>`, body `{device:{id,hostname,os}, events:[{bucket:"aw-watcher-web", timestamp_ms, duration_ms, data}]}` — the EXISTING §5.4 shape, no new endpoint | server `/api/v2/current` + `/api/v2/summary` with the same Bearer key |
+
+- `target_mode` absent → `"agent"` → today's behavior untouched (backward compat). Live retarget
+  via the existing `storage.onChanged` hook: switching mode/host/port takes effect immediately;
+  buffered events retry against the NEW target.
+- Direct-mode device block: `device.id` = a stable per-install id persisted in `storage.local`
+  (`ext-<brand>-<random hex>` generated on first run); `hostname`/`os` best-effort from the UA or
+  omitted (both optional in §5.4). CORS is permissive on `/api/v2/*` (§5 base), so cross-origin
+  POSTs from the extension work against a remote server.
+- **Pause awareness:** the server ignores ingest while paused and returns `paused:true` (§5.4) —
+  the extension must stop sending while that flag is set (mirrors the agent's 503-buffer).
+- **Dedupe alignment (important):** when the desktop agent is ALSO running on the same machine,
+  set the extension's `device_id` to the SAME id the agent reports (agent `/health` `device_id`,
+  the §17 status page, or server `/api/v2/devices`). Otherwise the agent's browser-app rows
+  (device A) and the extension's web rows (device B) sit on different devices, neither cancels the
+  other (§19.2 is device-scoped), and browser time could be double-counted. Documented in README.
+- **Security note:** the API key lives in `storage.local` (the browser profile) — same exposure
+  class as the agent's gitignored `agent.toml`; never committed, never echoed into the popup UI.
+- §18 ordering rule AMENDED here: agent-first (§17 setup → §18 install) remains the DEFAULT and
+  recommended path; direct mode is for agent-less machines / pointing the extension straight at a
+  remote server.
+
+### 19.2 Authoritative dedupe on the SERVER (the server decides which source wins)
+
+Requirement: when web (extension) events exist for a device+interval, the desktop browser-app row
+is **superseded** — excluded from summaries/timeline/top-apps — and `/current` prefers the web
+entry. Browser time is never recorded twice when agent + extension are both active.
+
+Already in the code (verified):
+- **Agent-side live cancel-out** (`agent\src\extension.rs` + `watchers\window.rs`): a successful
+  web ingest stamps `LAST_WEB_EVENT_MS`; while it is < 120 s old the window watcher SKIPS emitting
+  a generic browser-app row → no double-record at INGEST time in agent mode.
+- **Server-side query-time cancel-out** (`server\src\api\analytics.rs`): `web_intervals_by_device`
+  (merged web intervals per device) + `effective_intervals` subtract same-device web intervals
+  from browser-exe window rows (`is_browser_app`) before idle-clipping — already applied to summary
+  (`by_app`/`total_ms`/categories), timeline, daily/heatmap/sunburst/trends and weekly insights.
+  Works retroactively on historical rows and covers data ingested before the agent cancel-out.
+
+What §19 ADDS (the "authoritative" part):
+1. **`/current` prefers web:** when the latest rows for a device include BOTH a browser-app
+   (window) row and a web row, the WEB row wins regardless of recency (today `/current` is
+   newest-starttime-first). Rationale: the extension's URL-level data (site/detail/browser) is
+   strictly richer than a generic "Chrome" app row.
+2. **Supersede semantics pinned by tests:** for any device+interval covered by web events, the
+   browser-app row contributes 0 ms in EVERY consumer (summary by_app/total, timeline, top-apps,
+   export) — add unit + e2e tests that pin it (browser row + covering web row on one device →
+   browser excluded everywhere, web counted once).
+3. **Direct-mode parity:** in direct mode there is NO agent-side cancel-out (the extension talks
+   to the server itself) — the server's query-time cancel-out is the ONLY guard, so the
+   device-id alignment from §19.1 is mandatory; e2e test: agent browser-app rows + extension web
+   rows on the SAME device id → exactly one source counted.
+4. **Never double-recorded:** agent mode = suppress at ingest (agent) + cancel at query (server),
+   belt-and-suspenders; direct mode = cancel at query (server, aligned device id). Either way each
+   browser interval lands in exactly one source.
+
+### 19.3 Port separation (agent vs server, co-location rule)
+
+| Component | Port | Notes |
+|---|---|---|
+| Agent `local_port` | **5600** default | loopback `127.0.0.1` bind only; `agent.toml` / §17 setup page |
+| Server (bare/remote) | **5600** default | binds `0.0.0.0` (§5 base, `server\src\main.rs --port`) |
+| Server (Docker) | **18445 → 5600** mapped | `docker-compose.yml` |
+| Extension target port | `agent_port` default **5600** (agent mode) / `server_port` (server mode) | `storage.local` |
+
+**Co-location rule:** when agent + server run on the SAME machine they must not share a port —
+agent stays **5600**, server moves to **5601** (or runs via Docker on 18445). The agent binds
+loopback, the server binds 0.0.0.0; a collision makes one bind fail at startup. Document the rule
+in README + the §17 status page (which already shows `local_port` so the user knows what
+`agent_port` to set in the extension).
+
+**host_permissions caveat (hard):** both manifests declare
+`host_permissions: ["http://localhost:5600/*", "http://127.0.0.1:5600/*"]` — port **5600 only**.
+Any non-default port (agent on 5601, direct-to-server on 5601/18445, or a non-loopback server
+host) requires editing `manifest.firefox.json` + `manifest.chrome.json` `host_permissions` and
+re-running `build-extension.ps1` — otherwise the browser blocks the POST. This is already the
+documented caveat in `extension\README` ("Where the agent port comes from"); §19 extends it to the
+direct-mode server port.
+
+### 19.4 Extension detail efficiency (event-driven, super-efficient budget)
+
+- **No polling** (already true — keep it): `tabs.onActivated` + `tabs.onUpdated` on the active tab
+  only, 500 ms URL debounce, heartbeats capped at 30 s, one 60 s alarm for re-check + queue retry.
+  No new timers, no periodic fetch loops. MV3 survival: listeners registered synchronously at top
+  level, state persisted to `storage.local`, rehydrated on worker restart.
+- **URL → channel/subreddit/account enrichment is SERVER-SIDE** (`server\src\names.rs`
+  `detail_from_url` / `enrich_web_event`: YouTube `@handle` / `/channel/UC…` → channel,
+  `reddit.com/r/<sub>` → subreddit, X/Twitter `@user` → account, Twitch → channel). The extension
+  ships raw `{url, title, browser}` only; domain/site/detail enrichment happens at ingest — the
+  known-site list grows server-side with NO extension update needed.
+- Budget (same doctrine as §16, applied to the extension): `background.js` stays ~320 lines, zero
+  deps, one serialized POST chain, bounded queue (500), coalesced heartbeats (same timestamp+data →
+  merge-on-ingest folds them into one growing row). The popup is on-demand (opens on click; 5 s
+  fetch timeouts; a 1 s local tick only re-renders the duration readout — no network).
+
+### 19.5 Librewolf release + install (pointer, not duplication)
+
+- **Release artifact:** `build-extension.ps1` outputs `extension\firefox\` (manifest.firefox.json
+  copied as `manifest.json` + shared `background.js`/`popup.*`) — that built folder IS the
+  Librewolf release. Ship the folder; permanent install later = zip it for AMO signing (out of
+  scope, noted in §9/§18). Build script output is unchanged by §19 (same shared files, same
+  manifests — only the port caveat documentation grows).
+- **Install:** Librewolf → `about:debugging#/runtime/this-firefox` → **Load Temporary Add-on…** →
+  select `extension\firefox\manifest.json`.
+- **Restart caveat:** temporary add-ons are REMOVED when Librewolf restarts — re-load after every
+  restart (identical for Zen). Opera unpacked loads persist (refresh icon after code changes).
+- **Guide pointer:** the full per-browser steps live in `extension\README.md` (Librewolf/Zen/Opera
+  sections) and plan §9 / §18.3 — §19 does not re-document them; it only adds the target-mode
+  settings and the port caveat to those guides.
+
+### 19.6 Phases & sub-agent assignments
+
+| Phase | Scope | Assignee | Deliverable |
+|---|---|---|---|
+| **X1 — Extension target modes** | `background.js`: `target_mode`/`server_host`/`server_port`/`api_key`/`device_id` storage keys; direct POST to `/api/v2/ingest` with Bearer + `paused:true` awareness; live retarget hook; `popup.js` reads whichever target it points at (agent v1 endpoints vs server v2 + key); manifests unchanged (caveat documented); `node --check` + stubbed-runtime smoke tests (agent default, server mode, live switch) | **Q4SUB** | both modes verified against a live agent + live server |
+| **X2 — Authoritative dedupe (server)** | `/current` web-over-app preference; unit/e2e tests pinning supersede semantics (covered interval → browser row excluded from summary/timeline/top-apps; one source per interval); device-id alignment e2e (agent + extension, same device) | **Q4SUB** | dedupe verified live; tests green |
+| **X3 — Port separation docs** | co-location rule (agent 5600 / server 5601, Docker 18445) + host_permissions edit procedure for non-default ports, written into README + §17 status-page hint + extension README | **Q4LITE** (docs) | updated docs; no port-collision surprise |
+| **X4 — Librewolf release/install guide refresh** | pointer section in `extension\README` (built folder = release, temporary add-on, restart caveat, target-mode + port caveats); confirm `build-extension.ps1` output unchanged | **Q4LITE** (docs) | refreshed guide pointers |
+
+Ordering: X2 is server-side and testable against seeded data immediately; X1 → X2 e2e (direct-mode
+dedupe needs X1's device-id story); X3/X4 docs run alongside. NO §5/§6 contract changes: direct
+mode reuses the existing §5.4 ingest shape; the agent contract and v1 shapes stay pinned.
+
+### 19.7 Status log
+
+- [ ] 2026-12-16: §19 written — extension target modes (agent default / DIRECT-to-server via
+  `storage.local` host+port+API key), server-authoritative dedupe (web events supersede
+  browser-app rows for device+interval; `/current` prefers web; browser time never double-counted
+  when agent + extension both active), port separation (agent 5600 / server 5600 bare / 18445
+  Docker / 5601 co-located; host_permissions caveat for non-default ports), event-driven extension
+  efficiency + server-side URL→detail enrichment, Librewolf release/install pointer.
+  Implementation **pending** (phases X1–X4: code Q4SUB, docs Q4LITE).
+
+---
+
+## 20 — Audit fix plan (2026-12-16)
+
+Consolidated from three read-only audits (server = Q4B, extension = Q4LITE, agent = Q4SUB).
+Prioritized: P1 = data-loss / accuracy / security, P2 = robustness / performance, P3 = consistency / docs.
+
+### 20.1 Server fixes (Q4B — `server\` + `ui\` hero)
+P1:
+- S1 include open (dur-0) segments in ALL range analytics (mirror `current_elapsed`, cap by device `last_seen`): summary/timeline/daily/heatmap/sunburst/trends/insights/goals/export + the idle union; tests. (Most impactful gap.)
+- S2 login rate limit: do NOT trust `X-Forwarded-For` unless behind a configured proxy; use `ConnectInfo`; add per-username limit.
+- S3 password reset invalidates that user's sessions.
+- S4 merge by `(user,device,bucket,starttime_ms)` equality instead of "stream last row".
+- S5 honor (or drop) the `category` param on `/analytics/daily` + `/analytics/trends`.
+P2:
+- S6 add `events(user_id, endtime_ms)` index; bound/stream large exports.
+- S7 reader pool / per-request connections (WAL concurrent readers).
+- S8 generalize column migrations (protect `categories.productivity` + future columns).
+- S9 validate ingest `tz_offset_min` range (else NULL/400).
+- S10 `spawn_blocking` around argon2 hash/verify.
+- S11 allow `browser` (and future enrichment keys) as detail-like extras in late-detail merge.
+- S12 evaluate or drop goal `schedule`.
+- S13 delete or fence off dead SQL aggregation fast paths.
+P3:
+- S14 consistent custom-bucket policy; `day_start_hour` in week/month bounds; soften stale-web `/current`.
+- S15 reconcile plan §5 shapes (wrappers) or update plan; add `--tz`/`TZ` or document Docker-UTC; true `rejected` counts; cap future timestamps.
+- S16 CSV injection guard; bootstrap-admin hardening; purge expired sessions in retention loop.
+- UI hero: render "site — detail" when `detail` present (currently site-only).
+
+### 20.2 Agent fixes (Q4SUB — `agent\`)
+P1:
+- A1 paused-response HOLDS the queue (no `queue_delete`) + test (mirror device_disabled).
+- A2 exit-while-paused must not re-extend an already-closed segment (`closed` flag).
+- A3 suspend/sleep onset timestamp + onset token; resume closes open segment AT onset (sleep not credited to last app).
+P2:
+- A4 `/current` latest-start-first mirror of server (supersede only when browser-overlap).
+- A5 server-only pause flag comparison (`server_paused()` getter).
+- A6 setup CSRF: Origin/Referer host check or per-run nonce; gate re-setup.
+- A7 char-safe hostname truncate (no panic under `panic=abort`).
+- A8 http_client: connect inside one timeout; cap response body.
+- A9 hook drain re-checks shutdown (PeekMessage loop).
+- A10 fall back to polling on unexpected hook-thread death.
+- A11 device_disabled hold gets backoff (no forever re-POST).
+- A12 bind before tray spawn; MessageBox on fatal GUI-mode startup errors.
+- A13 surface DB-writer send failures (health field / tray).
+P3:
+- A14 tz offset round to nearest minute.
+- A15 HookController closed-handle hygiene.
+- A16 document missing §13 v1 routes + dead `idle_threshold` writer + 503-while-paused deviation.
+- A17 align agent/server idle-overlap (effective end) or document divergence.
+
+### 20.3 Extension fixes (Q4LITE — `extension\`)
+P1:
+- E1 `device_disabled:true` HOLDS the queue (parity with agent relay) + test.
+- E2 `yt-channel.js` set `reportedUrl` AFTER send resolves + `.catch()` unsets/retries.
+- E3 clamp `maybeHeartbeat` duration (`Math.max(0,…)`, skip if `now<start`) — no negative-duration 400 loop.
+P2:
+- E4 openSeq guard hole: `seqAtReceipt==null` + no url → treat stale (skip).
+- E5 worker-restart forces first emit (not heartbeat-gated).
+- E6 pause not treated as pump failure (skip forced re-align).
+- E7 verify `tabs.query({currentWindow})` per-browser; prefer windowId-driven if flaky.
+P3:
+- E8 remove stale README "agent /current lacks detail" passages; add `yt-channel.js` to build list.
+- E9 popup Today bars slice per-kind (5 sites + 5 apps) not combined.
+- E10 offline message differentiate 401/permission vs network.
+- E11 server-mode device `hostname` best-effort or document omission.
+- E12 unused reddit/x/twitch host_permissions: comment or drop.
+- E13 smoke-test cases for E1/E3/E4.
+
+### 20.4 Phases + assignment
+- **Fix-S (Q4B):** server P1→P2→P3 + ui hero render. Boundary `server\` + `ui\`.
+- **Fix-A (Q4SUB):** agent P1→P2→P3. Boundary `agent\`.
+- **Fix-E (Q4LITE):** extension P1→P2→P3. Boundary `extension\`.
+Order within each: P1 first (data loss / accuracy / security), then P2, then P3. Tests green per
+component; rebuild agent exe + server image + reload extension after fixes land.
+
+### 20.5 Status log
+- [ ] 2026-12-16: §20 audit fix plan written; Fix-S/Fix-A/Fix-E dispatched (P1 first).

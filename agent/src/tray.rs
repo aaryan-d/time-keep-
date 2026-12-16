@@ -123,14 +123,21 @@ unsafe fn tray_main(port: u16, runtime: Arc<RuntimeFlags>, quit_tx: mpsc::Sender
     // Publish the real OS thread id so TrayHandle::stop() can wake this loop.
     thread_id.store(GetCurrentThreadId(), Ordering::Relaxed);
 
-    // Add the tray icon (system application icon — no asset to ship).
+    // Add the tray icon. Prefer the branded icon embedded by build.rs (resource
+    // id 101); fall back to the system icon so the tray never breaks.
     let mut nid: NOTIFYICONDATAW = std::mem::zeroed();
     nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
     nid.hWnd = hwnd;
     nid.uID = TRAY_ID as u32;
     nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
     nid.uCallbackMessage = TRAY_CALLBACK;
-    nid.hIcon = LoadIconW(std::ptr::null_mut(), IDI_APPLICATION);
+    // MAKEINTRESOURCE(101): the embedded icon's resource id as a pointer (high
+    // word zero). Fall back to the system icon if the branded one can't load.
+    let mut h_icon = LoadIconW(hinst, 101 as *const u16);
+    if h_icon.is_null() {
+        h_icon = LoadIconW(std::ptr::null_mut(), IDI_APPLICATION);
+    }
+    nid.hIcon = h_icon;
     fill_tip(&mut nid.szTip, TOOLTIP);
     if Shell_NotifyIconW(NIM_ADD, &nid) == 0 {
         eprintln!("[tray] Shell_NotifyIconW(NIM_ADD) failed — running without a tray icon");

@@ -1,6 +1,6 @@
 [package]
 name = "activity-timer-agent"
-version = "2.2.4"
+version = "2.2.5"
 edition = "2021"
 description = "Activity Timer local agent: Win32 watchers + local SQLite cache + offline forward queue + relay to the main server (plan.md v2 §3.2/§6)"
 
@@ -46,6 +46,11 @@ windows-sys = { version = "0.59", features = [
     "Win32_Security",                   # CreateEventW's SECURITY_ATTRIBUTES parameter (shutdown event)
     "Win32_Graphics_Gdi",               # WNDCLASSW's HBRUSH field type (hidden window class)
 ] }
+
+# Build-time only — embeds icon.ico as the Windows icon resource (see build.rs).
+# Adds nothing to the runtime dependency graph.
+[build-dependencies]
+winresource = "0.1"
 
 [dev-dependencies]
 tower = "0.5"

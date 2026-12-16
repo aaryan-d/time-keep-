@@ -256,3 +256,17 @@ When a site (or a YouTube channel) doesn't show up, verify the chain in order:
    Librewolf/Zen: `about:debugging` → reload (or remove + re-load); Opera:
    `opera://extensions` → refresh. A stale build/add-on is the most common cause of
    "my change didn't appear".
+## Permanent install (survives restarts)
+
+Temporary add-ons (about:debugging) are removed on every browser restart. For a PERMANENT install:
+
+**Librewolf / Zen (Firefox/Gecko):**
+1. Run `extension\make-extension-xpi.ps1` ? produces `extension\firefox.xpi`.
+2. `about:config` ? set `xpinstall.signatures.required` = `false` (allows local unsigned installs).
+3. `about:addons` ? "Install Add-on From File..." ? pick `extension\firefox.xpi`.
+   The extension is now installed permanently and stays across restarts.
+(Alternative signed route: submit the xpi to AMO as unlisted, then install the signed build.)
+
+**Opera (Chromium):** `opera://extensions` ? Developer mode ? Load unpacked ? `extension\chrome\` folder. Unpacked loads persist across restarts (no signature needed). `extension\chrome.zip` is the folder zip if you prefer.
+
+Note: after any code change, rebuild (`build-extension.ps1` / `make-extension-xpi.ps1`) and reinstall the xpi (or refresh the unpacked Opera load).

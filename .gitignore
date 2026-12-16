@@ -25,3 +25,7 @@ agent.toml
 # OS / editor noise
 Thumbs.db
 Desktop.ini
+
+# Extension build artifacts
+extension/*.xpi
+extension/chrome.zip

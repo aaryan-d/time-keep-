@@ -1,0 +1,23 @@
+# Keep the build context small and avoid leaking runtime secrets.
+.git
+.gitignore
+target/
+*/target/
+server/target/
+agent/target/
+data/
+server/data/
+agent/db/
+*.db
+*.db-wal
+*.db-shm
+*.log
+agent.toml
+research/
+design-system/
+extension/
+src/
+README.md
+plan.md
+Dockerfile
+.dockerignore
