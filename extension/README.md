@@ -38,13 +38,13 @@ unchanged. The temporary-add-on restart caveat applies identically (see the Zen 
 
 | File | Purpose |
 |---|---|
-| `background.js` | Shared tracking logic (WebExtension API; `browser ?? chrome`) — posts tab events to the configured target (agent or server); attaches YouTube `/watch` channel NAME supplied by the `yt-channel.js` content script (visible text only — never @handles/IDs); closes the web row when the browser window loses focus and reopens it on focus-regain |
+| `background.js` | Shared tracking logic (WebExtension API; `browser ?? chrome`) — posts tab events to the configured target (agent or server); attaches YouTube `/watch` channel NAME supplied by the `yt-channel.js` content script (visible text only — never @handles/IDs), with a guarded-but-relaxed attach guard and a heartbeat/alarm retry-read for pages still lacking detail; closes the web row when the browser window loses focus and reopens it on focus-regain |
 | `yt-channel.js` | **Content script** registered for `https://www.youtube.com/*` + `https://youtube.com/*` (run_at document_idle). Reads the channel NAME — PRIMARY from `window.ytInitialData` (the `/watch` owner-renderer title; read-only, no network/hooks), with robust DOM selectors as fallbacks — and sends `{type:"yt-channel", channel, url}` to the background. SPA navigation is detected three ways — wrapped `history.pushState`/`replaceState`, a ~2 s `location.href` poll safety net, and a live MutationObserver — so EVERY video re-reports once per page URL (fixes the old bug where the channel was lost on the second+ video); ytInitialData is FROZEN across SPA navigation, so it is trusted only when its videoId matches the URL's `v=` (freshness gate), and after a URL change the DOM is trusted only once the page re-renders (stale-owner guard — the old owner area is never stamped onto the new video); the report is stamped only AFTER the background send resolves, so a failed send retries on a later re-check |
 | `popup.html` / `popup.js` / `popup.css` | Dark toolbar widget: current activity + today's top sites/apps, read from the configured target. The Current line shows the channel when present (`YouTube — <channel>`); Today bars also render `name — detail` when a `by_site` row carries detail — so you can verify extraction directly |
 | `manifest.firefox.json` | Librewolf **and Zen** manifest (MV3, `background.scripts`, gecko id `time-usage-tracker@local.dev`, `content_scripts` for yt-channel.js) |
 | `manifest.chrome.json` | Opera/Chromium manifest (MV3, `service_worker`, `content_scripts` for yt-channel.js) |
 | `build-extension.ps1` | Produces loadable `firefox\` and `chrome\` folders — manifest as `manifest.json` + shared `background.js`, `yt-channel.js`, `popup.html`, `popup.js`, `popup.css` |
-| `smoke-test.mjs` | Stubbed-runtime tests for the target modes + YouTube `/watch` channel-name extraction (content-script message attach + fake-DOM candidate tiers) + focus-based resume (`node extension\smoke-test.mjs`) — not shipped in the built folders |
+| `smoke-test.mjs` | Stubbed-runtime tests for the target modes + YouTube `/watch` channel-name extraction (content-script message attach + fake-DOM candidate tiers) + guard-relaxation scenarios (rehydrated-state acceptance, cross-page rejection, url-churn acceptance) + heartbeat/alarm retry-read + focus-based resume (`node extension\smoke-test.mjs`) — not shipped in the built folders |
 
 ## Target-mode configuration (storage.local)
 
@@ -243,13 +243,21 @@ node extension\smoke-test.mjs   # stubbed-runtime target-mode + channel-extracti
   stamped value is always a clean NAME (e.g. `"vlogbrothers"` — never `"@vlogbrothers"` or `"UCh…"`).
   The background holds the page's FIRST event until detail arrives or a 2.5 s deadline passes, so all
   events of the page carry identical data and merge-on-ingest folds them into ONE row — no
-  duplicate/overlapping rows. Attach is GUARDED so a late message from an older video can't stamp the
-  wrong channel onto a newer page: the message's `url` must match the open page (openSeq-at-receipt is
-  the fallback when the url is absent — and a message received with NO state at receipt, or whose
-  receipt-time seq no longer matches, is treated stale and skipped); a second message for the same page
-  is ignored (first clean value wins). At the deadline a one-shot `tabs.executeScript` fallback read
-  re-reads the DOM, which recovers detail on RE-OPENS (focus-regain / title-change / worker-restart)
-  where the content script won't re-report for an already-reported URL. Every failure (no message,
+  duplicate/overlapping rows. Attach is GUARDED — but RELAXED — so a late message from an older video
+  can't stamp the wrong channel onto a newer page WITHOUT dropping legitimate messages: a url-bearing
+  message is rejected only when it is genuinely cross-page (different host / different `v=` video id);
+  url churn that doesn't change the video (the `&t=` playback marker) is accepted. A url-less message
+  is skipped only when NO state existed at receipt (E4) or its receipt-time openSeq no longer matches;
+  a rehydrated state WITHOUT openSeq (older-version persistence) can't run the seq check, so its
+  messages are accepted. A second message for the same page is ignored (first clean value wins).
+  At the deadline a one-shot `tabs.executeScript` fallback read re-reads the DOM, which recovers
+  detail on RE-OPENS (focus-regain / title-change / worker-restart) where the content script won't
+  re-report for an already-reported URL. **Intermittent-loss retry:** the content-script message path
+  can still lose detail (MV3 worker races, rehydrated state, guard drops) and the deadline read is
+  one-shot — so EVERY ~30 s heartbeat pass and the 60 s alarm ALSO retry that read for a `/watch` page
+  whose open event still lacks detail. When a retry yields a channel it is attached to the open event
+  (re-emit SAME `timestamp_ms` + data+detail, so the agent/server late-detail merge folds it into the
+  existing row) and retries STOP for that page (per-tab `detailObtained`). Every failure (no message,
   empty read, failed fallback) falls back to URL-only. reddit/x/twitch need no DOM read: their URLs
   already parse to subreddit/account/channel (the mechanism is table-driven in `background.js` if
   another host ever needs it).

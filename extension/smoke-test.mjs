@@ -38,12 +38,19 @@
  *      (no forced device-id re-align — E6).
  *  14. E3 — heartbeat never emits a negative duration: state whose start is in the
  *      future (clock skew) is skipped, not POSTed (no negative-duration 400 loop).
- *  15. E4 — a url-less detail message received with a MISSING receipt-time seq
- *      (null/undefined) is treated stale and never stamps.
+ *  15. detail-message guard (finding 6, RELAXED): a url-less message with NO state at
+ *      receipt (E4) stays stale and never stamps; a url-less message on a REHYDRATED
+ *      state WITHOUT openSeq is ACCEPTED (seq check can't run) and re-emits the SAME
+ *      timestamp; different-host url-bearing messages are rejected (genuine staleness)
+ *      while url churn (&t= marker) on the SAME video is accepted (not dropped).
  *  16. E5 — worker restart with a persisted detail-hold FORCES the first emit
  *      (not heartbeat-gated).
  *  17. E7 — tab queries are windowId-driven once a window id is known; focus-regain
  *      to another window retargets queries to that windowId.
+ *  18. intermittent-loss retry: the hold-deadline read fails → URL-only release; a later
+ *      alarm pass retries the one-shot executeScript read → detail attached + re-emit
+ *      SAME timestamp (late-detail merge lands); retries stop once obtained
+ *      (per-tab detailObtained).
  * No real network, no browser needed — pure Node.
  */
 
@@ -151,12 +158,14 @@ function loadBackground({ health = null, dom = null, executeScriptResult = undef
       query: (q) => { calls.query.push(q); return Promise.resolve([currentTab]); },
       onActivated: { addListener: (fn) => listeners.onActivated.push(fn) },
       onUpdated: { addListener: (fn) => listeners.onUpdated.push(fn) },
-      // One-shot fallback DOM read (finding 4): resolves with executeScriptResult when
-      // set, rejects otherwise. Recorded so tests can assert it fired exactly once.
+      // One-shot fallback DOM read (finding 4): resolves with st.executeScriptResult
+      // when set, rejects otherwise. MUTABLE (st.executeScriptResult) so retry tests
+      // can flip the result after the deadline read failed. Recorded so tests can
+      // assert how many times it fired.
       executeScript: (tabId, opts) => {
         calls.executeScript.push({ tabId, opts });
-        if (executeScriptResult === undefined) return Promise.reject(new Error("executeScript unavailable"));
-        return Promise.resolve(executeScriptResult);
+        if (st.executeScriptResult === undefined) return Promise.reject(new Error("executeScript unavailable"));
+        return Promise.resolve(st.executeScriptResult);
       },
     },
     // Content-script channel messages: fireMessage(channel, tabId, url) delivers a
@@ -1084,26 +1093,66 @@ console.log(`smoke: background.js target modes (brand=${EXPECTED_BRAND})`);
     posts.length === 0 && negative.length === 0, `posts=${posts.length} negative=${negative.length}`);
 }
 
-// 15. E4 — url-less message with a MISSING receipt-time seq is stale --------------------
+// 15. DETAIL-MESSAGE GUARD (finding 6, RELAXED) — E4 staleness + rehydrated acceptance
+//     + genuine cross-page rejection boundaries ------------------------------------------------
 {
   const allEvents = (env) => env.calls.fetch
     .filter((c) => (c.opts?.method ?? "GET") === "POST")
     .flatMap((c) => JSON.parse(c.opts.body).events || []);
   const holeUrl = "https://www.youtube.com/watch?v=hole";
-  const env = loadBackground({ initialTab: { id: 1, url: holeUrl, title: "v" } });
-  // Persisted state WITHOUT openSeq (older-version state) → receipt-time seq is
-  // undefined → seqAtReceipt == null → E4 treats a url-less message as stale.
-  env.store.timeTrackerState = JSON.stringify({
+  const persisted = JSON.stringify({
     state: { tabId: 1, url: holeUrl, title: "v", startMs: Date.now() - 60_000, lastSentAt: Date.now() - 60_000, detail: null, detailKind: null, pendingDetail: false },
     queue: [],
   });
-  await sleep(150); // startup: same page; the due heartbeat emits a URL-only row (baseline)
-  env.fireMessage("NoUrlStale", 1); // no url → openSeq guard path; seqAtReceipt = undefined
-  env.fireAlarm();
+
+  // a) E4 PRESERVED: a url-less message received when NO state existed (seqAtReceipt
+  //    === null — the message predates any open page) stays stale even after state is
+  //    rehydrated by attach time → never stamps.
+  const env = loadBackground({ initialTab: { id: 1, url: holeUrl, title: "v" } });
+  env.store.timeTrackerState = persisted; // rehydrated by loadState (no openSeq field)
+  env.fireMessage("NoUrlPreState", 1);    // fired BEFORE startup → state == null at receipt
   await sleep(300);
   const evs = allEvents(env).filter((e) => e.data?.url === holeUrl);
-  check("guard(E4): url-less message with missing receipt seq (null/undefined) treated stale — no detail stamped",
+  check("guard(E4): url-less message with NO state at receipt stays stale — no detail stamped",
     evs.length > 0 && evs.every((e) => !e.data.detail), JSON.stringify(evs.map((e) => e.data)));
+
+  // b) REHYDRATED-STATE ACCEPTANCE: the same persisted state (no openSeq — older-version
+  //    persistence) + a url-less message received AFTER startup → the seq check can't
+  //    run → the message (from the tracked tab's page) is ACCEPTED and stamps detail,
+  //    re-emitting the SAME timestamp (late-detail merge lands).
+  const env2 = loadBackground({ initialTab: { id: 1, url: holeUrl, title: "v" } });
+  env2.store.timeTrackerState = persisted;
+  await sleep(150); // startup: same page; the due heartbeat emits a URL-only row (baseline)
+  env2.fireMessage("RehydratedChannel", 1); // seqAtReceipt = undefined (no openSeq) → accepted
+  await sleep(200);
+  const evs2 = allEvents(env2).filter((e) => e.data?.url === holeUrl);
+  check("guard: url-less message on a rehydrated state (no openSeq) is ACCEPTED — detail stamped",
+    evs2.some((e) => e.data.detail === "RehydratedChannel" && e.data.detail_kind === "channel"),
+    JSON.stringify(evs2.map((e) => e.data)));
+  check("guard: acceptance re-emits the SAME timestamp (merge-safe late detail)",
+    evs2.length >= 2 && evs2[evs2.length - 1].timestamp_ms === evs2[0].timestamp_ms,
+    JSON.stringify(evs2.map((e) => [e.timestamp_ms, e.data.detail])));
+
+  // c) RELAXED-guard boundaries on url-bearing messages:
+  //    - different HOST → genuinely stale → rejected (new page stays held/unstamped);
+  //    - same host/path with url churn (&t= playback marker) → NOT stale → accepted
+  //      (the old exact-search guard would have dropped this legitimate message).
+  const urlW = "https://www.youtube.com/watch?v=churn";
+  const env3 = loadBackground();
+  await sleep(150);
+  env3.setTab({ id: 42, url: urlW, title: "w" });
+  env3.fireActivated();
+  await sleep(250);
+  env3.fireMessage("OtherHost", 42, "https://vimeo.com/watch?v=churn"); // different host
+  await sleep(200);
+  check("guard: different-host message rejected (genuine cross-page staleness)",
+    allEvents(env3).filter((e) => e.data?.url === urlW).length === 0,
+    JSON.stringify(allEvents(env3).map((e) => e.data)));
+  env3.fireMessage("ChurnOk", 42, `${urlW}&t=12`); // url churn, same video id
+  await sleep(200);
+  const evW = allEvents(env3).filter((e) => e.data?.url === urlW);
+  check("guard: url-churn message on the SAME video is ACCEPTED (not dropped)",
+    evW.length === 1 && evW[0].data.detail === "ChurnOk", JSON.stringify(evW.map((e) => e.data)));
 }
 
 // 16. E5 — worker restart with a persisted detail-hold FORCES the first emit ------------
@@ -1140,6 +1189,43 @@ console.log(`smoke: background.js target modes (brand=${EXPECTED_BRAND})`);
   const q3 = env.calls.query[env.calls.query.length - 1];
   check("query(E7): tab activation records its windowId → later queries target it",
     !!q3 && q3.windowId === 9, JSON.stringify(q3));
+}
+
+// 18. INTERMITTENT-LOSS RETRY — heartbeat/alarm fallback read attaches detail when the
+//     content-script message path fails (MV3 worker races / rehydrated state / guard
+//     drop): the hold-deadline read fails → URL-only release; a later alarm pass retries
+//     the one-shot executeScript read → detail attached + re-emit SAME timestamp (the
+//     agent/server late-detail merge lands); retries STOP once obtained (detailObtained).
+{
+  const allEvents = (env) => env.calls.fetch
+    .filter((c) => (c.opts?.method ?? "GET") === "POST")
+    .flatMap((c) => JSON.parse(c.opts.body).events || []);
+  const url = "https://www.youtube.com/watch?v=retry";
+  const env = loadBackground({ executeScriptResult: undefined }); // deadline read FAILS
+  await sleep(150);
+  env.setTab({ id: 80, url, title: "v" });
+  env.fireActivated();
+  await sleep(2_900); // hold released URL-only (deadline read failed — message path lost)
+  const evs = allEvents(env).filter((e) => e.data?.url === url);
+  check("retry: URL-only row lands when the deadline read fails",
+    evs.length === 1 && !evs[0].data.detail, JSON.stringify(evs.map((e) => e.data)));
+  check("retry: deadline read fired exactly once", env.calls.executeScript.length === 1);
+
+  env.st.executeScriptResult = "RetryChannel"; // the read now succeeds
+  env.fireAlarm();                             // 60 s alarm pass retries the read
+  await sleep(300);
+  const evs2 = allEvents(env).filter((e) => e.data?.url === url);
+  check("retry: alarm-pass read attaches detail with the SAME timestamp (merge lands)",
+    evs2.length === 2 && evs2[1].data.detail === "RetryChannel" && evs2[1].data.detail_kind === "channel"
+      && evs2[1].timestamp_ms === evs[0].timestamp_ms,
+    JSON.stringify(evs2.map((e) => [e.timestamp_ms, e.data.detail])));
+  check("retry: read retried on the alarm pass", env.calls.executeScript.length === 2);
+
+  // detailObtained: a further alarm pass must NOT read again (retries stopped for the page).
+  env.fireAlarm();
+  await sleep(300);
+  check("retry: retries stop once detail obtained (detailObtained)",
+    env.calls.executeScript.length === 2, `executeScript calls ${env.calls.executeScript.length}`);
 }
 
 console.log(failures === 0 ? "\nsmoke: ALL PASS" : `\nsmoke: ${failures} FAILURE(S)`);

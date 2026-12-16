@@ -31,12 +31,21 @@
  *     forms are rejected, so the stamped value is a clean name. The content script
  *     detects SPA navigation via wrapped history.pushState/replaceState + a ~2 s href
  *     poll + a live MutationObserver, so EVERY video re-reports (finding 3). Attach is
- *     guarded (finding 6): the message's url must match the open page, else a late
- *     message from an older video is skipped (openSeq fallback when the url is absent).
+ *     guarded but RELAXED (finding 6): a url-bearing message is rejected only when
+ *     genuinely cross-page (different host / different video id) — url churn that
+ *     doesn't change the video (&t= playback marker) must not drop it. A url-less
+ *     message is rejected only when NO state existed at receipt (E4) or its
+ *     receipt-time openSeq no longer matches; a REHYDRATED state WITHOUT openSeq
+ *     (older-version persistence) can't run the seq check → accepted.
  *     At the hold deadline a one-shot tabs.executeScript fallback read recovers detail
  *     on re-opens (focus-regain / title-change / worker-restart) where the content
- *     script won't re-report for an already-reported URL (finding 4). Every failure
- *     falls back to URL-only. reddit/x/twitch need no DOM read — their URLs already
+ *     script won't re-report for an already-reported URL (finding 4). EVERY ~30 s
+ *     heartbeat pass and the 60 s alarm ALSO retry that read for a /watch page whose
+ *     open event still lacks detail — the content-script message path loses detail
+ *     intermittently (MV3 worker races, rehydrated state, guard drops). When a retry
+ *     yields a channel it is attached to the open event (re-emit SAME timestamp +
+ *     data+detail so the agent/server late-detail merge lands) and retries STOP for
+ *     that page (per-tab detailObtained). Every failure falls back to URL-only. reddit/x/twitch need no DOM read — their URLs already
  *     parse to channel/subreddit/account. See the extraction section.
  *   - FOCUS-BASED RESUME (leave/return precision): tabs.onActivated only fires for tab
  *     changes INSIDE browser windows — switching to a desktop app and back can fire
@@ -511,33 +520,47 @@ function isYouTubeWatch(url) {
   }
 }
 
-/** Same page? host + path + query compared (fragment dropped), case-insensitive host.
- *  Used to reject detail messages read from an OLDER page (finding 6). */
-function samePageUrl(a, b) {
+/** Does a detail message's url describe the SAME page as the open state? Genuine
+ *  staleness (finding 6) = different host OR different video id (the v= param) —
+ *  those are the only rejects. Host/path/query churn that doesn't change the video
+ *  (the &t= playback marker added mid-page, a trailing slash) is NOT stale, so a
+ *  legitimate message isn't dropped. Unparseable urls never match. */
+function detailMessageMatches(msgUrl, stateUrl) {
+  let a;
+  let b;
   try {
-    const ua = new URL(a);
-    const ub = new URL(b);
-    return ua.hostname.toLowerCase() === ub.hostname.toLowerCase() &&
-      ua.pathname === ub.pathname && ua.search === ub.search;
+    a = new URL(msgUrl);
+    b = new URL(stateUrl);
   } catch (err) {
     return false;
   }
+  if (a.hostname.toLowerCase() !== b.hostname.toLowerCase()) return false; // different host
+  if (a.pathname !== b.pathname) return false;                            // different path
+  const va = a.searchParams.get("v");
+  const vb = b.searchParams.get("v");
+  if (va && vb && va !== vb) return false; // different video id → genuinely stale
+  return true;
 }
 
-/** Attach a channel detail supplied by the yt-channel.js content script to the CURRENT
- *  open web event for that tab — merge-safe. The hold-first-event logic in openPage()
- *  keeps the page's FIRST event pending until detail arrives (or times out), so every
- *  event of the page carries identical data and merge-on-ingest folds them into ONE row.
+/** Attach a channel detail supplied by the yt-channel.js content script (or the
+ *  background's fallback read) to the CURRENT open web event for that tab —
+ *  merge-safe. The hold-first-event logic in openPage() keeps the page's FIRST event
+ *  pending until detail arrives (or times out), so every event of the page carries
+ *  identical data and merge-on-ingest folds them into ONE row.
  *  Guarded (finding 6) so a LATE message from an older video can't stamp the wrong
- *  channel onto a newer page:
+ *  channel onto a newer page — but RELAXED so legitimate messages aren't dropped:
  *   - only acts when a trackable state exists for this tab;
- *   - when the message carries the url it was read from (current content scripts), that
- *     url must match the open page — a mismatch means the channel belongs to the older
- *     page → skip;
- *   - when it carries no url (older content scripts), the receipt-time openSeq must
- *     still match — MISSING (null/undefined: no state existed at receipt) or
- *     mismatched means the message is stale → skip (E4: a message received before any
- *     page was open must never stamp a page opened afterwards);
+ *   - url-bearing messages (current content scripts + the fallback read): accepted
+ *     when the message's host/path matches the open page AND the video id doesn't
+ *     differ — only GENUINE cross-page staleness (different host / different video
+ *     id) is rejected; url churn that doesn't change the video (the &t= playback
+ *     marker added mid-page) must NOT drop the message;
+ *   - url-less messages (older content scripts): seqAtReceipt === null (NO state
+ *     existed at receipt — E4: a message received before any page was open must
+ *     never stamp a page opened afterwards) → skip; mismatched seq (newer page
+ *     opened since receipt) → skip. A REHYDRATED state WITHOUT openSeq
+ *     (older-version persistence) can't run the seq check → the message came from
+ *     the tracked tab's page → ACCEPT (not dropped);
  *   - only YouTube /watch pages carry a channel here; a detail already attached wins
  *     (first clean value). Attaching also clears pendingDetail so the first event is
  *     no longer held — heartbeats resume and the release timer becomes a no-op. */
@@ -545,10 +568,14 @@ function attachChannelDetail(tabId, channel, msgUrl, seqAtReceipt) {
   const detail = typeof channel === "string" ? channel.trim() : "";
   if (!detail || !state || state.tabId !== tabId) return;
   if (msgUrl) {
-    if (!samePageUrl(msgUrl, state.url)) return; // read from an older page — skip
-  } else if (seqAtReceipt == null || state.openSeq !== seqAtReceipt) {
-    // E4: url-less message — receipt-time seq missing (no state at receipt) or
-    // mismatched (newer page opened since receipt) → stale, skip.
+    if (!detailMessageMatches(msgUrl, state.url)) return; // genuinely cross-page — skip
+  } else if (seqAtReceipt === null) {
+    // E4: NO state existed at receipt — the message predates any open page; it must
+    // never stamp a page opened afterwards.
+    return;
+  } else if (state.openSeq != null && state.openSeq !== seqAtReceipt) {
+    // Newer page opened since receipt → stale. (state.openSeq == null: rehydrated
+    // state without openSeq — the seq check can't run → accept, see above.)
     return;
   }
   if (state.detail) return; // already attached — keep the first clean value
@@ -702,6 +729,44 @@ async function readDetailFallback(tabId) {
   } catch (err) {
     return null; // agent/permission/engine failure → URL-only release
   }
+}
+
+// --- periodic detail-read retry (the intermittent-missing-detail fix) --------------
+// The content-script message path can lose detail intermittently: MV3 worker races
+// (message received while the worker dies before attach), rehydrated state, and the
+// attach guards dropping messages. The hold-deadline read is ONE-SHOT, so a page whose
+// first read failed would stay detail-less forever. So EVERY ~30 s heartbeat pass and
+// the 60 s alarm ALSO retry a one-shot tabs.executeScript read (same tiers + cleaning
+// gate as yt-channel.js: ytInitialData owner freshness-gated → DOM inner anchor →
+// /channel/ name → href @handle) for a /watch page whose open event still lacks detail
+// — until one yields a channel: detail is attached to the open event (attachChannelDetail
+// re-emits the SAME timestamp with data+detail so the agent/server late-detail merge
+// lands) and retries STOP for that page instance (per-tab detailObtained, keyed
+// tabId → openSeq). Nothing found yet → the next pass retries; failures stay URL-only.
+const detailObtained = new Map(); // tabId -> openSeq of the page whose read yielded a channel
+let detailReadInFlight = false;   // one read at a time — heartbeat pass and alarm don't stack
+
+async function maybeRetryDetailRead() {
+  if (!state || !isYouTubeWatch(state.url)) return;
+  if (state.detail || state.pendingDetail) return; // detail present, or the hold owns the read
+  const seq = state.openSeq;
+  if (detailObtained.get(state.tabId) === seq) return; // this page already yielded a channel
+  if (detailReadInFlight) return;
+  detailReadInFlight = true;
+  const tabId = state.tabId;
+  const url = state.url;
+  let channel = null;
+  try {
+    channel = await readDetailFallback(tabId);
+  } finally {
+    detailReadInFlight = false;
+  }
+  if (!channel) return; // nothing readable yet — a later heartbeat/alarm pass retries
+  // A channel was obtained: attach it to the open event (guard: same tab + same page →
+  // accepted; a mid-read navigation makes the guard reject the stamp) and stop retrying
+  // for THIS page instance. attachChannelDetail re-emits same timestamp + data+detail.
+  attachChannelDetail(tabId, channel, url, seq);
+  detailObtained.set(tabId, seq);
 }
 
 let openSeq = 0; // monotonic guard — stale async detail reads can't touch newer state
@@ -861,10 +926,15 @@ function startHeartbeatTimer() {
   // Best-effort 30 s cadence while this context stays alive (reliable in the
   // Firefox background script; in Chromium the service worker may be killed —
   // the 60 s alarm then guarantees at least one heartbeat per minute).
+  // Each pass ALSO retries the detail read for a detail-less /watch page (the
+  // intermittent-missing-detail fix): heartbeat + alarm are the retry drivers.
   if (heartbeatTimer) clearTimeout(heartbeatTimer);
-  heartbeatTimer = setTimeout(() => {
+  heartbeatTimer = setTimeout(async () => {
     heartbeatTimer = null;
-    schedule(() => maybeHeartbeat(Date.now()));
+    schedule(async () => {
+      maybeHeartbeat(Date.now());
+      await maybeRetryDetailRead();
+    });
     startHeartbeatTimer();
   }, HEARTBEAT_MIN_INTERVAL_MS);
 }
@@ -874,6 +944,7 @@ function onAlarm() {
     await handleActiveTab(); // re-check active tab + heartbeat if due
     pump();                  // retry buffered events (backoff may have expired)
     await maybeRealignDeviceId(false); // periodic device-id re-check (finding 10, rate-limited)
+    await maybeRetryDetailRead(); // 60 s alarm: retry detail read for detail-less /watch pages
   });
 }
 
