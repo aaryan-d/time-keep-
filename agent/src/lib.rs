@@ -11,7 +11,8 @@ pub mod api;
 pub mod autostart;
 pub mod config;
 pub mod db;
-/// Browser-extension activity stamp — drives the window-watcher cancel-out (§18).
+/// Browser-extension activity stamps — the sole source of browser time (§18);
+/// the freshness/seen stamps are /health reporting only.
 pub mod extension;
 pub mod http_client;
 /// Idle-aware active-time accounting (mirrored in `server/src/idle_clip.rs`).

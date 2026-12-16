@@ -166,10 +166,11 @@ async fn main() {
 
     let runtime = Arc::new(RuntimeFlags::new());
 
-    // §18 permanent cancel-out: restore the extension_seen gate from db meta so
-    // browser-app rows stay suppressed across restarts once the extension has
-    // EVER posted a web event (the flag is already persisted — flipping the
-    // in-memory gate here never re-writes the meta).
+    // §18 reporting flag: restore extension_seen from db meta so /health keeps
+    // reporting it across restarts once the extension has EVER posted a web
+    // event (browser-app suppression in the window watcher is unconditional —
+    // this flag gates nothing). The meta is already persisted — flipping the
+    // in-memory value here never re-writes it.
     if db.get_meta(extension::SEEN_META_KEY).ok().flatten().as_deref() == Some("1") {
         runtime.note_extension_seen();
     }

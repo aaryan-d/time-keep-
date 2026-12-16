@@ -1,19 +1,17 @@
-//! Browser-extension activity tracking (plan §18) — the "cancel-out" signal.
+//! Browser-extension activity tracking (plan §18) — the SOLE source of browser
+//! time.
 //!
 //! The browser extension posts web events to
 //! `POST /api/v1/buckets/aw-watcher-web/events`. Every successful ingest stamps
-//! [`LAST_WEB_EVENT_MS`]; while the newest stamp is within ~120 s the extension
-//! counts as ACTIVE, and the window watcher skips emitting a generic browser
-//! app row for a foreground browser (`watchers/window.rs`) so browser time is
-//! attributed to the extension's website entries instead.
+//! [`LAST_WEB_EVENT_MS`] (the ~120 s freshness window) and flips the permanent
+//! `extension_seen` flag (db meta [`SEEN_META_KEY`] +
+//! [`crate::config::RuntimeFlags`]). Both are REPORTED on `/health` for live
+//! verification only — neither gates anything anymore.
 //!
-//! The 120 s window alone is NOT enough (the stamp goes stale while the user is
-//! away from the browser, and a returning browser then re-emits an app row that
-//! outranks the extension's web entry). The PERMANENT gate is `extension_seen`
-//! (db meta [`SEEN_META_KEY`] + [`crate::config::RuntimeFlags`]): once ANY web
-//! ingest has ever succeeded, browser-app rows are suppressed ALWAYS — browser
-//! time comes solely from the extension's web events. When no web event has
-//! EVER arrived (extension missing/offline), browsers are tracked normally.
+//! The window watcher IGNORES browser foreground UNCONDITIONALLY (see
+//! `watchers/window.rs`): a known browser exe never produces a window app row,
+//! regardless of the extension's state. Browser time comes solely from these
+//! web events; non-browser apps are tracked normally by the window watcher.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -23,9 +21,9 @@ use crate::win32;
 /// as INACTIVE (the extension heartbeats far more often than this).
 pub const WEB_ACTIVE_WINDOW_MS: i64 = 120_000;
 
-/// db meta key holding the PERMANENT extension-seen flag ("1" once any web
+/// db meta key holding the permanent extension-seen flag ("1" once any web
 /// ingest has ever succeeded on this install). Seeded at startup so the
-/// window-watcher suppression survives agent restarts.
+/// `/health` reporting value survives agent restarts.
 pub const SEEN_META_KEY: &str = "extension_seen";
 
 /// Wall-clock ms of the most recent successful web-bucket ingest. 0 = never.
@@ -37,7 +35,9 @@ pub fn note_web_event() {
     LAST_WEB_EVENT_MS.store(now, Ordering::Relaxed);
 }
 
-/// True when web events arrived within [`WEB_ACTIVE_WINDOW_MS`].
+/// True when web events arrived within [`WEB_ACTIVE_WINDOW_MS`]. Reported on
+/// `/health` only — the window watcher's browser suppression is unconditional
+/// and does not consult this value.
 pub fn extension_active() -> bool {
     active_at(LAST_WEB_EVENT_MS.load(Ordering::Relaxed), win32::now_ms())
 }

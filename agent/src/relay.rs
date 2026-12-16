@@ -1160,4 +1160,76 @@ mod tests {
         let _ = handle.join();
         cleanup_db_files(&path);
     }
+
+    /// §18 combined relay leg: the window watcher emits NON-browser app rows
+    /// only and the extension feeds web rows — the relay must ship BOTH buckets
+    /// together in one §5.4 payload, verbatim. No browser-app window row can
+    /// exist (the watcher never emits one), so the combined payload is app +
+    /// web only.
+    #[tokio::test]
+    async fn relay_ships_combined_app_and_web_rows() {
+        let (host, port, hits, bodies) = spawn_ingest_server(INGEST_OK_PAYLOAD);
+        let (db, handle, path) = relay_test_db("combined");
+        db.record(
+            "aw-watcher-window",
+            vec![RawEvent {
+                timestamp_ms: 1_000,
+                duration_ms: 500,
+                data: r#"{"app":"Word","title":"doc","exe":"winword.exe"}"#.to_string(),
+            }],
+        )
+        .await
+        .unwrap();
+        db.record(
+            "aw-watcher-web",
+            vec![RawEvent {
+                timestamp_ms: 2_000,
+                duration_ms: 300,
+                data: r#"{"browser":"Librewolf","domain":"youtube.com","site":"YouTube","title":"vid","url":"https://www.youtube.com/watch?v=x"}"#.to_string(),
+            }],
+        )
+        .await
+        .unwrap();
+
+        let runtime = Arc::new(RuntimeFlags::new());
+        let (task, shutdown_tx) = spawn_test_relay(&db, host, port, runtime.clone());
+
+        wait_for_first_post(&hits).await;
+        // The body capture lands a hair after the hit counter — poll briefly.
+        let mut waited = 0u32;
+        let body = loop {
+            if let Some(b) = bodies.lock().unwrap().first().cloned() {
+                break b;
+            }
+            waited += 1;
+            assert!(waited < 100, "relay never captured a request body");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        };
+
+        let parsed: Value = serde_json::from_str(&body).unwrap();
+        let events = parsed["events"].as_array().unwrap();
+        assert_eq!(events.len(), 2, "both buckets ship together");
+
+        let win = events.iter().find(|e| e["bucket"].as_str() == Some("aw-watcher-window")).expect("app row ships");
+        assert_eq!(win["data"]["app"].as_str(), Some("Word"));
+        assert_eq!(win["duration_ms"].as_i64(), Some(500));
+
+        let web = events.iter().find(|e| e["bucket"].as_str() == Some("aw-watcher-web")).expect("web row ships");
+        assert_eq!(web["data"]["site"].as_str(), Some("YouTube"));
+        assert_eq!(web["data"]["detail_kind"].as_str(), None);
+        assert_eq!(web["duration_ms"].as_i64(), Some(300));
+
+        // No browser-app window row ever ships (the watcher never emits one).
+        assert!(!events.iter().any(|e| {
+            e["bucket"].as_str() == Some("aw-watcher-window")
+                && matches!(e["data"]["exe"].as_str(), Some("chrome.exe") | Some("firefox.exe") | Some("librewolf.exe"))
+        }));
+
+        shutdown_tx.send(()).await.unwrap();
+        let _ = task.await;
+
+        drop(db);
+        let _ = handle.join();
+        cleanup_db_files(&path);
+    }
 }

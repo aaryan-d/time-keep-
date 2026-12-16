@@ -370,11 +370,10 @@ pub struct RuntimeFlags {
     /// thread (writer gone / DB error). Non-zero = events are being dropped;
     /// surfaced on `/health` and in the tray menu.
     db_write_failures: AtomicU64,
-    /// §18 PERMANENT cancel-out gate: has ANY `aw-watcher-web` ingest EVER
-    /// succeeded on this install? Persisted in agent.db meta (`extension_seen`)
-    /// and seeded at startup, so browser-app rows stay suppressed across
-    /// restarts once the extension has been seen — regardless of the 120 s
-    /// freshness stamp going stale while the user is away from the browser.
+    /// §18 reporting flag: has ANY `aw-watcher-web` ingest EVER succeeded on
+    /// this install? Persisted in agent.db meta (`extension_seen`) and seeded
+    /// at startup; surfaced on `/health` ONLY. Browser-app suppression in the
+    /// window watcher is UNCONDITIONAL — this flag no longer gates anything.
     extension_seen: AtomicBool,
 }
 
@@ -458,16 +457,16 @@ impl RuntimeFlags {
     }
 
     /// §18: true once ANY web-bucket ingest has EVER succeeded on this install
-    /// (permanent gate — seeded from db meta at startup, flipped on first web
-    /// ingest). While set, the window watcher ALWAYS suppresses browser-app
-    /// rows: browser time comes solely from the extension's web events.
+    /// (persisted flag — seeded from db meta at startup). Reported on `/health`
+    /// for live verification only; the window watcher's browser suppression is
+    /// UNCONDITIONAL and does not consult this flag.
     pub fn extension_seen(&self) -> bool {
         self.extension_seen.load(Ordering::Relaxed)
     }
 
     /// §18: flip the permanent extension-seen flag; returns true when THIS call
     /// flipped it false→true (the first ever) so the caller persists it to db
-    /// meta exactly once.
+    /// meta exactly once. Reporting only — never gates emission.
     pub fn note_extension_seen(&self) -> bool {
         !self.extension_seen.swap(true, Ordering::Relaxed)
     }
@@ -633,7 +632,7 @@ mod tests {
 
     #[test]
     fn extension_seen_flips_once_and_stays() {
-        // §18 permanent gate: the FIRST note flips false→true (returns true,
+        // §18 reporting flag: the FIRST note flips false→true (returns true,
         // the caller persists); every later note keeps it true (returns false).
         let rt = RuntimeFlags::new();
         assert!(!rt.extension_seen());

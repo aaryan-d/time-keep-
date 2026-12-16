@@ -330,12 +330,13 @@ async fn health(State(state): State<AppState>) -> Json<Value> {
         "rss_kb": win32::working_set_kb(),
         "cpu_ms_last_min": metrics::last_cpu_ms(),
         "wakeups_last_min": metrics::last_wakeups(),
-        // §18: browser extension currently posting web events (drives the
-        // window-watcher cancel-out; also useful for live verification).
+        // §18: browser extension currently posting web events (informational —
+        // live verification only; the window watcher ignores browser foreground
+        // UNCONDITIONALLY, so this value no longer drives any suppression).
         "extension_active": extension::extension_active(),
-        // §18: PERMANENT gate — true once any web ingest has ever succeeded on
-        // this install (persisted in db meta, seeded at startup). While true,
-        // browser-app window rows are suppressed regardless of freshness.
+        // §18: informational — true once any web ingest has ever succeeded on
+        // this install (persisted in db meta, seeded at startup). Reported for
+        // the status page / verification only; suppression is unconditional.
         "extension_seen": state.runtime.extension_seen(),
         // A13: local-cache write failures (DB writer gone) — non-zero means
         // events are being dropped; the tray menu flags it too.
@@ -404,14 +405,12 @@ async fn ingest_events(State(state): State<AppState>, Path(id): Path<String>, Js
 
     match state.sink.emit_batch(&id, raw_events).await {
         Ok((inserted, merged)) => {
-            // Extension cancel-out (§18): a successful web-bucket ingest stamps
-            // the extension as ACTIVE — the window watcher then skips generic
-            // browser app rows while it stays fresh (see watchers/window.rs).
-            // The FIRST-EVER web ingest also flips the PERMANENT extension_seen
-            // gate (RuntimeFlags + db meta): from then on browser-app rows are
-            // suppressed ALWAYS, even when the 120 s stamp goes stale while the
-            // user is away from the browser — browser time comes solely from
-            // the extension's web events.
+            // §18: a successful web-bucket ingest stamps the extension ACTIVE
+            // and flips the permanent extension_seen flag (RuntimeFlags + db
+            // meta) — both are REPORTED on /health only. Browser-app
+            // suppression is UNCONDITIONAL in the window watcher (see
+            // watchers/window.rs): browser time comes solely from the
+            // extension's web events.
             if id == BUCKET_WEB {
                 extension::note_web_event();
                 if state.runtime.note_extension_seen() {
@@ -1613,10 +1612,11 @@ mod tests {
 
     #[tokio::test]
     async fn web_ingest_persists_extension_seen_flag() {
-        // §18 permanent cancel-out: the FIRST successful web ingest flips the
-        // permanent gate AND persists it to db meta (the startup seed restores
+        // §18 reporting flag: the FIRST successful web ingest flips the
+        // permanent flag AND persists it to db meta (the startup seed restores
         // it across restarts); later ingests don't rewrite it, window ingests
-        // never touch it, and /health exposes it.
+        // never touch it, and /health exposes it. The flag is informational —
+        // the window watcher's browser suppression is unconditional.
         let (state, handle, path) = test_state("extseen");
         let app = router(state.clone());
 
@@ -1819,7 +1819,8 @@ mod tests {
         let resp = app.clone().oneshot(req).await.unwrap();
         assert_eq!(resp.status(), 200);
 
-        // The successful web ingest stamped the extension ACTIVE (§18 cancel-out).
+        // The successful web ingest stamped the extension ACTIVE (§18 health
+        // reporting — the freshness stamp no longer gates window emission).
         assert!(crate::extension::extension_active());
 
         // /health exposes it (status page + live verification hook).
@@ -2093,6 +2094,58 @@ mod tests {
         let by_app = v["by_app"].as_array().unwrap();
         let open = by_app.iter().find(|a| a["name"].as_str() == Some("Open")).unwrap();
         assert_eq!(open["ms"].as_i64(), Some(4_000)); // up to range end, not beyond
+    }
+
+    #[tokio::test]
+    async fn summary_combines_non_browser_app_and_web_rows_only() {
+        // §18: the combined view is app rows (NON-browser — the window watcher
+        // never emits browser rows) + web rows (the extension's). Seed both and
+        // check the summary carries EXACTLY them: by_app has the app, by_site
+        // has the site, total = app + web, and no browser-app row anywhere.
+        let (state, handle, path) = test_state("combined");
+        let app = router(state.clone());
+
+        // Non-browser app segment [10_000..20_000] — Word.
+        let req = post_events_req(
+            BUCKET_WINDOW,
+            json!({ "events": [{ "timestamp_ms": 10_000, "duration_ms": 10_000, "data": { "app": "Word", "title": "doc", "exe": "winword.exe" } }] }),
+        );
+        app.clone().oneshot(req).await.unwrap();
+
+        // Web segment [20_000..25_000] — YouTube (extension-fed).
+        let req = post_events_req(
+            BUCKET_WEB,
+            json!({ "events": [{ "timestamp_ms": 20_000, "duration_ms": 5_000, "data": { "url": "https://www.youtube.com/watch?v=x", "title": "vid", "browser": "Librewolf" } }] }),
+        );
+        app.clone().oneshot(req).await.unwrap();
+
+        // /summary: web + app only — no browser-app entries.
+        let resp = app
+            .clone()
+            .oneshot(get_req("/api/v1/summary?start_ms=0&end_ms=30000"))
+            .await
+            .unwrap();
+        let s = body_json(resp).await;
+        assert_eq!(s["total_ms"].as_i64(), Some(15_000), "app (10 s) + web (5 s)");
+        let by_app = s["by_app"].as_array().unwrap();
+        assert_eq!(by_app.len(), 1, "only the non-browser app is tracked as an app row");
+        assert_eq!(by_app[0]["name"].as_str(), Some("Word"));
+        assert_eq!(by_app[0]["ms"].as_i64(), Some(10_000));
+        let by_site = s["by_site"].as_array().unwrap();
+        assert_eq!(by_site.len(), 1);
+        assert_eq!(by_site[0]["name"].as_str(), Some("YouTube"));
+        assert_eq!(by_site[0]["ms"].as_i64(), Some(5_000));
+
+        // /current combines the same way: the latest-started row across both
+        // buckets wins (the web segment started after the Word segment).
+        let cur = body_json(app.clone().oneshot(get_req("/api/v1/current")).await.unwrap()).await;
+        assert_eq!(cur["type"].as_str(), Some("browser"));
+        assert_eq!(cur["site"].as_str(), Some("YouTube"));
+
+        drop(app);
+        drop(state);
+        let _ = handle.join();
+        cleanup(&path);
     }
 
     #[tokio::test]

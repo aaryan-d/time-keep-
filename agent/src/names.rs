@@ -46,10 +46,10 @@ fn exe_map() -> &'static HashMap<&'static str, &'static str> {
     })
 }
 
-/// Exes treated as BROWSERS for the extension cancel-out (plan §18): when the
-/// browser extension is actively posting web events, foreground time in these
-/// apps is attributed to the extension's website entries instead of a generic
-/// browser app row (`watchers/window.rs`). Case-insensitive basename match.
+/// Exes treated as BROWSERS for the window-watcher cancel-out (§18): foreground
+/// time in these apps is NEVER tracked as a window app row — unconditionally,
+/// it belongs solely to the extension's website entries (`watchers/window.rs`).
+/// Case-insensitive basename match.
 const BROWSER_EXES: &[&str] = &[
     "chrome.exe",
     "msedge.exe",
