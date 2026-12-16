@@ -198,6 +198,42 @@ function categoryFor(cur) {
 function entityColor(name) { return hueColor(name); }
 
 // ---------------------------------------------------------------------------
+// Website DETAIL labels — real channel/subreddit/account vs generic page tab
+// ---------------------------------------------------------------------------
+
+// Generic page labels that are NOT entities: YouTube's "Videos"/"Home"/"Live"
+// tabs, etc. A detail equal to one of these is page chrome, not a channel, so
+// it must never be appended to the site label ("YouTube — Videos" is noise;
+// "YouTube — LTT" is a real channel). Case-insensitive comparison.
+const GENERIC_DETAILS = new Set([
+  "videos", "video", "home", "live", "shorts", "feed", "feeds", "subscriptions",
+  "subscription", "explore", "trending", "playlists", "playlist", "history",
+  "notifications", "settings", "help", "about", "press", "ads", "developers",
+  "music", "movies", "sports", "news", "gaming", "channels", "posts", "comments",
+  "search", "uploads", "featured", "popular", "latest", "topics", "more",
+  "classic", "entertainment", "site", "website", "unknown",
+]);
+
+/** True when a website detail is a real channel/subreddit/account name — not
+ *  empty, not a generic page label, not a URL/path fragment, and not simply a
+ *  repeat of the site name itself. */
+function isRealDetail(detail, site) {
+  const d = String(detail ?? "").trim();
+  if (!d) return false;
+  if (/^https?:\/\//i.test(d)) return false;   // a URL is not a channel name
+  if (d.startsWith("/")) return false;         // a path fragment is not a channel name
+  if (GENERIC_DETAILS.has(d.toLowerCase())) return false;
+  if (site && d.toLowerCase() === String(site).trim().toLowerCase()) return false;
+  return true;
+}
+
+/** "site — detail" label, appending the detail ONLY when it is a real channel. */
+function siteLabel(site, detail) {
+  const s = String(site ?? "").trim() || "Website";
+  return isRealDetail(detail, s) ? `${s} — ${String(detail).trim()}` : s;
+}
+
+// ---------------------------------------------------------------------------
 // App state
 // ---------------------------------------------------------------------------
 
@@ -748,21 +784,44 @@ async function loadOverview() {
     renderStats(summary);
     scheduleChart($("timeline-band"), () => renderTimelineBand($("timeline-band"), $("timeline-hours"), $("timeline-summary"), summary.timeline || [], summary.start_ms, summary.end_ms));
     renderTopBars($("top-apps"), $("top-apps-total"), (summary.by_app || []).map((a) => ({ name: a.name, ms: a.ms })), summary.total_ms);
-    // Sites carry the detail (channel/subreddit/account) — shown as "YouTube — LTT"
-    // — plus the top-browser badge; hue stays keyed on the site brand.
-    renderTopBars(
-      $("top-sites"),
-      $("top-sites-total"),
-      (summary.by_site || []).map((s) => ({
-        name: s.detail ? `${s.name} — ${s.detail}` : s.name,
-        sub: s.domain,
-        ms: s.ms,
-        color: entityColor(s.name),
-        badge: s.browsers && s.browsers.length ? s.browsers[0].browser : "",
-        browsers: s.browsers || [],
-      })),
-      summary.total_ms,
-    );
+    // Sites carry the detail (channel/subreddit/account). The label is the
+    // site name (data.site — server/agent-enriched, e.g. "YouTube"); the
+    // detail is appended as "site — detail" ONLY when it is a real channel
+    // (generic page labels like "Videos"/"Home"/"Live" fold into the plain
+    // site row). Rows are grouped by (site, detail) so the same pair never
+    // appears twice; hue stays keyed on the site brand.
+    const siteRows = new Map(); // site\0detail → merged row
+    for (const s of summary.by_site || []) {
+      const site = String(s.name || s.domain || "Website").trim();
+      const detail = isRealDetail(s.detail, site) ? String(s.detail).trim() : null;
+      const key = detail ? `${site}\u0000${detail}` : site;
+      let row = siteRows.get(key);
+      if (!row) {
+        row = {
+          name: siteLabel(site, detail),
+          sub: s.domain || "",
+          ms: 0,
+          color: entityColor(site),
+          badge: "",
+          browsers: [],
+        };
+        siteRows.set(key, row);
+      }
+      row.ms += s.ms || 0;
+      if (!row.sub) row.sub = s.domain || "";
+      for (const b of s.browsers || []) {
+        const existing = row.browsers.find((x) => x.browser === b.browser);
+        if (existing) existing.ms += b.ms || 0;
+        else row.browsers.push({ browser: b.browser, ms: b.ms || 0 });
+      }
+    }
+    const topSites = [...siteRows.values()];
+    for (const r of topSites) {
+      r.browsers.sort((a, b) => b.ms - a.ms);
+      r.badge = r.browsers.length ? r.browsers[0].browser : "";
+    }
+    topSites.sort((a, b) => b.ms - a.ms);
+    renderTopBars($("top-sites"), $("top-sites-total"), topSites, summary.total_ms);
     scheduleChart($("week-chart"), () => renderWeekChart($("week-chart"), $("week-summary"), weekRes.days || []));
     renderInsights(insights);
     updateRing();
@@ -1037,9 +1096,12 @@ function renderHero(c) {
   } else if (c && c.type) {
     const rule = categoryFor(c);
     if (c.type === "browser") {
-      // Site + detail (channel/subreddit/account): "YouTube — LTT".
+      // Site + detail (channel/subreddit/account): "YouTube — LTT". The detail
+      // is appended ONLY when it is a real channel — generic page labels
+      // ("Videos"/"Home"/"Live") are page chrome, not entities, so the hero
+      // shows the plain site for those.
       const site = c.site || c.domain || "Website";
-      name = c.detail ? `${site} — ${c.detail}` : site;
+      name = siteLabel(site, c.detail);
       kind = "Website";
       sub = c.title || c.url || c.domain || "";
       color = rule ? rule.color : entityColor(site);

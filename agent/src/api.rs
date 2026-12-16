@@ -518,6 +518,15 @@ async fn current(State(state): State<AppState>) -> Response {
         // data.detail/data.detail_kind from its YouTube content script; data.browser
         // rides on every event). Absent keys stay null — additive, backward-compatible.
         fill_data_fields(&mut out, &b.data, &["url", "domain", "site", "title", "detail", "detail_kind", "browser"]);
+        // Query-time site normalization: a KNOWN domain always beats the stored
+        // label — odd stored values ("You Tube", "chatGPT") display as the mapped
+        // brand ("YouTube", "ChatGPT") without a DB backfill; unknown domains keep
+        // the stored site. Same rule as the server's /api/v2/current.
+        if let Some(domain) = b.data.get("domain").and_then(Value::as_str) {
+            if let Some(site) = names::known_site(domain) {
+                out["site"] = json!(site);
+            }
+        }
         out["since_ms"] = json!(b.timestamp_ms);
         out["duration_ms"] = json!(b.duration_ms); // extension-owned: stored duration stands
     }
@@ -636,15 +645,13 @@ fn summarize(events: &[EventRow], start_ms: i64, end_ms: i64) -> Value {
                 }
             }
             BUCKET_WEB => {
-                let site = ev.data.get("site").and_then(Value::as_str).unwrap_or("");
                 let domain = ev.data.get("domain").and_then(Value::as_str).unwrap_or("");
-                let name = if !site.is_empty() {
-                    site.to_string()
-                } else if !domain.is_empty() {
-                    domain.to_string()
-                } else {
-                    "unknown".to_string()
-                };
+                // Query-time site normalization: a KNOWN domain wins over the
+                // stored label ("You Tube" → "YouTube", "chatGPT" → "ChatGPT")
+                // without a DB backfill; unknown domains keep the stored site,
+                // then the domain, then "unknown". Grouping stays per (site,
+                // detail) — the normalized name folds same-domain rows together.
+                let name = names::display_site(&ev.data, "unknown");
                 // Website detail (channel/subreddit/account) + browser — passthrough
                 // from the cached web event's data (§5.5 parity with the server).
                 let detail = ev.data.get("detail").and_then(Value::as_str).unwrap_or("").to_string();
@@ -1050,6 +1057,143 @@ mod tests {
         assert!(cur.get("browser").is_some() && cur["browser"].is_null());
 
         drop(app); // router holds a Db clone — drop before joining the writer
+        drop(state);
+        let _ = handle.join();
+        cleanup(&path);
+    }
+
+    #[tokio::test]
+    async fn watch_channel_detail_survives_agent_current_and_summary() {
+        // Seeded detail-path trace (agent side): the extension's YouTube /watch
+        // payload {url,title,browser,detail,detail_kind} → agent ingest (local
+        // enrichment adds domain/site; detail passes through untouched) → cache
+        // + forward queue → /current and /summary by_site must ALL carry the
+        // channel, grouped per detail with the browser split.
+        let (state, handle, path) = test_state("watchdetail");
+        let app = router(state.clone());
+        let now = win32::now_ms();
+
+        let req = post_events_req(
+            BUCKET_WEB,
+            json!({ "events": [{ "timestamp_ms": now - 5_000, "duration_ms": 5_000, "data": {
+                "url": "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+                "title": "Some Video - YouTube",
+                "browser": "Librewolf",
+                "detail": "vlogbrothers",
+                "detail_kind": "channel"
+            } }] }),
+        );
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), 200);
+
+        // The cached row keeps the supplied detail/browser AND gained the local
+        // enrichment (domain + site — youtube.com → "YouTube", never "You Tube").
+        let cached = state.db.last_event(BUCKET_WEB).unwrap().unwrap();
+        assert_eq!(cached.data.get("detail").and_then(Value::as_str), Some("vlogbrothers"));
+        assert_eq!(cached.data.get("detail_kind").and_then(Value::as_str), Some("channel"));
+        assert_eq!(cached.data.get("browser").and_then(Value::as_str), Some("Librewolf"));
+        assert_eq!(cached.data.get("domain").and_then(Value::as_str), Some("youtube.com"));
+        assert_eq!(cached.data.get("site").and_then(Value::as_str), Some("YouTube"));
+
+        // The forward queue (the relay payload source) carries the same enriched
+        // data — nothing is dropped between cache and queue.
+        let queued = state.db.peek_queue(10).unwrap();
+        assert_eq!(queued.len(), 1);
+        let qv: Value = serde_json::from_str(&queued[0].data).unwrap();
+        assert_eq!(qv["detail"].as_str(), Some("vlogbrothers"));
+        assert_eq!(qv["detail_kind"].as_str(), Some("channel"));
+        assert_eq!(qv["browser"].as_str(), Some("Librewolf"));
+        assert_eq!(qv["site"].as_str(), Some("YouTube"));
+
+        // /current carries the channel (popup shows "YouTube — vlogbrothers").
+        let cur = body_json(app.clone().oneshot(get_req("/api/v1/current")).await.unwrap()).await;
+        assert_eq!(cur["type"].as_str(), Some("browser"));
+        assert_eq!(cur["site"].as_str(), Some("YouTube"));
+        assert_eq!(cur["detail"].as_str(), Some("vlogbrothers"));
+        assert_eq!(cur["detail_kind"].as_str(), Some("channel"));
+        assert_eq!(cur["browser"].as_str(), Some("Librewolf"));
+
+        // /summary by_site groups per detail with the browser split.
+        let s = body_json(app.clone().oneshot(get_req("/api/v1/summary")).await.unwrap()).await;
+        let by_site = s["by_site"].as_array().unwrap();
+        assert_eq!(by_site.len(), 1);
+        assert_eq!(by_site[0]["name"].as_str(), Some("YouTube"));
+        assert_eq!(by_site[0]["domain"].as_str(), Some("youtube.com"));
+        assert_eq!(by_site[0]["detail"].as_str(), Some("vlogbrothers"));
+        assert_eq!(by_site[0]["detail_kind"].as_str(), Some("channel"));
+        assert_eq!(by_site[0]["ms"].as_i64(), Some(5_000));
+        let browsers = by_site[0]["browsers"].as_array().unwrap();
+        assert_eq!(browsers.len(), 1);
+        assert_eq!(browsers[0]["browser"].as_str(), Some("Librewolf"));
+        assert_eq!(browsers[0]["ms"].as_i64(), Some(5_000));
+
+        drop(app); // router holds a Db clone — drop before joining the writer
+        drop(state);
+        let _ = handle.join();
+        cleanup(&path);
+    }
+
+    #[tokio::test]
+    async fn watch_late_detail_reemit_merges_on_agent_side() {
+        // Extension detail-hold timeout: the base event (no detail) is emitted
+        // first, then the content-script channel arrives and the open event is
+        // RE-EMITTED with detail at the SAME timestamp. The agent cache must
+        // merge into ONE row (richer data wins, duration max) — mirroring the
+        // server's late-detail merge — so /current shows the channel and
+        // /summary doesn't double-count the interval.
+        let (state, handle, path) = test_state("watchlatedetail");
+        let app = router(state.clone());
+        let ts = win32::now_ms() - 10_000;
+
+        // Base event first (detail-hold timed out — URL-only).
+        let req = post_events_req(
+            BUCKET_WEB,
+            json!({ "events": [{ "timestamp_ms": ts, "duration_ms": 5_000, "data": {
+                "url": "https://www.youtube.com/watch?v=abc",
+                "title": "vid",
+                "browser": "Librewolf"
+            } }] }),
+        );
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), 200);
+        assert_eq!(body_json(resp).await["inserted"].as_u64(), Some(1));
+
+        // Late detail re-emit: same ts, richer data → MERGE (not a duplicate).
+        let req = post_events_req(
+            BUCKET_WEB,
+            json!({ "events": [{ "timestamp_ms": ts, "duration_ms": 9_000, "data": {
+                "url": "https://www.youtube.com/watch?v=abc",
+                "title": "vid",
+                "browser": "Librewolf",
+                "detail": "LTT",
+                "detail_kind": "channel"
+            } }] }),
+        );
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), 200);
+        let v = body_json(resp).await;
+        assert_eq!(v["inserted"].as_u64(), Some(0), "late detail must not insert a duplicate row");
+        assert_eq!(v["merged"].as_u64(), Some(1));
+
+        // ONE cached row carrying the channel; duration extended to max.
+        let cached = state.db.last_event(BUCKET_WEB).unwrap().unwrap();
+        assert_eq!(cached.duration_ms, 9_000);
+        assert_eq!(cached.data.get("detail").and_then(Value::as_str), Some("LTT"));
+        let all = state.db.all_events_in_range(0, ts + 60_000).unwrap();
+        assert_eq!(all.len(), 1, "late detail merges, not duplicates");
+
+        // /current shows the channel; /summary counts the interval ONCE.
+        let cur = body_json(app.clone().oneshot(get_req("/api/v1/current")).await.unwrap()).await;
+        assert_eq!(cur["detail"].as_str(), Some("LTT"));
+
+        let s = body_json(app.clone().oneshot(get_req("/api/v1/summary")).await.unwrap()).await;
+        let by_site = s["by_site"].as_array().unwrap();
+        assert_eq!(by_site.len(), 1);
+        assert_eq!(by_site[0]["name"].as_str(), Some("YouTube"));
+        assert_eq!(by_site[0]["detail"].as_str(), Some("LTT"));
+        assert_eq!(by_site[0]["ms"].as_i64(), Some(9_000), "merged row keeps max duration — no double-count");
+
+        drop(app);
         drop(state);
         let _ = handle.join();
         cleanup(&path);
@@ -1657,6 +1801,135 @@ mod tests {
         assert!(gh.get("detail").is_some() && gh["detail"].is_null());
         assert!(gh.get("detail_kind").is_some() && gh["detail_kind"].is_null());
         assert_eq!(gh["browsers"].as_array().unwrap().len(), 0);
+    }
+
+    #[tokio::test]
+    async fn agent_current_and_summary_normalize_odd_site_labels() {
+        // Query-time site normalization: rows stored with odd labels (an odd
+        // client-supplied `site` rides through enrichment untouched) must
+        // DISPLAY as the mapped brand on /current and /summary by_site —
+        // "You Tube" → "YouTube" (youtube.com), "chatGPT" → "ChatGPT" — with
+        // no DB backfill. Grouping stays per (site, detail): the correctly
+        // labeled repeat folds into the SAME row.
+        let (state, handle, path) = test_state("sitenorm");
+        let app = router(state.clone());
+        let now = win32::now_ms();
+
+        // Odd-labeled YouTube /watch row (latest — wins /current).
+        let req = post_events_req(
+            BUCKET_WEB,
+            json!({ "events": [{ "timestamp_ms": now - 5_000, "duration_ms": 5_000, "data": {
+                "url": "https://youtube.com/watch?v=a",
+                "domain": "youtube.com",
+                "site": "You Tube",
+                "title": "vid",
+                "browser": "Librewolf",
+                "detail": "LTT",
+                "detail_kind": "channel"
+            } }] }),
+        );
+        app.clone().oneshot(req).await.unwrap();
+
+        // Odd-labeled ChatGPT row.
+        let req = post_events_req(
+            BUCKET_WEB,
+            json!({ "events": [{ "timestamp_ms": now - 20_000, "duration_ms": 4_000, "data": {
+                "url": "https://chatgpt.com/",
+                "domain": "chatgpt.com",
+                "site": "chatGPT",
+                "title": "chat"
+            } }] }),
+        );
+        app.clone().oneshot(req).await.unwrap();
+
+        // Correctly labeled YouTube repeat (same detail) — must fold into the
+        // normalized "YouTube"/LTT row, proving grouping survived normalization.
+        let req = post_events_req(
+            BUCKET_WEB,
+            json!({ "events": [{ "timestamp_ms": now - 30_000, "duration_ms": 3_000, "data": {
+                "url": "https://youtube.com/watch?v=b",
+                "domain": "youtube.com",
+                "site": "YouTube",
+                "title": "vid2",
+                "browser": "Librewolf",
+                "detail": "LTT",
+                "detail_kind": "channel"
+            } }] }),
+        );
+        app.clone().oneshot(req).await.unwrap();
+
+        // /current: the latest row is the "You Tube"-labeled one → site is
+        // normalized to "YouTube"; detail/browser still ride through.
+        let cur = body_json(app.clone().oneshot(get_req("/api/v1/current")).await.unwrap()).await;
+        assert_eq!(cur["type"].as_str(), Some("browser"));
+        assert_eq!(cur["site"].as_str(), Some("YouTube"), "odd stored label must normalize at query time");
+        assert_eq!(cur["detail"].as_str(), Some("LTT"));
+        assert_eq!(cur["detail_kind"].as_str(), Some("channel"));
+        assert_eq!(cur["browser"].as_str(), Some("Librewolf"));
+
+        // /summary by_site: ONE "YouTube" row (odd + correct labels folded),
+        // detail preserved, browser split intact; ChatGPT normalized too.
+        let s = body_json(app.clone().oneshot(get_req("/api/v1/summary")).await.unwrap()).await;
+        let by_site = s["by_site"].as_array().unwrap();
+        assert_eq!(by_site.len(), 2, "normalized names fold same-domain rows — no 'You Tube' split");
+        let yt = by_site.iter().find(|r| r["name"].as_str() == Some("YouTube")).expect("YouTube row");
+        assert_eq!(yt["detail"].as_str(), Some("LTT"));
+        assert_eq!(yt["ms"].as_i64(), Some(8_000), "5s odd-labeled + 3s correctly-labeled, same (site, detail)");
+        assert_eq!(yt["browsers"][0]["browser"].as_str(), Some("Librewolf"));
+        let gpt = by_site.iter().find(|r| r["name"].as_str() == Some("ChatGPT")).expect("ChatGPT row");
+        assert_eq!(gpt["ms"].as_i64(), Some(4_000));
+        assert!(
+            !by_site.iter().any(|r| r["name"].as_str() == Some("You Tube") || r["name"].as_str() == Some("chatGPT")),
+            "odd labels must never surface in by_site"
+        );
+
+        drop(app);
+        drop(state);
+        let _ = handle.join();
+        cleanup(&path);
+    }
+
+    #[test]
+    fn summarize_normalizes_odd_site_labels() {
+        // Pure-function pin of the display rule: known domain beats the stored
+        // label; unknown domains keep the stored site (not the title-case
+        // fallback); missing site falls back to the domain, then "unknown".
+        let events = vec![
+            EventRow {
+                id: 1, bucket_id: BUCKET_WEB.into(), timestamp_ms: 100, duration_ms: 300,
+                data: json!({"site": "You Tube", "domain": "youtube.com"}),
+            },
+            EventRow {
+                id: 2, bucket_id: BUCKET_WEB.into(), timestamp_ms: 500, duration_ms: 200,
+                data: json!({"site": "chatGPT", "domain": "chatgpt.com"}),
+            },
+            EventRow {
+                id: 3, bucket_id: BUCKET_WEB.into(), timestamp_ms: 800, duration_ms: 100,
+                data: json!({"site": "My Blog", "domain": "myblog.io"}), // unknown domain → stored site
+            },
+            EventRow {
+                id: 4, bucket_id: BUCKET_WEB.into(), timestamp_ms: 1000, duration_ms: 50,
+                data: json!({"domain": "myblog.io"}), // no site → domain string
+            },
+        ];
+
+        let v = summarize(&events, 0, 2000);
+        let by_site = v["by_site"].as_array().unwrap();
+        // 4 distinct display names: YouTube, ChatGPT, "My Blog" (stored site,
+        // unknown domain), "myblog.io" (domain fallback — no stored site).
+        assert_eq!(by_site.len(), 4);
+        assert_eq!(by_site[0]["name"].as_str(), Some("YouTube"));
+        assert_eq!(by_site[0]["ms"].as_i64(), Some(300));
+        let gpt = by_site.iter().find(|r| r["name"].as_str() == Some("ChatGPT")).unwrap();
+        assert_eq!(gpt["ms"].as_i64(), Some(200));
+        let blog = by_site.iter().find(|r| r["name"].as_str() == Some("My Blog")).unwrap();
+        assert_eq!(blog["ms"].as_i64(), Some(100), "unknown domain keeps the stored site label");
+        let dom = by_site.iter().find(|r| r["name"].as_str() == Some("myblog.io")).unwrap();
+        assert_eq!(dom["ms"].as_i64(), Some(50), "no stored site → the domain string");
+        assert!(
+            !by_site.iter().any(|r| r["name"].as_str() == Some("You Tube") || r["name"].as_str() == Some("chatGPT")),
+            "odd labels must never surface"
+        );
     }
 
     #[test]

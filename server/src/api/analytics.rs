@@ -47,7 +47,7 @@ use crate::categories::{categorize, CategoryRule, MatchField, MatchType, IDLE_CO
 use crate::db::{Db, EventRow};
 use crate::error::AppError;
 use crate::idle_clip::{build_idle_intervals, clip_to_active, merge_intervals};
-use crate::names::is_browser_app;
+use crate::names::{display_site, is_browser_app, known_site};
 use crate::state::AppState;
 use crate::timeutil;
 use crate::{BUCKET_AFK, BUCKET_WEB, BUCKET_WINDOW};
@@ -170,16 +170,13 @@ fn classify(row: &EventRow) -> Option<Activity> {
             }
         }
         BUCKET_WEB => {
-            let site = row.data.get("site").and_then(Value::as_str).unwrap_or("");
-            let domain = row.data.get("domain").and_then(Value::as_str).unwrap_or("");
-            let name = if !site.is_empty() {
-                site.to_string()
-            } else if !domain.is_empty() {
-                domain.to_string()
-            } else {
-                "unknown".to_string()
-            };
-            Some(Activity::Browser(name))
+            // Query-time site normalization: a KNOWN domain wins over the
+            // stored label ("You Tube" → "YouTube", "chatGPT" → "ChatGPT")
+            // without a DB backfill; unknown domains keep the stored site,
+            // then the domain, then "unknown". Feeds by_site/timeline/
+            // sunburst/export/insights consistently; grouping stays per
+            // (site, detail).
+            Some(Activity::Browser(display_site(&row.data, "unknown")))
         }
         _ => {
             // Window bucket (and anything else) counts as app activity.
@@ -462,7 +459,11 @@ fn apply_filters(rows: Vec<EventRow>, rules: &[CategoryRule], q: &SummaryQuery) 
                 }
                 let site = row.data.get("site").and_then(Value::as_str).unwrap_or("");
                 let domain = row.data.get("domain").and_then(Value::as_str).unwrap_or("");
-                if !site.eq_ignore_ascii_case(sf) && !domain.eq_ignore_ascii_case(sf) {
+                // Compare against the NORMALIZED display name too: a row shown
+                // as "YouTube" (odd stored label + known domain) must be
+                // findable by site=YouTube, exactly like the by_site label.
+                let normalized = known_site(domain).is_some_and(|s| s.eq_ignore_ascii_case(sf));
+                if !normalized && !site.eq_ignore_ascii_case(sf) && !domain.eq_ignore_ascii_case(sf) {
                     return false;
                 }
             }
@@ -702,13 +703,21 @@ pub async fn current(
         }))),
         Some(a) => {
             let kind = if a.bucket_id == BUCKET_WEB { "browser" } else { "app" };
+            // Query-time site normalization: a KNOWN domain beats the stored
+            // label ("You Tube" → "YouTube", "chatGPT" → "ChatGPT") without a
+            // DB backfill; unknown domains keep the stored site. Same rule as
+            // the by_site/timeline labels (classify → display_site).
+            let site = match known_site(a.data.get("domain").and_then(Value::as_str).unwrap_or("")) {
+                Some(s) => Some(s.to_string()),
+                None => a.data.get("site").and_then(Value::as_str).map(str::to_string),
+            };
             Ok(Json(json!({
                 "type": kind,
                 "app": a.data.get("app").and_then(Value::as_str),
                 "title": a.data.get("title").and_then(Value::as_str),
                 "url": a.data.get("url").and_then(Value::as_str),
                 "domain": a.data.get("domain").and_then(Value::as_str),
-                "site": a.data.get("site").and_then(Value::as_str),
+                "site": site,
                 // Website detail (channel/subreddit/account) + browser dimension.
                 "detail": a.data.get("detail").and_then(Value::as_str),
                 "detail_kind": a.data.get("detail_kind").and_then(Value::as_str),

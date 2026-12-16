@@ -14,6 +14,7 @@ use crate::auth::Principal;
 use crate::categories::{categorize, CategoryRule, MatchField, MatchType};
 use crate::db::{CategoryInsert, GoalInsert, GoalUpdate};
 use crate::error::AppError;
+use crate::names::known_site;
 use crate::state::AppState;
 use crate::timeutil;
 use crate::{BUCKET_AFK, BUCKET_WEB, BUCKET_WINDOW};
@@ -584,7 +585,12 @@ fn goal_current_ms(
                     let site = row.data.get("site").and_then(Value::as_str).unwrap_or("");
                     let domain = row.data.get("domain").and_then(Value::as_str).unwrap_or("");
                     let want = g.target_ref.as_deref().unwrap_or("");
-                    if row.bucket_id == BUCKET_WEB && (site.eq_ignore_ascii_case(want) || domain.eq_ignore_ascii_case(want)) {
+                    // Query-time normalization: a site goal named "YouTube"
+                    // must also count rows whose stored label is odd ("You
+                    // Tube") but whose domain maps to YouTube — matching what
+                    // the by_site/current labels display.
+                    let normalized = known_site(domain).is_some_and(|s| s.eq_ignore_ascii_case(want));
+                    if row.bucket_id == BUCKET_WEB && (normalized || site.eq_ignore_ascii_case(want) || domain.eq_ignore_ascii_case(want)) {
                         total += dur;
                     }
                 }

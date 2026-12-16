@@ -1331,6 +1331,228 @@ async fn website_detail_browser_dimension_and_cancel_out() {
     assert_eq!(r.body["browser"], json!("Firefox"));
 }
 
+/// Detail-path trace (server leg): the exact §5.4 payloads that carry a YouTube
+/// /watch channel — the AGENT-RELAY shape (agent-enriched domain/site + the
+/// extension-supplied detail/detail_kind/browser) and the raw DIRECT-mode shape
+/// (no domain/site). Both must land with the channel intact and display site
+/// "YouTube" (never "You Tube") on /current + by_site, grouped per detail.
+#[tokio::test]
+async fn watch_channel_detail_survives_server_current_and_by_site() {
+    let (mut app, _path) = test_app_seeded("watchdetail", "admin", "admin-pass-1").await;
+
+    let r = call(
+        &mut app,
+        Method::POST,
+        "/api/v2/auth/login",
+        None,
+        Some(json!({ "username": "admin", "password": "admin-pass-1" })),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK);
+    let token = r.body["token"].as_str().unwrap().to_string();
+
+    let now = timeutil::now_ms();
+    let base = now - 300_000; // 5 min ago — everything lands inside [0, range_end]
+    let range_end = now + 60_000;
+
+    // dev-agent-shape: the agent's relay payload — data already carries the
+    // locally-enriched domain/site plus the extension's detail fields.
+    let r = call(
+        &mut app,
+        Method::POST,
+        "/api/v2/ingest",
+        Some(&token),
+        Some(json!({
+            "device": { "id": "dev-agent-shape", "hostname": "agent-pc", "os": "windows" },
+            "events": [
+                { "bucket": "aw-watcher-web", "timestamp_ms": base, "duration_ms": 60_000,
+                  "data": {
+                      "url": "https://www.youtube.com/watch?v=aaa",
+                      "title": "Some Video - YouTube",
+                      "browser": "Librewolf",
+                      "domain": "youtube.com",
+                      "site": "YouTube",
+                      "detail": "vlogbrothers",
+                      "detail_kind": "channel"
+                  } },
+            ],
+        })),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert_eq!(r.body["inserted"], json!(1));
+
+    // dev-direct-shape: the raw extension payload (direct-to-server mode) —
+    // NO domain/site; the server enriches them and must preserve the supplied
+    // detail/detail_kind/browser (/watch URLs have no URL-derivable detail).
+    let r = call(
+        &mut app,
+        Method::POST,
+        "/api/v2/ingest",
+        Some(&token),
+        Some(json!({
+            "device": { "id": "dev-direct-shape", "hostname": "direct-pc", "os": "windows" },
+            "events": [
+                { "bucket": "aw-watcher-web", "timestamp_ms": base + 120_000, "duration_ms": 30_000,
+                  "data": {
+                      "url": "https://youtube.com/watch?v=bbb",
+                      "title": "vid2",
+                      "browser": "Firefox",
+                      "detail": "LTT",
+                      "detail_kind": "channel"
+                  } },
+            ],
+        })),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert_eq!(r.body["inserted"], json!(1));
+
+    // ---- by_site: both rows display "YouTube", grouped per detail ------------
+    let r = call(
+        &mut app,
+        Method::GET,
+        &format!("/api/v2/summary?start_ms=0&end_ms={range_end}"),
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert_eq!(r.body["total_ms"].as_i64().unwrap(), 90_000);
+    let by_site = r.body["by_site"].as_array().unwrap();
+    assert_eq!(by_site.len(), 2);
+    for row in by_site {
+        assert_eq!(row["name"], json!("YouTube"), "site must be the mapped brand, never 'You Tube'");
+        assert_eq!(row["domain"], json!("youtube.com"));
+    }
+    let vlogs = by_site.iter().find(|s| s["detail"] == json!("vlogbrothers")).expect("vlogbrothers row");
+    assert_eq!(vlogs["detail_kind"], json!("channel"));
+    assert_eq!(vlogs["ms"], json!(60_000));
+    assert_eq!(vlogs["browsers"], json!([{"browser": "Librewolf", "ms": 60_000}]));
+    let ltt = by_site.iter().find(|s| s["detail"] == json!("LTT")).expect("LTT row");
+    assert_eq!(ltt["detail_kind"], json!("channel"));
+    assert_eq!(ltt["ms"], json!(30_000));
+    assert_eq!(ltt["browsers"], json!([{"browser": "Firefox", "ms": 30_000}]));
+
+    // ---- /current: the latest web row (direct shape) carries the channel ----
+    let r = call(&mut app, Method::GET, "/api/v2/current", Some(&token), None).await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert_eq!(r.body["type"], json!("browser"));
+    assert_eq!(r.body["site"], json!("YouTube"));
+    assert_eq!(r.body["domain"], json!("youtube.com"));
+    assert_eq!(r.body["detail"], json!("LTT"));
+    assert_eq!(r.body["detail_kind"], json!("channel"));
+    assert_eq!(r.body["browser"], json!("Firefox"));
+}
+
+/// Query-time site normalization: rows stored with odd labels (an odd
+/// client-supplied `site` rides through enrichment untouched) must DISPLAY as
+/// the mapped brand on /current + by_site — "You Tube" → "YouTube"
+/// (youtube.com), "chatGPT" → "ChatGPT" (chatgpt.com) — without a DB backfill.
+/// Grouping stays per (site, detail): the correctly-labeled repeat on the same
+/// domain+detail folds into the SAME row, and the site filter matches the
+/// normalized name.
+#[tokio::test]
+async fn odd_stored_site_labels_normalize_at_query_time() {
+    let (mut app, _path) = test_app_seeded("sitenorm", "admin", "admin-pass-1").await;
+
+    let r = call(
+        &mut app,
+        Method::POST,
+        "/api/v2/auth/login",
+        None,
+        Some(json!({ "username": "admin", "password": "admin-pass-1" })),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK);
+    let token = r.body["token"].as_str().unwrap().to_string();
+
+    let now = timeutil::now_ms();
+    let base = now - 300_000;
+    let range_end = now + 60_000;
+
+    // dev-norm (base-relative) — odd labels stored VERBATIM (enrichment only
+    // fills missing fields, so these ride through untouched):
+    //   A web [0s, 30s]   chatgpt.com        site="chatGPT"  browser=Firefox
+    //   B web [60s, 90s]  youtube.com/watch  site="YouTube"  detail=LTT/channel  browser=Librewolf
+    //   C web [120s,140s] youtube.com/watch  site="You Tube" detail=LTT/channel  browser=Librewolf
+    let r = call(
+        &mut app,
+        Method::POST,
+        "/api/v2/ingest",
+        Some(&token),
+        Some(json!({
+            "device": { "id": "dev-norm", "hostname": "norm-pc", "os": "windows" },
+            "events": [
+                { "bucket": "aw-watcher-web", "timestamp_ms": base, "duration_ms": 30_000,
+                  "data": { "url": "https://chatgpt.com/", "domain": "chatgpt.com", "site": "chatGPT", "title": "chat", "browser": "Firefox" } },
+                { "bucket": "aw-watcher-web", "timestamp_ms": base + 60_000, "duration_ms": 30_000,
+                  "data": { "url": "https://youtube.com/watch?v=a", "domain": "youtube.com", "site": "YouTube", "title": "vid", "detail": "LTT", "detail_kind": "channel", "browser": "Librewolf" } },
+                { "bucket": "aw-watcher-web", "timestamp_ms": base + 120_000, "duration_ms": 20_000,
+                  "data": { "url": "https://youtube.com/watch?v=b", "domain": "youtube.com", "site": "You Tube", "title": "vid2", "detail": "LTT", "detail_kind": "channel", "browser": "Librewolf" } },
+            ],
+        })),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert_eq!(r.body["inserted"], json!(3));
+
+    // ---- by_site: normalized names fold the odd + correct labels together ----
+    let r = call(
+        &mut app,
+        Method::GET,
+        &format!("/api/v2/summary?start_ms=0&end_ms={range_end}"),
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert_eq!(r.body["total_ms"].as_i64().unwrap(), 80_000);
+    let by_site = r.body["by_site"].as_array().unwrap();
+    assert_eq!(by_site.len(), 2, "no 'You Tube'/'chatGPT' split — normalized names fold");
+    let yt = by_site.iter().find(|s| s["name"] == json!("YouTube")).expect("YouTube row");
+    assert_eq!(yt["domain"], json!("youtube.com"));
+    assert_eq!(yt["detail"], json!("LTT"));
+    assert_eq!(yt["detail_kind"], json!("channel"));
+    assert_eq!(yt["ms"], json!(50_000), "30s correct-label + 20s odd-label, same (site, detail)");
+    assert_eq!(yt["browsers"], json!([{"browser": "Librewolf", "ms": 50_000}]));
+    let gpt = by_site.iter().find(|s| s["name"] == json!("ChatGPT")).expect("ChatGPT row");
+    assert_eq!(gpt["ms"], json!(30_000));
+    assert!(
+        !by_site.iter().any(|s| s["name"] == json!("You Tube") || s["name"] == json!("chatGPT")),
+        "odd labels must never surface in by_site"
+    );
+
+    // Timeline labels are normalized too (classify feeds it).
+    let timeline = r.body["timeline"].as_array().unwrap();
+    assert!(
+        !timeline.iter().any(|t| t["name"] == json!("You Tube") || t["name"] == json!("chatGPT")),
+        "odd labels must never surface in the timeline"
+    );
+
+    // ---- /current: the latest row is the odd-labeled one → normalized ------
+    let r = call(&mut app, Method::GET, "/api/v2/current", Some(&token), None).await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert_eq!(r.body["type"], json!("browser"));
+    assert_eq!(r.body["site"], json!("YouTube"), "odd stored label must normalize at query time");
+    assert_eq!(r.body["detail"], json!("LTT"));
+    assert_eq!(r.body["detail_kind"], json!("channel"));
+    assert_eq!(r.body["browser"], json!("Librewolf"));
+
+    // ---- site filter matches the NORMALIZED name ----------------------------
+    let r = call(
+        &mut app,
+        Method::GET,
+        &format!("/api/v2/summary?start_ms=0&end_ms={range_end}&site=YouTube"),
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert_eq!(r.body["total_ms"].as_i64().unwrap(), 50_000, "site=YouTube finds odd-labeled rows too");
+    assert_eq!(r.body["by_site"].as_array().unwrap().len(), 1);
+}
+
 /// §19.2 AUTHORITATIVE DEDUPE: for a device+interval covered by web events, the
 /// browser-app row is superseded EVERYWHERE — /current prefers the web entry
 /// (even though the app row starts LATER), and summary/timeline/top-apps/export

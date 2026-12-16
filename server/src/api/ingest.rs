@@ -323,6 +323,33 @@ mod tests {
     }
 
     #[test]
+    fn watch_supplied_detail_survives_validation() {
+        // Detail-path trace (ingest leg): the extension's YouTube /watch event
+        // CARRIES the content-script channel detail — validation/enrichment must
+        // preserve detail/detail_kind/browser verbatim while filling domain/site
+        // (youtube.com → "YouTube", never "You Tube").
+        let (events, _) = validate_ingest(&body(vec![ev(
+            "aw-watcher-web",
+            1000,
+            500,
+            Some(json!({
+                "url": "https://www.youtube.com/watch?v=abc",
+                "title": "vid",
+                "browser": "Librewolf",
+                "detail": "vlogbrothers",
+                "detail_kind": "channel"
+            })),
+        )]), NOW)
+            .unwrap();
+        let v: Value = serde_json::from_str(&events[0].data).unwrap();
+        assert_eq!(v["domain"].as_str(), Some("youtube.com"));
+        assert_eq!(v["site"].as_str(), Some("YouTube"));
+        assert_eq!(v["detail"].as_str(), Some("vlogbrothers")); // supplied detail preserved
+        assert_eq!(v["detail_kind"].as_str(), Some("channel"));
+        assert_eq!(v["browser"].as_str(), Some("Librewolf"));
+    }
+
+    #[test]
     fn non_object_data_becomes_empty_map() {
         let (events, _) = validate_ingest(&body(vec![ev("aw-watcher-window", 1000, 500, Some(json!("nope")))]), NOW)
             .unwrap();

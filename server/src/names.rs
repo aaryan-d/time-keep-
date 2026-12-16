@@ -49,6 +49,36 @@ pub fn site_from_domain(domain: &str) -> String {
     title_case_fallback(first_label)
 }
 
+/// The mapped brand for a domain ONLY when it is in the domain map — None for
+/// unknown domains (callers fall back to the stored site label). Query-time
+/// normalization helper: a KNOWN domain always beats whatever odd label was
+/// stored on the event ("You Tube", "chatGPT", …), correcting display without
+/// a DB backfill. Mirrors agent/src/names.rs `known_site`.
+pub fn known_site(domain: &str) -> Option<&'static str> {
+    let d = domain.trim().to_ascii_lowercase();
+    domain_map().get(d.as_str()).copied()
+}
+
+/// Display site name for a web event's data: a known-domain brand wins, else
+/// the stored `site`, else the `domain` string, else `fallback`. Used by every
+/// site-label builder (by_site rows, /current, timeline, filters, goals) so
+/// odd stored labels ("You Tube"/"chatGPT") render as the mapped brand while
+/// grouping stays per (site, detail). Mirrors agent/src/names.rs `display_site`.
+pub fn display_site(data: &Value, fallback: &str) -> String {
+    let domain = data.get("domain").and_then(Value::as_str).unwrap_or("");
+    if let Some(site) = known_site(domain) {
+        return site.to_string();
+    }
+    let site = data.get("site").and_then(Value::as_str).unwrap_or("");
+    if !site.is_empty() {
+        return site.to_string();
+    }
+    if !domain.is_empty() {
+        return domain.to_string();
+    }
+    fallback.to_string()
+}
+
 /// Extract a lowercase host from a URL: strips scheme, userinfo, port and a
 /// leading `www.`. Returns None when nothing usable is found.
 pub fn domain_from_url(url: &str) -> Option<String> {
@@ -291,6 +321,45 @@ mod tests {
     }
 
     #[test]
+    fn known_site_only_hits_the_map() {
+        // Query-time normalization source: mapped brands, case-insensitive.
+        assert_eq!(known_site("youtube.com"), Some("YouTube"));
+        assert_eq!(known_site("YOUTUBE.COM"), Some("YouTube"));
+        assert_eq!(known_site("chatgpt.com"), Some("ChatGPT"));
+        assert_eq!(known_site("github.com"), Some("GitHub"));
+        // Unknown domains → None (callers keep the stored site label, NOT the
+        // title-case fallback — that is site_from_domain's job at ingest).
+        assert_eq!(known_site("someblog.io"), None);
+        assert_eq!(known_site(""), None);
+    }
+
+    #[test]
+    fn display_site_normalizes_odd_stored_labels() {
+        // Known domain beats the stored label — "You Tube" → "YouTube",
+        // "chatGPT" → "ChatGPT" without a DB backfill.
+        let d = serde_json::json!({"site": "You Tube", "domain": "youtube.com"});
+        assert_eq!(display_site(&d, "unknown"), "YouTube");
+
+        let d = serde_json::json!({"site": "chatGPT", "domain": "chatgpt.com"});
+        assert_eq!(display_site(&d, "unknown"), "ChatGPT");
+
+        // Known domain wins even when the stored label is a DIFFERENT brand.
+        let d = serde_json::json!({"site": "Reddit", "domain": "youtube.com"});
+        assert_eq!(display_site(&d, "unknown"), "YouTube");
+
+        // Unknown domain → the stored site wins over the title-case fallback.
+        let d = serde_json::json!({"site": "My Blog", "domain": "myblog.io"});
+        assert_eq!(display_site(&d, "unknown"), "My Blog");
+
+        // No stored site → the domain string itself; neither → the fallback.
+        let d = serde_json::json!({"domain": "myblog.io"});
+        assert_eq!(display_site(&d, "unknown"), "myblog.io");
+        assert_eq!(display_site(&serde_json::json!({}), "unknown"), "unknown");
+        // Non-object payloads never panic (missing fields → fallback).
+        assert_eq!(display_site(&serde_json::json!("nope"), "unknown"), "unknown");
+    }
+
+    #[test]
     fn domain_fallback_capitalizes_first_label() {
         assert_eq!(site_from_domain("someblog.io"), "Someblog");
     }
@@ -445,6 +514,26 @@ mod tests {
         enrich_web_event(&mut data);
         assert_eq!(data["detail"].as_str(), Some("custom"));
         assert!(data.get("detail_kind").is_none());
+    }
+
+    #[test]
+    fn enrichment_preserves_extension_detail_on_watch_urls() {
+        // The extension stamps detail/detail_kind on YouTube /watch pages (the
+        // content-script channel NAME — /watch URLs have no URL-derivable
+        // detail, so the supplied value is the ONLY source). Enrichment must
+        // pass it through untouched alongside browser, while adding domain/site.
+        let mut data = Map::new();
+        data.insert("url".into(), Value::String("https://www.youtube.com/watch?v=abc".into()));
+        data.insert("title".into(), Value::String("vid".into()));
+        data.insert("browser".into(), Value::String("Librewolf".into()));
+        data.insert("detail".into(), Value::String("vlogbrothers".into()));
+        data.insert("detail_kind".into(), Value::String("channel".into()));
+        enrich_web_event(&mut data);
+        assert_eq!(data["domain"].as_str(), Some("youtube.com"));
+        assert_eq!(data["site"].as_str(), Some("YouTube"));
+        assert_eq!(data["detail"].as_str(), Some("vlogbrothers")); // preserved, not overwritten
+        assert_eq!(data["detail_kind"].as_str(), Some("channel"));
+        assert_eq!(data["browser"].as_str(), Some("Librewolf"));
     }
 
     #[test]

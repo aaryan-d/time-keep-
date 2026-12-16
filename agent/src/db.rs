@@ -698,13 +698,17 @@ fn record_events<'c>(
     Ok((inserted, merged))
 }
 
-/// True when `new_data` is the cached `old_data` PLUS late-arriving detail keys
-/// only (audit finding 5): every old key/value present unchanged in new, and any
-/// extra keys limited to `detail`/`detail_kind` — the extension's content-script
-/// enrichment that can arrive after the base event was cached. Both payloads must
-/// be JSON objects. Such an arrival MERGES into the existing row instead of
-/// inserting a duplicate overlapping one; anything else (changed values, other
-/// extra keys, fewer keys) falls through to a plain insert.
+/// True when `new_data` is the cached `old_data` PLUS late-arriving enrichment
+/// keys only (audit finding 5): every old key/value present unchanged in new,
+/// and any extra keys limited to the server's `DETAIL_LIKE_KEYS`
+/// (`detail`/`detail_kind`/`browser`) — the extension's content-script channel
+/// detail and browser brand can arrive after the base event was cached. Both
+/// payloads must be JSON objects. Such an arrival MERGES into the existing row
+/// instead of inserting a duplicate overlapping one; anything else (changed
+/// values, other extra keys, fewer keys) falls through to a plain insert.
+/// Key list mirrors server/src/db.rs DETAIL_LIKE_KEYS so the two sides merge
+/// identically (an agent-only insert there would double-count the interval in
+/// the agent's own /summary).
 fn is_late_detail_extension(old_data: &str, new_data: &str) -> bool {
     let old: Value = match serde_json::from_str(old_data) {
         Ok(v) => v,
@@ -725,7 +729,7 @@ fn is_late_detail_extension(old_data: &str, new_data: &str) -> bool {
             return false; // an existing field changed — not a late-detail arrival
         }
     }
-    new_map.keys().all(|key| old_map.contains_key(key) || key == "detail" || key == "detail_kind")
+    new_map.keys().all(|key| old_map.contains_key(key) || matches!(key.as_str(), "detail" | "detail_kind" | "browser"))
 }
 
 fn now_ms() -> i64 {
@@ -825,10 +829,17 @@ mod tests {
         ));
         // detail only → also an arrival.
         assert!(is_late_detail_extension(r#"{"a":1}"#, r#"{"a":1,"detail":"x"}"#));
+        // browser arriving late merges too — mirrors the server's DETAIL_LIKE_KEYS
+        // (detail/detail_kind/browser), so both sides collapse to ONE row.
+        assert!(is_late_detail_extension(r#"{"a":1}"#, r#"{"a":1,"browser":"Chrome"}"#));
+        assert!(is_late_detail_extension(
+            r#"{"url":"https://youtube.com/watch?v=x","site":"YouTube"}"#,
+            r#"{"browser":"Librewolf","detail":"LTT","detail_kind":"channel","site":"YouTube","url":"https://youtube.com/watch?v=x"}"#,
+        ));
         // Exact duplicate (no new keys) → false; the string-equality path merges it.
         assert!(!is_late_detail_extension(r#"{"a":1}"#, r#"{"a":1}"#));
-        // Extra key that is NOT detail/detail_kind → false.
-        assert!(!is_late_detail_extension(r#"{"a":1}"#, r#"{"a":1,"browser":"Chrome"}"#));
+        // Extra key that is NOT an enrichment key → false.
+        assert!(!is_late_detail_extension(r#"{"a":1}"#, r#"{"a":1,"note":"x"}"#));
         // An existing value changed → false (not a late-detail arrival).
         assert!(!is_late_detail_extension(r#"{"a":1}"#, r#"{"a":2,"detail":"x"}"#));
         // Fewer keys → false.

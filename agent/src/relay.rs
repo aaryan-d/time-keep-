@@ -659,20 +659,47 @@ mod tests {
         assert_eq!(t.chars().count(), 201); // 200 chars + ellipsis
     }
 
+    /// Detail-path trace (relay leg): merge_batch keys on the full data string
+    /// and passes it through verbatim — the extension's detail/detail_kind/
+    /// browser must survive into the §5.4 payload the server re-merges on its
+    /// side (heartbeat repeats collapse; the detail rides along intact).
+    #[test]
+    fn ingest_body_preserves_web_detail_and_browser() {
+        const DATA: &str = r#"{"browser":"Librewolf","detail":"LTT","detail_kind":"channel","domain":"youtube.com","site":"YouTube","title":"vid","url":"https://www.youtube.com/watch?v=x"}"#;
+        let rows = vec![
+            qrow(1, "aw-watcher-web", 1000, 500, DATA),
+            qrow(2, "aw-watcher-web", 1000, 900, DATA), // identical heartbeat → merged
+        ];
+        let merged = merge_batch(&rows);
+        assert_eq!(merged.len(), 1);
+        assert_eq!(merged[0].duration_ms, 900); // max duration kept
+        let body: Value =
+            serde_json::from_str(&build_ingest_body("dev1", "pc", "windows-x86_64", 0, "UTC", &merged)).unwrap();
+        let data = &body["events"][0]["data"];
+        assert_eq!(data["detail"].as_str(), Some("LTT"));
+        assert_eq!(data["detail_kind"].as_str(), Some("channel"));
+        assert_eq!(data["browser"].as_str(), Some("Librewolf"));
+        assert_eq!(data["site"].as_str(), Some("YouTube"));
+        assert_eq!(data["domain"].as_str(), Some("youtube.com"));
+    }
+
     /// Minimal canned server: every POST /api/v2/ingest answers 200 with the
-    /// given JSON payload. Counts received ingest requests so tests can wait
-    /// for the relay attempt.
-    fn spawn_ingest_server(payload: &'static str) -> (String, u16, Arc<AtomicUsize>) {
+    /// given JSON payload. Counts received ingest requests AND captures each
+    /// request body (so tests can assert what the relay actually shipped).
+    fn spawn_ingest_server(payload: &'static str) -> (String, u16, Arc<AtomicUsize>, Arc<std::sync::Mutex<Vec<String>>>) {
         use std::io::{BufRead, BufReader, Read, Write};
 
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind fake server");
         let port = listener.local_addr().unwrap().port();
         let hits = Arc::new(AtomicUsize::new(0));
+        let bodies: Arc<std::sync::Mutex<Vec<String>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
         let hits_thread = hits.clone();
+        let bodies_thread = bodies.clone();
         std::thread::spawn(move || {
             for conn in listener.incoming().take(8) {
                 if let Ok(mut stream) = conn {
                     let hits = hits_thread.clone();
+                    let bodies = bodies_thread.clone();
                     std::thread::spawn(move || {
                         let mut reader = BufReader::new(stream.try_clone().unwrap());
                         let mut content_length = 0usize;
@@ -695,6 +722,7 @@ mod tests {
                             let _ = reader.read_exact(&mut body);
                         }
                         hits.fetch_add(1, Ordering::Relaxed);
+                        bodies.lock().unwrap().push(String::from_utf8_lossy(&body).into_owned());
                         let resp = format!(
                             "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
                             payload.len()
@@ -705,7 +733,7 @@ mod tests {
                 }
             }
         });
-        ("127.0.0.1".to_string(), port, hits)
+        ("127.0.0.1".to_string(), port, hits, bodies)
     }
 
     /// Open a uniquely-named temp DB for relay tests (mirrors db.rs's test_db).
@@ -733,6 +761,9 @@ mod tests {
         r#"{"paused":false,"inserted":0,"merged":0,"rejected":0,"device_disabled":true}"#;
     /// §5.6 paused-ingest shape: the server inserted NOTHING (it honors pause).
     const PAUSED_PAYLOAD: &str = r#"{"paused":true,"inserted":0,"merged":0,"rejected":0}"#;
+    /// Accepted-batch shape: the server stored the rows (queue rows may delete).
+    const INGEST_OK_PAYLOAD: &str =
+        r#"{"paused":false,"inserted":1,"merged":0,"rejected":0,"device_disabled":false}"#;
 
     /// Seed one queued row, wire a relay task against the canned server config,
     /// and return (task, shutdown sender) so tests can end it gracefully.
@@ -776,7 +807,7 @@ mod tests {
         // Audit finding 11: a 200 with device_disabled:true must NOT delete queue
         // rows — the server ignored the batch entirely (inserted 0), so deleting
         // them would silently drop buffered events. The queue is held for retry.
-        let (host, port, hits) = spawn_ingest_server(DEVICE_DISABLED_PAYLOAD);
+        let (host, port, hits, _bodies) = spawn_ingest_server(DEVICE_DISABLED_PAYLOAD);
         let (db, handle, path) = relay_test_db("disabled");
         db.record(
             "aw-watcher-window",
@@ -816,7 +847,7 @@ mod tests {
         // inserts NOTHING and answers `paused:true` — deleting queue rows would
         // silently drop buffered events. The queue is held until resume, and the
         // server-driven pause flag is recorded via the SERVER-only comparison (A5).
-        let (host, port, hits) = spawn_ingest_server(PAUSED_PAYLOAD);
+        let (host, port, hits, _bodies) = spawn_ingest_server(PAUSED_PAYLOAD);
         let (db, handle, path) = relay_test_db("paused");
         db.record(
             "aw-watcher-window",
@@ -848,6 +879,58 @@ mod tests {
         // … still held after shutdown: a paused relay skips the final flush
         // (the server would ignore it), so rows survive for the next startup.
         assert_eq!(db.queue_count(), 1);
+
+        drop(db);
+        let _ = handle.join();
+        cleanup_db_files(&path);
+    }
+
+    /// Detail-path trace (relay leg, LIVE): seed a cached YouTube /watch event
+    /// carrying the extension's channel detail, run the REAL relay task against
+    /// the capturing canned server, and assert the POSTed §5.4 body carries
+    /// detail/detail_kind/browser/site exactly as cached — nothing is dropped
+    /// between the local cache and the wire.
+    #[tokio::test]
+    async fn relay_posts_queued_web_event_with_detail_intact() {
+        let (host, port, hits, bodies) = spawn_ingest_server(INGEST_OK_PAYLOAD);
+        let (db, handle, path) = relay_test_db("detailrelay");
+        db.record(
+            "aw-watcher-web",
+            vec![RawEvent {
+                timestamp_ms: 1_000,
+                duration_ms: 500,
+                data: r#"{"browser":"Librewolf","detail":"LTT","detail_kind":"channel","domain":"youtube.com","site":"YouTube","title":"vid","url":"https://www.youtube.com/watch?v=x"}"#.to_string(),
+            }],
+        )
+        .await
+        .unwrap();
+
+        let runtime = Arc::new(RuntimeFlags::new());
+        let (task, shutdown_tx) = spawn_test_relay(&db, host, port, runtime.clone());
+
+        wait_for_first_post(&hits).await;
+        // The body capture lands a hair after the hit counter — poll briefly.
+        let mut waited = 0u32;
+        let body = loop {
+            if let Some(b) = bodies.lock().unwrap().first().cloned() {
+                break b;
+            }
+            waited += 1;
+            assert!(waited < 100, "relay never captured a request body");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        };
+
+        let parsed: Value = serde_json::from_str(&body).unwrap();
+        let ev = &parsed["events"][0];
+        assert_eq!(ev["bucket"].as_str(), Some("aw-watcher-web"));
+        assert_eq!(ev["data"]["detail"].as_str(), Some("LTT"));
+        assert_eq!(ev["data"]["detail_kind"].as_str(), Some("channel"));
+        assert_eq!(ev["data"]["browser"].as_str(), Some("Librewolf"));
+        assert_eq!(ev["data"]["site"].as_str(), Some("YouTube"));
+        assert_eq!(ev["data"]["domain"].as_str(), Some("youtube.com"));
+
+        shutdown_tx.send(()).await.unwrap();
+        let _ = task.await;
 
         drop(db);
         let _ = handle.join();

@@ -4,6 +4,8 @@
 use std::collections::HashMap;
 use std::sync::OnceLock;
 
+use serde_json::Value;
+
 fn exe_map() -> &'static HashMap<&'static str, &'static str> {
     static MAP: OnceLock<HashMap<&'static str, &'static str>> = OnceLock::new();
     MAP.get_or_init(|| {
@@ -119,6 +121,36 @@ pub fn site_from_domain(domain: &str) -> String {
     title_case_fallback(first_label)
 }
 
+/// The mapped brand for a domain ONLY when it is in the domain map — None for
+/// unknown domains (callers fall back to the stored site label). Query-time
+/// normalization helper: a KNOWN domain always beats whatever odd label was
+/// stored on the event ("You Tube", "chatGPT", …), correcting display without
+/// a DB backfill. Mirrors server/src/names.rs `known_site`.
+pub fn known_site(domain: &str) -> Option<&'static str> {
+    let d = domain.trim().to_ascii_lowercase();
+    domain_map().get(d.as_str()).copied()
+}
+
+/// Display site name for a web event's data: a known-domain brand wins, else
+/// the stored `site`, else the `domain` string, else `fallback`. Used by the
+/// site-label builders (/current + /summary by_site) so odd stored labels
+/// ("You Tube"/"chatGPT") render as the mapped brand while grouping stays per
+/// (site, detail). Mirrors server/src/names.rs `display_site`.
+pub fn display_site(data: &Value, fallback: &str) -> String {
+    let domain = data.get("domain").and_then(Value::as_str).unwrap_or("");
+    if let Some(site) = known_site(domain) {
+        return site.to_string();
+    }
+    let site = data.get("site").and_then(Value::as_str).unwrap_or("");
+    if !site.is_empty() {
+        return site.to_string();
+    }
+    if !domain.is_empty() {
+        return domain.to_string();
+    }
+    fallback.to_string()
+}
+
 /// Extract a lowercase host from a URL: strips scheme, userinfo, port and a
 /// leading `www.`. Returns None when nothing usable is found.
 pub fn domain_from_url(url: &str) -> Option<String> {
@@ -221,6 +253,37 @@ mod tests {
         assert_eq!(site_from_domain("x.com"), "X");
         assert_eq!(site_from_domain("twitter.com"), "X");
         assert_eq!(site_from_domain("stackoverflow.com"), "Stack Overflow");
+    }
+
+    #[test]
+    fn known_site_only_hits_the_map() {
+        // Query-time normalization source: mapped brands, case-insensitive.
+        assert_eq!(known_site("youtube.com"), Some("YouTube"));
+        assert_eq!(known_site("YOUTUBE.COM"), Some("YouTube"));
+        assert_eq!(known_site("chatgpt.com"), Some("ChatGPT"));
+        assert_eq!(known_site("github.com"), Some("GitHub"));
+        // Unknown domains → None (callers keep the stored site label, NOT the
+        // title-case fallback — that is site_from_domain's job at ingest).
+        assert_eq!(known_site("someblog.io"), None);
+        assert_eq!(known_site(""), None);
+    }
+
+    #[test]
+    fn display_site_normalizes_odd_stored_labels() {
+        use serde_json::json;
+        // Known domain beats the stored label — "You Tube" → "YouTube",
+        // "chatGPT" → "ChatGPT" without a DB backfill.
+        assert_eq!(display_site(&json!({"site": "You Tube", "domain": "youtube.com"}), "unknown"), "YouTube");
+        assert_eq!(display_site(&json!({"site": "chatGPT", "domain": "chatgpt.com"}), "unknown"), "ChatGPT");
+        // Known domain wins even when the stored label is a DIFFERENT brand.
+        assert_eq!(display_site(&json!({"site": "Reddit", "domain": "youtube.com"}), "unknown"), "YouTube");
+        // Unknown domain → the stored site wins over the title-case fallback.
+        assert_eq!(display_site(&json!({"site": "My Blog", "domain": "myblog.io"}), "unknown"), "My Blog");
+        // No stored site → the domain string itself.
+        assert_eq!(display_site(&json!({"domain": "myblog.io"}), "unknown"), "myblog.io");
+        // Neither → the caller's fallback.
+        assert_eq!(display_site(&json!({}), "unknown"), "unknown");
+        assert_eq!(display_site(&json!({"site": "RSS"}), "unknown"), "RSS");
     }
 
     #[test]
