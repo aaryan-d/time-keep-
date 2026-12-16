@@ -155,13 +155,26 @@ pub struct MergedEvent {
     pub data: Value,
 }
 
-/// Collapse duplicate heartbeats within a queue batch: same (bucket,
-/// timestamp_ms, data) → keep first-seen order with `max(duration_ms)`. The
-/// data comparison is CANONICAL (parsed + re-serialized with sorted keys —
-/// `db::canonical_data`), so a re-emit whose JSON keys arrive in a different
-/// order still collapses instead of shipping a near-duplicate to the server.
-/// The server re-merges on its side; this only keeps payloads small after long
-/// offline periods. Pure function — unit-tested.
+/// Collapse duplicate heartbeats within a queue batch:
+///
+/// 1. Exact duplicates — same (bucket, timestamp_ms) with CANONICALLY equal
+///    data (parsed + re-serialized with sorted keys — `db::canonical_data`, so
+///    a re-emit whose JSON keys arrive in a different order still collapses) →
+///    keep first-seen position with `max(duration_ms)`.
+/// 2. Late-detail duplicates — same (bucket, timestamp_ms) where one payload is
+///    the other plus enrichment-only keys (`db::DETAIL_LIKE_KEYS`, every shared
+///    key equal — the queue-side mirror of the cache's late-detail merge in
+///    `db::record_events`): the queue holds BOTH the pre-detail snapshot and
+///    the detail-bearing re-emit of the SAME cached event, so they collapse
+///    into ONE event carrying the RICHER payload — detail/detail_kind/browser
+///    win over the pre-detail snapshot, whichever row queued first — at
+///    `max(duration_ms)`, first-seen position. The detail-bearing version is
+///    never dropped on the way to the server.
+///
+/// Genuinely different payloads at the same (bucket, ts) (changed values, other
+/// extra keys) stay SEPARATE — the cache keeps them as separate rows too, so
+/// the relay must not drop either. The server re-merges on its side; this only
+/// keeps payloads small after long offline periods. Pure function — unit-tested.
 pub fn merge_batch(rows: &[QueuedEvent]) -> Vec<MergedEvent> {
     use std::collections::HashMap;
 
@@ -170,22 +183,46 @@ pub fn merge_batch(rows: &[QueuedEvent]) -> Vec<MergedEvent> {
 
     for row in rows {
         let key = (row.bucket.clone(), row.timestamp_ms, crate::db::canonical_data(&row.data));
-        match index.get(&key) {
-            Some(&pos) => {
-                out[pos].duration_ms = out[pos].duration_ms.max(row.duration_ms);
-            }
-            None => {
-                index.insert(key, out.len());
-                out.push(MergedEvent {
-                    bucket: row.bucket.clone(),
-                    timestamp_ms: row.timestamp_ms,
-                    duration_ms: row.duration_ms,
-                    data: parse_data(&row.data),
-                });
-            }
+        if let Some(&pos) = index.get(&key) {
+            out[pos].duration_ms = out[pos].duration_ms.max(row.duration_ms);
+            continue;
         }
+        let data = parse_data(&row.data);
+        // Late-detail duplicate of an already-queued event: merge into it —
+        // the richer (detail-bearing) payload wins regardless of queue order.
+        if let Some(pos) = out.iter().position(|e| {
+            e.bucket == row.bucket
+                && e.timestamp_ms == row.timestamp_ms
+                && detail_extension_pair(&e.data, &data)
+        }) {
+            if crate::db::is_detail_extension(&out[pos].data, &data) {
+                out[pos].data = data; // the detail-bearing version ships, not the snapshot
+            }
+            out[pos].duration_ms = out[pos].duration_ms.max(row.duration_ms);
+            // Keep the canonical index valid for the merged entry so a later
+            // exact repeat of either payload collapses here instead of
+            // re-opening a duplicate.
+            index.insert(key, pos);
+            continue;
+        }
+        index.insert(key, out.len());
+        out.push(MergedEvent {
+            bucket: row.bucket.clone(),
+            timestamp_ms: row.timestamp_ms,
+            duration_ms: row.duration_ms,
+            data,
+        });
     }
     out
+}
+
+/// True when two payloads are the SAME event with a late-detail difference:
+/// either one is the other plus enrichment-only keys (`db::DETAIL_LIKE_KEYS`,
+/// shared keys equal). Checked in BOTH directions — the queue may hold the
+/// detail-bearing re-emit before or after the pre-detail snapshot; the richer
+/// one wins either way.
+fn detail_extension_pair(a: &Value, b: &Value) -> bool {
+    crate::db::is_detail_extension(a, b) || crate::db::is_detail_extension(b, a)
 }
 
 /// Parse stored data JSON; non-object payloads become an empty object (the
@@ -425,9 +462,13 @@ async fn run_relay(
 }
 
 /// Build the §5.4 ingest payload exactly as server/src/api/ingest.rs expects.
-/// The device block carries the machine's LOCAL clock info (`tz_offset_min`,
-/// `tz_name`) so the server can bucket days by the device's timezone — epoch
-/// timestamps stay absolute; the offset is what makes day-bounds correct.
+/// Each event's `data` ships VERBATIM from the merged row — after
+/// `merge_batch`'s detail collapse that is the RICHER (detail-bearing) payload,
+/// so the server stores detail/detail_kind/browser instead of the pre-detail
+/// snapshot. The device block carries the machine's LOCAL clock info
+/// (`tz_offset_min`, `tz_name`) so the server can bucket days by the device's
+/// timezone — epoch timestamps stay absolute; the offset is what makes
+/// day-bounds correct.
 fn build_ingest_body(
     device_id: &str,
     hostname: &str,
@@ -702,6 +743,98 @@ mod tests {
         assert_eq!(merged[0].data.get("detail").and_then(Value::as_str), Some("LTT"));
     }
 
+    /// Late-detail collapse (the wire fix): the queue holds the pre-detail
+    /// snapshot FIRST and the detail-bearing re-emit after it — the cache
+    /// merged them into ONE richer row (`db::record_events` late-detail merge),
+    /// and the relay must ship the RICHER payload, not the detail-less
+    /// snapshot: same ts → ONE event carrying detail/detail_kind, and
+    /// `build_ingest_body` ships that data verbatim into the §5.4 payload.
+    #[test]
+    fn merge_batch_late_detail_pair_ships_richer_row() {
+        const BASE: &str = r#"{"browser":"Librewolf","domain":"youtube.com","site":"YouTube","title":"vid","url":"https://www.youtube.com/watch?v=x"}"#;
+        const RICH: &str = r#"{"browser":"Librewolf","detail":"LTT","detail_kind":"channel","domain":"youtube.com","site":"YouTube","title":"vid","url":"https://www.youtube.com/watch?v=x"}"#;
+        let rows = vec![
+            qrow(1, "aw-watcher-web", 1000, 500, BASE), // pre-detail snapshot queued first
+            qrow(2, "aw-watcher-web", 1000, 900, RICH), // late detail-bearing re-emit
+        ];
+        let merged = merge_batch(&rows);
+        assert_eq!(merged.len(), 1, "same-ts detail pair must collapse to ONE event");
+        assert_eq!(merged[0].duration_ms, 900); // max(500, 900)
+        assert_eq!(merged[0].data.get("detail").and_then(Value::as_str), Some("LTT"));
+        assert_eq!(merged[0].data.get("detail_kind").and_then(Value::as_str), Some("channel"));
+
+        let body: Value =
+            serde_json::from_str(&build_ingest_body("dev1", "pc", "windows-x86_64", 0, "UTC", &merged)).unwrap();
+        let data = &body["events"][0]["data"];
+        assert_eq!(data["detail"].as_str(), Some("LTT"));
+        assert_eq!(data["detail_kind"].as_str(), Some("channel"));
+        assert_eq!(data["browser"].as_str(), Some("Librewolf"));
+        assert_eq!(data["site"].as_str(), Some("YouTube"));
+    }
+
+    /// Order independence + enrichment chain: the detail-bearing payload wins
+    /// no matter where it sits in the queue. A multi-step chain (base →
+    /// +browser → +detail/detail_kind) collapses to the single richest payload
+    /// in BOTH queue orders, at max duration.
+    #[test]
+    fn merge_batch_detail_collapse_keeps_richer_regardless_of_order() {
+        const BASE: &str = r#"{"site":"YouTube","url":"https://youtube.com/watch?v=x"}"#;
+        const BROWSER: &str = r#"{"browser":"Librewolf","site":"YouTube","url":"https://youtube.com/watch?v=x"}"#;
+        const RICH: &str = r#"{"browser":"Librewolf","detail":"LTT","detail_kind":"channel","site":"YouTube","url":"https://youtube.com/watch?v=x"}"#;
+
+        // Chain in arrival order (base first) …
+        let rows = vec![
+            qrow(1, "aw-watcher-web", 1000, 500, BASE),
+            qrow(2, "aw-watcher-web", 1000, 700, BROWSER),
+            qrow(3, "aw-watcher-web", 1000, 900, RICH),
+        ];
+        let merged = merge_batch(&rows);
+        assert_eq!(merged.len(), 1);
+        assert_eq!(merged[0].duration_ms, 900);
+        assert_eq!(merged[0].data.get("detail").and_then(Value::as_str), Some("LTT"));
+        assert_eq!(merged[0].data.get("browser").and_then(Value::as_str), Some("Librewolf"));
+
+        // … and in REVERSE queue order: the same single richest event.
+        let reversed: Vec<QueuedEvent> = rows.iter().rev().cloned().collect();
+        let merged_rev = merge_batch(&reversed);
+        assert_eq!(merged_rev.len(), 1);
+        assert_eq!(merged_rev[0].duration_ms, 900);
+        assert_eq!(merged_rev[0].data.get("detail").and_then(Value::as_str), Some("LTT"));
+        assert_eq!(merged_rev[0].data.get("browser").and_then(Value::as_str), Some("Librewolf"));
+
+        // Richer-first pair: the detail-bearing row still wins over the later
+        // pre-detail snapshot (duration max across both).
+        let pair = vec![
+            qrow(1, "aw-watcher-web", 2000, 300, RICH),
+            qrow(2, "aw-watcher-web", 2000, 800, BASE),
+        ];
+        let merged_pair = merge_batch(&pair);
+        assert_eq!(merged_pair.len(), 1);
+        assert_eq!(merged_pair[0].duration_ms, 800);
+        assert_eq!(merged_pair[0].data.get("detail").and_then(Value::as_str), Some("LTT"));
+    }
+
+    /// Guard: payloads that are NOT a late-detail pair stay separate even at
+    /// the same ts — a changed detail value (a different event) and extra keys
+    /// outside DETAIL_LIKE_KEYS must not collapse; the cache keeps both rows,
+    /// so the relay must ship both.
+    #[test]
+    fn merge_batch_keeps_non_detail_same_ts_payloads_separate() {
+        let rows = vec![
+            qrow(1, "aw-watcher-web", 1000, 500, r#"{"detail":"OldChan","detail_kind":"channel","site":"YouTube","url":"https://youtube.com/watch?v=x"}"#),
+            qrow(2, "aw-watcher-web", 1000, 900, r#"{"detail":"NewChan","detail_kind":"channel","site":"YouTube","url":"https://youtube.com/watch?v=x"}"#),
+        ];
+        let merged = merge_batch(&rows);
+        assert_eq!(merged.len(), 2, "changed detail value = different event, must not collapse");
+
+        let rows2 = vec![
+            qrow(1, "aw-watcher-web", 2000, 500, r#"{"url":"https://youtube.com/watch?v=x"}"#),
+            qrow(2, "aw-watcher-web", 2000, 900, r#"{"note":"x","url":"https://youtube.com/watch?v=x"}"#),
+        ];
+        let merged2 = merge_batch(&rows2);
+        assert_eq!(merged2.len(), 2, "non-detail extra key must not collapse");
+    }
+
     /// Minimal canned server: every POST /api/v2/ingest answers 200 with the
     /// given JSON payload. Counts received ingest requests AND captures each
     /// request body (so tests can assert what the relay actually shipped).
@@ -942,6 +1075,78 @@ mod tests {
         let parsed: Value = serde_json::from_str(&body).unwrap();
         let ev = &parsed["events"][0];
         assert_eq!(ev["bucket"].as_str(), Some("aw-watcher-web"));
+        assert_eq!(ev["data"]["detail"].as_str(), Some("LTT"));
+        assert_eq!(ev["data"]["detail_kind"].as_str(), Some("channel"));
+        assert_eq!(ev["data"]["browser"].as_str(), Some("Librewolf"));
+        assert_eq!(ev["data"]["site"].as_str(), Some("YouTube"));
+        assert_eq!(ev["data"]["domain"].as_str(), Some("youtube.com"));
+
+        shutdown_tx.send(()).await.unwrap();
+        let _ = task.await;
+
+        drop(db);
+        let _ = handle.join();
+        cleanup_db_files(&path);
+    }
+
+    /// Detail-path trace (relay leg, LIVE, late-detail): the cache first stores
+    /// the detail-less base event, then the detail-bearing re-emit MERGES into
+    /// it (richer data wins — the agent popup shows the channel). The queue
+    /// holds BOTH raw rows; the relay must ship the RICHER one: the captured
+    /// POST body carries ONE web event with detail/detail_kind at max
+    /// duration — never the pre-detail snapshot.
+    #[tokio::test]
+    async fn relay_posts_late_detail_web_event_with_detail_intact() {
+        let (host, port, hits, bodies) = spawn_ingest_server(INGEST_OK_PAYLOAD);
+        let (db, handle, path) = relay_test_db("latedetailrelay");
+        let base = r#"{"browser":"Librewolf","domain":"youtube.com","site":"YouTube","title":"vid","url":"https://www.youtube.com/watch?v=x"}"#;
+        let rich = r#"{"browser":"Librewolf","detail":"LTT","detail_kind":"channel","domain":"youtube.com","site":"YouTube","title":"vid","url":"https://www.youtube.com/watch?v=x"}"#;
+        db.record(
+            "aw-watcher-web",
+            vec![RawEvent { timestamp_ms: 1_000, duration_ms: 500, data: base.to_string() }],
+        )
+        .await
+        .unwrap();
+        // Late-detail arrival: SAME ts, richer data → cache merges into ONE
+        // richer row; the queue keeps both raw rows.
+        let (ins, mer) = db
+            .record(
+                "aw-watcher-web",
+                vec![RawEvent { timestamp_ms: 1_000, duration_ms: 900, data: rich.to_string() }],
+            )
+            .await
+            .unwrap();
+        assert_eq!((ins, mer), (0, 1));
+        assert_eq!(db.queue_count(), 2);
+        // The queue carries the detail-bearing row (not just the snapshot).
+        let peeked = db.peek_queue(10).unwrap();
+        assert!(
+            peeked.iter().any(|r| r.data.contains("\"detail\":\"LTT\"")),
+            "queue must carry the detail-bearing re-emit"
+        );
+
+        let runtime = Arc::new(RuntimeFlags::new());
+        let (task, shutdown_tx) = spawn_test_relay(&db, host, port, runtime.clone());
+
+        wait_for_first_post(&hits).await;
+        // The body capture lands a hair after the hit counter — poll briefly.
+        let mut waited = 0u32;
+        let body = loop {
+            if let Some(b) = bodies.lock().unwrap().first().cloned() {
+                break b;
+            }
+            waited += 1;
+            assert!(waited < 100, "relay never captured a request body");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        };
+
+        let parsed: Value = serde_json::from_str(&body).unwrap();
+        let events = parsed["events"].as_array().unwrap();
+        assert_eq!(events.len(), 1, "pre-detail snapshot + detail re-emit must ship as ONE richer event");
+        let ev = &events[0];
+        assert_eq!(ev["bucket"].as_str(), Some("aw-watcher-web"));
+        assert_eq!(ev["timestamp_ms"].as_i64(), Some(1_000));
+        assert_eq!(ev["duration_ms"].as_i64(), Some(900)); // max(500, 900)
         assert_eq!(ev["data"]["detail"].as_str(), Some("LTT"));
         assert_eq!(ev["data"]["detail_kind"].as_str(), Some("channel"));
         assert_eq!(ev["data"]["browser"].as_str(), Some("Librewolf"));

@@ -739,10 +739,19 @@ pub fn canonical_data(data: &str) -> String {
     }
 }
 
-/// True when `new_data` is the cached `old_data` PLUS late-arriving enrichment
-/// keys only (audit finding 5): every old key/value present unchanged in new,
-/// and any extra keys limited to the server's `DETAIL_LIKE_KEYS`
-/// (`detail`/`detail_kind`/`browser`) — the extension's content-script channel
+/// Enrichment keys that may arrive late as a detail re-emit (§20.1 S11):
+/// website detail (`detail`/`detail_kind`) plus `browser` (shipped by
+/// extensions on web events). The key list mirrors server/src/db.rs
+/// DETAIL_LIKE_KEYS so agent and server collapse the same rows identically (an
+/// agent-only insert on one side would double-count the interval in the other
+/// side's summaries). Shared by the cache merge (`record_events`) and the
+/// relay's queue-batch collapse (`relay::merge_batch`) so both sides detect
+/// "same event" identically.
+pub const DETAIL_LIKE_KEYS: [&str; 3] = ["detail", "detail_kind", "browser"];
+
+/// True when `new` is `old` PLUS late-arriving enrichment keys only (audit
+/// finding 5): every old key/value present unchanged in new, and any extra
+/// keys limited to `DETAIL_LIKE_KEYS` — the extension's content-script channel
 /// detail and browser brand can arrive after the base event was cached. Both
 /// payloads must be JSON objects. Such an arrival MERGES into the existing row
 /// instead of inserting a duplicate overlapping one; anything else (changed
@@ -750,18 +759,7 @@ pub fn canonical_data(data: &str) -> String {
 /// Comparison is MAP-BASED, so it is insensitive to JSON key order, and works
 /// when the stored row already carries enrichment keys (e.g. `browser`): the
 /// re-emit only needs to ADD detail-like keys on top of everything stored.
-/// Key list mirrors server/src/db.rs DETAIL_LIKE_KEYS so the two sides merge
-/// identically (an agent-only insert there would double-count the interval in
-/// the agent's own /summary).
-fn is_late_detail_extension(old_data: &str, new_data: &str) -> bool {
-    let old: Value = match serde_json::from_str(old_data) {
-        Ok(v) => v,
-        Err(_) => return false,
-    };
-    let new: Value = match serde_json::from_str(new_data) {
-        Ok(v) => v,
-        Err(_) => return false,
-    };
+pub fn is_detail_extension(old: &Value, new: &Value) -> bool {
     let (Some(old_map), Some(new_map)) = (old.as_object(), new.as_object()) else {
         return false;
     };
@@ -773,7 +771,23 @@ fn is_late_detail_extension(old_data: &str, new_data: &str) -> bool {
             return false; // an existing field changed — not a late-detail arrival
         }
     }
-    new_map.keys().all(|key| old_map.contains_key(key) || matches!(key.as_str(), "detail" | "detail_kind" | "browser"))
+    new_map.keys().all(|key| old_map.contains_key(key) || DETAIL_LIKE_KEYS.contains(&key.as_str()))
+}
+
+/// True when `new_data` is the cached `old_data` PLUS late-arriving enrichment
+/// keys only (audit finding 5) — the string-based cache-merge guard; the rule
+/// itself lives in [`is_detail_extension`]. Both payloads must parse as JSON
+/// objects; unparseable input falls through to a plain insert.
+fn is_late_detail_extension(old_data: &str, new_data: &str) -> bool {
+    let old: Value = match serde_json::from_str(old_data) {
+        Ok(v) => v,
+        Err(_) => return false,
+    };
+    let new: Value = match serde_json::from_str(new_data) {
+        Ok(v) => v,
+        Err(_) => return false,
+    };
+    is_detail_extension(&old, &new)
 }
 
 fn now_ms() -> i64 {
@@ -1049,6 +1063,41 @@ mod tests {
             .await
             .unwrap();
         assert_eq!((ins, mer), (1, 0));
+
+        drop(db);
+        let _ = handle.join();
+        remove_db_files(&path);
+    }
+
+    #[tokio::test]
+    async fn late_detail_merge_leaves_richer_row_in_queue() {
+        // The relay ships from the queue, so after a late-detail merge the
+        // queue must carry the detail-bearing data — not only the pre-detail
+        // snapshot (`relay::merge_batch` collapses the pair, richer wins; this
+        // pins the queue side of that contract).
+        let (db, handle, path) = test_db("queuedetail");
+
+        let base = r#"{"site":"YouTube","url":"https://www.youtube.com/watch?v=x"}"#;
+        db.record("aw-watcher-web", vec![ev(1_000, 500, base)]).await.unwrap();
+        let rich = r#"{"detail":"LTT","detail_kind":"channel","site":"YouTube","url":"https://www.youtube.com/watch?v=x"}"#;
+        let (ins, mer) = db.record("aw-watcher-web", vec![ev(1_000, 900, rich)]).await.unwrap();
+        assert_eq!((ins, mer), (0, 1));
+
+        // Cache: ONE richer row. Queue: both raw rows …
+        let cached = db.all_events_in_range(0, 10_000).unwrap();
+        assert_eq!(cached.len(), 1);
+        assert_eq!(cached[0].duration_ms, 900);
+        assert_eq!(cached[0].data.get("detail").and_then(Value::as_str), Some("LTT"));
+        let peeked = db.peek_queue(10).unwrap();
+        assert_eq!(peeked.len(), 2);
+
+        // … and the detail-bearing re-emit is among them.
+        let has_detail = peeked.iter().any(|r| {
+            serde_json::from_str::<Value>(&r.data)
+                .map(|v| v.get("detail").and_then(Value::as_str) == Some("LTT"))
+                .unwrap_or(false)
+        });
+        assert!(has_detail, "queue must carry the detail-bearing re-emit");
 
         drop(db);
         let _ = handle.join();
