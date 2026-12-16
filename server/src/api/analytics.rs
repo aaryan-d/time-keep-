@@ -23,7 +23,9 @@
 //! top-apps/daily/trends/sunburst via cancel-out; /current via
 //! [`preferred_active`]). Web events also carry `detail`/`detail_kind`
 //! (channel/subreddit/account) and `browser`, exposed via by_site/by_browser +
-//! `browser`/`detail_kind` filters.
+//! `browser`/`detail_kind` filters. When the selected web row lacks `detail`,
+//! `/current` fills it from a genuinely overlapping same-domain row —
+//! display-only, stored data untouched ([`web_detail_fallback`], agent mirror).
 //!
 //! §5 SHAPE RECONCILIATION (§20.1 S15): the plan's §5.5 lists bare arrays for
 //! timeline/daily/heatmap/sunburst/trends, but every handler here wraps them in
@@ -47,7 +49,7 @@ use crate::categories::{categorize, CategoryRule, MatchField, MatchType, IDLE_CO
 use crate::db::{Db, EventRow};
 use crate::error::AppError;
 use crate::idle_clip::{build_idle_intervals, clip_to_active, merge_intervals};
-use crate::names::{display_site, is_browser_app, known_site};
+use crate::names::{display_site, domain_from_url, is_browser_app, known_site};
 use crate::state::AppState;
 use crate::timeutil;
 use crate::{BUCKET_AFK, BUCKET_WEB, BUCKET_WINDOW};
@@ -628,6 +630,69 @@ fn preferred_active<'a>(rows: &'a [EventRow], active: Option<&'a EventRow>) -> O
     best.or(Some(a))
 }
 
+/// Domain of a web row for same-domain matching: the stored `domain`, else
+/// derived from `url` (same lowercase normalization as the ingest enrichment).
+/// None when neither yields anything usable. Mirror of the agent's
+/// `web_row_domain` (agent/src/api.rs).
+fn web_row_domain(row: &EventRow) -> Option<String> {
+    if let Some(d) = row.data.get("domain").and_then(Value::as_str) {
+        let d = d.trim().to_ascii_lowercase();
+        if !d.is_empty() {
+            return Some(d);
+        }
+    }
+    let url = row.data.get("url").and_then(Value::as_str)?;
+    domain_from_url(url)
+}
+
+/// DISPLAY-LEVEL detail fallback for `/current` (intermittent YouTube channel
+/// loss) — server mirror of the agent's `web_detail_fallback`
+/// (agent/src/api.rs): when the selected web row carries NO `detail`, look for
+/// a SAME-DOMAIN web row (same device) that GENUINELY overlaps the current
+/// row's interval AND carries a `detail`, and report that detail (+ its kind)
+/// instead of null. The LATEST matching row wins (starttime, then id). Stored
+/// data is NEVER altered — this only shapes the response; summary/by_site and
+/// exports keep the rows exactly as ingested.
+///
+/// Overlap is STRICT (positive-length): the extension tiles web segments
+/// end-to-end (an old segment closes exactly where the next opens), so an
+/// adjacent previous page must NOT leak its detail into the current one.
+/// An open (dur-0) current row counts up to `now_ms`; an open CANDIDATE must
+/// have started within the current interval — a duration-0 row that predates
+/// it is crash residue, not a live segment, and its detail must not surface
+/// either. Candidates come from the rows `/current` already loaded
+/// (`recent_events`, newest first); the agent queries its local cache for the
+/// same interval — same semantics, no extra round-trip on this hot endpoint.
+fn web_detail_fallback(rows: &[EventRow], current: &EventRow, now_ms: i64) -> Option<(String, String)> {
+    let domain = web_row_domain(current)?;
+    // Current interval: [start, end]; an open (dur-0) row runs to now.
+    let cur_end = if current.endtime_ms == current.starttime_ms {
+        now_ms.max(current.starttime_ms)
+    } else {
+        current.endtime_ms
+    };
+    rows.iter()
+        .filter(|r| r.bucket_id == BUCKET_WEB && r.id != current.id && r.device_id == current.device_id)
+        .filter(|r| web_row_domain(r).as_deref() == Some(domain.as_str()))
+        .filter(|r| {
+            let open = r.endtime_ms == r.starttime_ms;
+            // Open candidates count up to now; closed ones use their stored end.
+            let cand_end = if open { now_ms } else { r.endtime_ms };
+            // STRICT overlap: excludes single-point adjacency (segment tiling).
+            let overlaps = r.starttime_ms < cur_end && cand_end > current.starttime_ms;
+            // An open candidate must start within the current interval —
+            // earlier duration-0 rows are unclosed residue, not live segments.
+            let open_is_fresh = !open || r.starttime_ms >= current.starttime_ms;
+            overlaps && open_is_fresh
+        })
+        .filter(|r| !r.data.get("detail").and_then(Value::as_str).unwrap_or("").is_empty())
+        .max_by_key(|r| (r.starttime_ms, r.id))
+        .map(|r| (
+            r.data.get("detail").and_then(Value::as_str).unwrap_or("").to_string(),
+            r.data.get("detail_kind").and_then(Value::as_str).unwrap_or("").to_string(),
+        ))
+}
+
 /// Elapsed for the latest row (§16.2 emission model — mirrors the agent's read
 /// side): an agent-bucket row (window/afk) still reading duration 0 is an OPEN
 /// segment — the activity continues until `now`, so elapsed = now - starttime.
@@ -711,16 +776,37 @@ pub async fn current(
                 Some(s) => Some(s.to_string()),
                 None => a.data.get("site").and_then(Value::as_str).map(str::to_string),
             };
+            // Website detail (channel/subreddit/account) + browser dimension.
+            // DISPLAY-LEVEL fallback (agent mirror, intermittent YouTube channel
+            // loss): when the selected web row lacks detail, report the detail
+            // (+kind) of a same-domain web row that genuinely overlaps this row's
+            // interval — stored data untouched (summary/by_site keep the rows as
+            // ingested). The row's OWN detail always wins; window/app rows have
+            // no detail to fall back on.
+            let mut detail = a.data.get("detail").and_then(Value::as_str).map(str::to_string);
+            let mut detail_kind = a.data.get("detail_kind").and_then(Value::as_str).map(str::to_string);
+            if a.bucket_id == BUCKET_WEB && detail.as_deref().unwrap_or("").is_empty() {
+                if let Some((fb_detail, fb_kind)) = web_detail_fallback(&rows, a, now) {
+                    detail = Some(fb_detail);
+                    if !fb_kind.is_empty() {
+                        detail_kind = Some(fb_kind);
+                    }
+                }
+            }
             Ok(Json(json!({
                 "type": kind,
                 "app": a.data.get("app").and_then(Value::as_str),
+                // Hero-sub contract: the stored title ships through when present
+                // (the hero shows the video title, never the raw url); title-less
+                // rows answer null and url/domain carry the display fallback.
+                // Ingest stores the extension/agent title verbatim (enrichment
+                // never touches it) — pinned by the ingest + e2e tests.
                 "title": a.data.get("title").and_then(Value::as_str),
                 "url": a.data.get("url").and_then(Value::as_str),
                 "domain": a.data.get("domain").and_then(Value::as_str),
                 "site": site,
-                // Website detail (channel/subreddit/account) + browser dimension.
-                "detail": a.data.get("detail").and_then(Value::as_str),
-                "detail_kind": a.data.get("detail_kind").and_then(Value::as_str),
+                "detail": detail.as_deref(),
+                "detail_kind": detail_kind.as_deref(),
                 "browser": a.data.get("browser").and_then(Value::as_str),
                 "since_ms": a.starttime_ms,
                 // OPEN segments report continuous elapsed (now - since); closed
@@ -1590,6 +1676,128 @@ mod tests {
         let pref = preferred_active(&rows, Some(&rows[0])).unwrap();
         assert_eq!(pref.bucket_id, BUCKET_WEB);
         assert!(preferred_active(&rows, None).is_none());
+    }
+
+    // --- display-level detail fallback (agent mirror): /current detail fill ---
+
+    fn web_row(id: i64, start: i64, dur: i64, device: &str, data: Value) -> EventRow {
+        EventRow {
+            id,
+            bucket_id: BUCKET_WEB.to_string(),
+            device_id: device.to_string(),
+            starttime_ms: start,
+            endtime_ms: start + dur,
+            data,
+        }
+    }
+
+    #[test]
+    fn detail_fallback_reports_overlapping_same_domain_detail() {
+        // Current [10s, 20s] WITHOUT detail (domain derived from its url);
+        // candidate [15s, 25s] carries LTT/channel → genuine overlap fills it.
+        let current = web_row(1, 10_000, 10_000, "dev", json!({"url": "https://www.youtube.com/watch?v=a"}));
+        let cand = web_row(2, 15_000, 10_000, "dev", json!({"url": "https://youtube.com/@LTT", "detail": "LTT", "detail_kind": "channel"}));
+        let rows = vec![current.clone(), cand];
+        let fb = web_detail_fallback(&rows, &current, 30_000).expect("positive overlap must fill detail");
+        assert_eq!(fb, ("LTT".to_string(), "channel".to_string()));
+    }
+
+    #[test]
+    fn detail_fallback_latest_match_wins() {
+        // Several overlapping same-domain candidates → the LATEST (starttime,
+        // then id) wins, mirroring the agent's max_by_key((ts, id)).
+        let current = web_row(1, 10_000, 10_000, "dev", json!({"domain": "youtube.com"}));
+        let old = web_row(2, 10_500, 2_000, "dev", json!({"domain": "youtube.com", "detail": "OldChan", "detail_kind": "channel"}));
+        let new = web_row(3, 16_000, 2_000, "dev", json!({"domain": "youtube.com", "detail": "NewChan", "detail_kind": "channel"}));
+        let rows = vec![current.clone(), old, new];
+        let fb = web_detail_fallback(&rows, &current, 30_000).expect("overlap exists");
+        assert_eq!(fb.0, "NewChan");
+    }
+
+    #[test]
+    fn detail_fallback_out_of_interval_does_not_leak() {
+        // Candidate ENDED before the current interval started → no overlap.
+        let current = web_row(1, 10_000, 10_000, "dev", json!({"domain": "youtube.com"}));
+        let cand = web_row(2, 1_000, 4_000, "dev", json!({"domain": "youtube.com", "detail": "OldChan", "detail_kind": "channel"}));
+        let rows = vec![current.clone(), cand];
+        assert!(web_detail_fallback(&rows, &current, 30_000).is_none(), "out-of-interval detail must not leak");
+    }
+
+    #[test]
+    fn detail_fallback_different_domain_does_not_leak() {
+        // Overlaps the interval but a DIFFERENT domain → no fallback.
+        let current = web_row(1, 10_000, 10_000, "dev", json!({"domain": "youtube.com"}));
+        let cand = web_row(2, 11_000, 9_000, "dev", json!({"domain": "github.com", "detail": "gh-user", "detail_kind": "account"}));
+        let rows = vec![current.clone(), cand];
+        assert!(web_detail_fallback(&rows, &current, 30_000).is_none(), "different-domain detail must not leak");
+    }
+
+    #[test]
+    fn detail_fallback_adjacent_tile_does_not_leak() {
+        // The extension tiles web segments end-to-end: the previous tile closes
+        // EXACTLY where the current opens (and a next tile opens exactly at the
+        // current's end). Adjacent ≠ overlapping — single-point contact must
+        // never leak the neighbor's detail.
+        let current = web_row(1, 20_000, 10_000, "dev", json!({"domain": "youtube.com"}));
+        let prev = web_row(2, 10_000, 10_000, "dev", json!({"domain": "youtube.com", "detail": "TileChan", "detail_kind": "channel"}));
+        let next = web_row(3, 30_000, 10_000, "dev", json!({"domain": "youtube.com", "detail": "NextChan", "detail_kind": "channel"}));
+        let rows = vec![current.clone(), prev, next];
+        assert!(web_detail_fallback(&rows, &current, 50_000).is_none(), "an adjacent tile's detail must not leak");
+    }
+
+    #[test]
+    fn detail_fallback_open_current_row_counts_to_now() {
+        // Open (dur-0) current row runs to now; a CLOSED same-domain row that
+        // genuinely overlaps [now-1s, now] carries the detail (agent open-case).
+        let now = 30_000;
+        let current = web_row(1, now - 1_000, 0, "dev", json!({"domain": "youtube.com"}));
+        let cand = web_row(2, now - 3_000, 2_500, "dev", json!({"domain": "youtube.com", "detail": "OpenChan", "detail_kind": "channel"}));
+        let rows = vec![current.clone(), cand];
+        let fb = web_detail_fallback(&rows, &current, now).expect("open current counts to now");
+        assert_eq!(fb.0, "OpenChan");
+    }
+
+    #[test]
+    fn detail_fallback_open_candidate_must_start_inside_current_interval() {
+        // A dur-0 candidate PREDATING the current interval is crash residue —
+        // its detail must not surface; a dur-0 candidate INSIDE the interval is
+        // a live segment and does qualify.
+        let now = 30_000;
+        let current = web_row(1, 10_000, 10_000, "dev", json!({"domain": "youtube.com"}));
+        let residue = web_row(2, 5_000, 0, "dev", json!({"domain": "youtube.com", "detail": "Ghost", "detail_kind": "channel"}));
+        let live = web_row(3, 15_000, 0, "dev", json!({"domain": "youtube.com", "detail": "Live", "detail_kind": "channel"}));
+        let rows = vec![current.clone(), residue, live];
+        let fb = web_detail_fallback(&rows, &current, now).expect("live open candidate qualifies");
+        assert_eq!(fb.0, "Live", "residue must not win");
+    }
+
+    #[test]
+    fn detail_fallback_is_device_scoped() {
+        // Server adaptation: the agent's cache is single-device, so its device
+        // check is vacuous there; on the server another machine's same-domain
+        // row must not fill this device's detail (same per-device scoping as
+        // preferred_active / cancel-out).
+        let current = web_row(1, 10_000, 10_000, "dev-a", json!({"domain": "youtube.com"}));
+        let other = web_row(2, 11_000, 9_000, "dev-b", json!({"domain": "youtube.com", "detail": "OtherBox", "detail_kind": "channel"}));
+        let rows = vec![current.clone(), other];
+        assert!(web_detail_fallback(&rows, &current, 30_000).is_none(), "another device's detail must not leak");
+    }
+
+    #[test]
+    fn detail_fallback_only_web_rows_qualify() {
+        // Window/afk rows never qualify as detail sources, even if they somehow
+        // carried a detail field and overlapped.
+        let current = web_row(1, 10_000, 10_000, "dev", json!({"domain": "youtube.com"}));
+        let win = EventRow {
+            id: 2,
+            bucket_id: BUCKET_WINDOW.to_string(),
+            device_id: "dev".to_string(),
+            starttime_ms: 11_000,
+            endtime_ms: 20_000,
+            data: json!({"app": "Firefox", "detail": "NotAWebDetail"}),
+        };
+        let rows = vec![current.clone(), win];
+        assert!(web_detail_fallback(&rows, &current, 30_000).is_none());
     }
 
     #[test]

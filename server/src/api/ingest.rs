@@ -349,6 +349,30 @@ mod tests {
         assert_eq!(v["browser"].as_str(), Some("Librewolf"));
     }
 
+    /// Hero-sub contract (ingest leg): the extension/agent `title` rides through
+    /// ingest + enrichment VERBATIM — /current ships it so the hero shows the
+    /// video title, not the raw url. Enrichment only ever fills domain/site/
+    /// detail; it must never touch the title.
+    #[test]
+    fn web_event_title_is_stored_verbatim() {
+        let (events, _) = validate_ingest(&body(vec![ev(
+            "aw-watcher-web",
+            1000,
+            500,
+            Some(json!({
+                "url": "https://www.youtube.com/watch?v=abc",
+                "title": "Some Video - YouTube",
+                "browser": "Librewolf"
+            })),
+        )]), NOW)
+            .unwrap();
+        let v: Value = serde_json::from_str(&events[0].data).unwrap();
+        assert_eq!(v["title"].as_str(), Some("Some Video - YouTube"));
+        // Enrichment still fills the rest around it.
+        assert_eq!(v["domain"].as_str(), Some("youtube.com"));
+        assert_eq!(v["site"].as_str(), Some("YouTube"));
+    }
+
     #[test]
     fn non_object_data_becomes_empty_map() {
         let (events, _) = validate_ingest(&body(vec![ev("aw-watcher-window", 1000, 500, Some(json!("nope")))]), NOW)

@@ -1445,6 +1445,359 @@ async fn watch_channel_detail_survives_server_current_and_by_site() {
     assert_eq!(r.body["browser"], json!("Firefox"));
 }
 
+/// Login helper for the detail/title e2e tests below (fresh app per test).
+async fn login(app: &mut axum::Router) -> String {
+    let r = call(
+        app,
+        Method::POST,
+        "/api/v2/auth/login",
+        None,
+        Some(json!({ "username": "admin", "password": "admin-pass-1" })),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK);
+    r.body["token"].as_str().unwrap().to_string()
+}
+
+/// DISPLAY-LEVEL detail fallback on /current (mirror of the agent's
+/// `web_detail_fallback`): when the latest web row carries NO detail (the
+/// intermittent YouTube channel loss), the detail (+kind) of a SAME-DOMAIN web
+/// row that genuinely overlaps its interval is reported. DISPLAY-ONLY — the
+/// stored detail-less row is untouched, so summary/by_site still shows it as
+/// site-only. The row's OWN detail always wins over the fallback.
+#[tokio::test]
+async fn current_detail_fallback_from_overlapping_same_domain_row() {
+    let (mut app, _path) = test_app_seeded("fb-pos", "admin", "admin-pass-1").await;
+    let token = login(&mut app).await;
+
+    let now = timeutil::now_ms();
+    let base = now - 300_000;
+    let range_end = now + 60_000;
+
+    // dev-fb-pos (base-relative):
+    //   A web [0s, 60s]    youtube.com/@LTT        → detail LTT/channel (URL-derived)
+    //   B web [45s, 105s]  youtube.com/watch?v=abc → site-only (no detail), starts
+    //     LATER → wins /current; genuinely overlaps A (45s..60s) → fallback fills
+    //     A's detail for DISPLAY only.
+    let r = call(
+        &mut app,
+        Method::POST,
+        "/api/v2/ingest",
+        Some(&token),
+        Some(json!({
+            "device": { "id": "dev-fb-pos", "hostname": "fb-pc", "os": "windows" },
+            "events": [
+                { "bucket": "aw-watcher-web", "timestamp_ms": base, "duration_ms": 60_000,
+                  "data": { "url": "https://youtube.com/@LTT", "title": "LTT", "browser": "Librewolf" } },
+                { "bucket": "aw-watcher-web", "timestamp_ms": base + 45_000, "duration_ms": 60_000,
+                  "data": { "url": "https://youtube.com/watch?v=abc", "title": "vid", "browser": "Librewolf" } },
+            ],
+        })),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert_eq!(r.body["inserted"], json!(2));
+
+    // ---- /current: B is selected (latest start) and carries the FALLBACK detail
+    let r = call(&mut app, Method::GET, "/api/v2/current?device=dev-fb-pos", Some(&token), None).await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert_eq!(r.body["type"], json!("browser"));
+    assert_eq!(r.body["since_ms"].as_i64().unwrap(), base + 45_000, "the row's OWN fields stand");
+    assert_eq!(r.body["url"], json!("https://youtube.com/watch?v=abc"));
+    assert_eq!(r.body["detail"], json!("LTT"), "overlapping same-domain detail fills the gap");
+    assert_eq!(r.body["detail_kind"], json!("channel"));
+
+    // ---- DISPLAY-ONLY: summary/by_site keeps the rows exactly as ingested ----
+    let r = call(
+        &mut app,
+        Method::GET,
+        &format!("/api/v2/summary?start_ms=0&end_ms={range_end}&device=dev-fb-pos"),
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK);
+    let by_site = r.body["by_site"].as_array().unwrap();
+    assert_eq!(by_site.len(), 2, "the detail-less row stays its own by_site row (no backfill)");
+    let ltt = by_site.iter().find(|s| s["detail"] == json!("LTT")).expect("LTT row");
+    assert_eq!(ltt["ms"], json!(60_000));
+    let site_only = by_site.iter().find(|s| s["name"] == json!("YouTube") && s["detail"].is_null()).expect("site-only row");
+    assert_eq!(site_only["ms"], json!(60_000));
+
+    // ---- the row's OWN detail always wins (fallback never overrides it) ----
+    // dev-fb-own: J [0s, 40s] youtube.com/@Other (detail=Other) overlaps
+    // I [10s, 50s] youtube.com/watch?v=c with its OWN detail=Mine → I is
+    // selected (starts later) and keeps "Mine".
+    let r = call(
+        &mut app,
+        Method::POST,
+        "/api/v2/ingest",
+        Some(&token),
+        Some(json!({
+            "device": { "id": "dev-fb-own", "hostname": "fb-pc", "os": "windows" },
+            "events": [
+                { "bucket": "aw-watcher-web", "timestamp_ms": base, "duration_ms": 40_000,
+                  "data": { "url": "https://youtube.com/@Other", "browser": "Librewolf" } },
+                { "bucket": "aw-watcher-web", "timestamp_ms": base + 10_000, "duration_ms": 40_000,
+                  "data": { "url": "https://youtube.com/watch?v=c", "title": "vid c", "browser": "Librewolf", "detail": "Mine", "detail_kind": "channel" } },
+            ],
+        })),
+    )
+    .await;
+    assert_eq!(r.body["inserted"], json!(2));
+    let r = call(&mut app, Method::GET, "/api/v2/current?device=dev-fb-own", Some(&token), None).await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert_eq!(r.body["detail"], json!("Mine"), "the row's own detail always wins");
+}
+
+/// Fallback negative guards (agent mirror): an ADJACENT previous tile (closes
+/// exactly where the current opens), an OUT-OF-INTERVAL row and a
+/// DIFFERENT-DOMAIN row never leak their detail into the detail-less current
+/// row. Each scenario lives on its own device so /current stays deterministic.
+#[tokio::test]
+async fn current_detail_fallback_negatives_never_leak() {
+    let (mut app, _path) = test_app_seeded("fb-neg", "admin", "admin-pass-1").await;
+    let token = login(&mut app).await;
+
+    let now = timeutil::now_ms();
+    let base = now - 300_000;
+
+    // dev-fb-adj: previous tile [0s, 60s] WITH detail closes EXACTLY where the
+    // current tile [60s, 120s] opens — adjacent ≠ overlapping → no leak.
+    let r = call(
+        &mut app,
+        Method::POST,
+        "/api/v2/ingest",
+        Some(&token),
+        Some(json!({
+            "device": { "id": "dev-fb-adj", "hostname": "fb-pc", "os": "windows" },
+            "events": [
+                { "bucket": "aw-watcher-web", "timestamp_ms": base, "duration_ms": 60_000,
+                  "data": { "url": "https://youtube.com/watch?v=a", "browser": "Librewolf", "detail": "TileChan", "detail_kind": "channel" } },
+                { "bucket": "aw-watcher-web", "timestamp_ms": base + 60_000, "duration_ms": 60_000,
+                  "data": { "url": "https://youtube.com/watch?v=b", "browser": "Librewolf" } },
+            ],
+        })),
+    )
+    .await;
+    assert_eq!(r.body["inserted"], json!(2));
+    let r = call(&mut app, Method::GET, "/api/v2/current?device=dev-fb-adj", Some(&token), None).await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert_eq!(r.body["since_ms"].as_i64().unwrap(), base + 60_000);
+    assert!(r.body["detail"].is_null(), "an adjacent tile's detail must not leak");
+    assert!(r.body["detail_kind"].is_null());
+
+    // dev-fb-out: candidate [0s, 30s] ENDED before the current [60s, 120s]
+    // started → out of interval → no leak.
+    let r = call(
+        &mut app,
+        Method::POST,
+        "/api/v2/ingest",
+        Some(&token),
+        Some(json!({
+            "device": { "id": "dev-fb-out", "hostname": "fb-pc", "os": "windows" },
+            "events": [
+                { "bucket": "aw-watcher-web", "timestamp_ms": base, "duration_ms": 30_000,
+                  "data": { "url": "https://youtube.com/watch?v=c", "browser": "Librewolf", "detail": "OldChan", "detail_kind": "channel" } },
+                { "bucket": "aw-watcher-web", "timestamp_ms": base + 60_000, "duration_ms": 60_000,
+                  "data": { "url": "https://youtube.com/watch?v=d", "browser": "Librewolf" } },
+            ],
+        })),
+    )
+    .await;
+    assert_eq!(r.body["inserted"], json!(2));
+    let r = call(&mut app, Method::GET, "/api/v2/current?device=dev-fb-out", Some(&token), None).await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert!(r.body["detail"].is_null(), "out-of-interval detail must not leak");
+
+    // dev-fb-diff: the candidate overlaps but is reddit.com (different domain)
+    // → no leak into the youtube.com current row.
+    let r = call(
+        &mut app,
+        Method::POST,
+        "/api/v2/ingest",
+        Some(&token),
+        Some(json!({
+            "device": { "id": "dev-fb-diff", "hostname": "fb-pc", "os": "windows" },
+            "events": [
+                { "bucket": "aw-watcher-web", "timestamp_ms": base + 30_000, "duration_ms": 60_000,
+                  "data": { "url": "https://reddit.com/r/rust", "browser": "Firefox" } },
+                { "bucket": "aw-watcher-web", "timestamp_ms": base + 60_000, "duration_ms": 60_000,
+                  "data": { "url": "https://youtube.com/watch?v=e", "browser": "Librewolf" } },
+            ],
+        })),
+    )
+    .await;
+    assert_eq!(r.body["inserted"], json!(2));
+    let r = call(&mut app, Method::GET, "/api/v2/current?device=dev-fb-diff", Some(&token), None).await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert_eq!(r.body["site"], json!("YouTube"));
+    assert!(r.body["detail"].is_null(), "different-domain detail must not leak");
+}
+
+/// Open-segment case (agent mirror): the current row is an OPEN (dur-0) web
+/// segment without detail; its interval counts up to NOW, so a closed
+/// same-domain row that genuinely overlaps [ts, now] carries the detail.
+#[tokio::test]
+async fn current_detail_fallback_open_row_counts_to_now() {
+    let (mut app, _path) = test_app_seeded("fb-open", "admin", "admin-pass-1").await;
+    let token = login(&mut app).await;
+
+    let now = timeutil::now_ms();
+
+    // dev-fb-open:
+    //   K web [now-3s, now-0.5s] youtube.com/watch?v=f → detail OpenChan (closed)
+    //   L web [now-1s, now-1s]   youtube.com/          → OPEN (dur 0), no detail,
+    //     starts latest → wins /current; counts to now → overlaps K.
+    let r = call(
+        &mut app,
+        Method::POST,
+        "/api/v2/ingest",
+        Some(&token),
+        Some(json!({
+            "device": { "id": "dev-fb-open", "hostname": "fb-pc", "os": "windows" },
+            "events": [
+                { "bucket": "aw-watcher-web", "timestamp_ms": now - 3_000, "duration_ms": 2_500,
+                  "data": { "url": "https://youtube.com/watch?v=f", "browser": "Librewolf", "detail": "OpenChan", "detail_kind": "channel" } },
+                { "bucket": "aw-watcher-web", "timestamp_ms": now - 1_000, "duration_ms": 0,
+                  "data": { "url": "https://youtube.com/", "browser": "Librewolf" } },
+            ],
+        })),
+    )
+    .await;
+    assert_eq!(r.body["inserted"], json!(2));
+
+    let r = call(&mut app, Method::GET, "/api/v2/current?device=dev-fb-open", Some(&token), None).await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert_eq!(r.body["type"], json!("browser"));
+    assert_eq!(r.body["since_ms"].as_i64().unwrap(), now - 1_000, "the open row's own fields stand");
+    assert_eq!(r.body["duration_ms"].as_i64().unwrap(), 0, "open web row: stored duration stands");
+    assert_eq!(r.body["detail"], json!("OpenChan"), "open current counts to now → overlapping detail fills");
+    assert_eq!(r.body["detail_kind"], json!("channel"));
+}
+
+/// Hero-sub contract on /current: the stored video TITLE ships through when
+/// present (the hero shows the title, not the raw url); a title-less row
+/// answers title=null with url/domain carrying the display fallback. (Title
+/// storage is pinned by the ingest unit test; this proves the full path.)
+#[tokio::test]
+async fn current_passes_title_through_when_present() {
+    let (mut app, _path) = test_app_seeded("cur-title", "admin", "admin-pass-1").await;
+    let token = login(&mut app).await;
+
+    let now = timeutil::now_ms();
+    let base = now - 300_000;
+
+    let r = call(
+        &mut app,
+        Method::POST,
+        "/api/v2/ingest",
+        Some(&token),
+        Some(json!({
+            "device": { "id": "dev-title-a", "hostname": "title-pc", "os": "windows" },
+            "events": [
+                { "bucket": "aw-watcher-web", "timestamp_ms": base, "duration_ms": 30_000,
+                  "data": { "url": "https://youtube.com/watch?v=t1", "title": "Some Video - YouTube", "browser": "Librewolf" } },
+            ],
+        })),
+    )
+    .await;
+    assert_eq!(r.body["inserted"], json!(1));
+
+    let r = call(&mut app, Method::GET, "/api/v2/current?device=dev-title-a", Some(&token), None).await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert_eq!(r.body["type"], json!("browser"));
+    assert_eq!(r.body["title"], json!("Some Video - YouTube"), "the title must ship, never be dropped");
+    assert_eq!(r.body["url"], json!("https://youtube.com/watch?v=t1"));
+
+    // Title-less row → title null (hero falls back to url/domain), url/domain ship.
+    let r = call(
+        &mut app,
+        Method::POST,
+        "/api/v2/ingest",
+        Some(&token),
+        Some(json!({
+            "device": { "id": "dev-title-b", "hostname": "title-pc", "os": "windows" },
+            "events": [
+                { "bucket": "aw-watcher-web", "timestamp_ms": base, "duration_ms": 30_000,
+                  "data": { "url": "https://reddit.com/r/rust", "browser": "Firefox" } },
+            ],
+        })),
+    )
+    .await;
+    assert_eq!(r.body["inserted"], json!(1));
+    let r = call(&mut app, Method::GET, "/api/v2/current?device=dev-title-b", Some(&token), None).await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert!(r.body["title"].is_null(), "title absent → null, url/domain carry the display");
+    assert_eq!(r.body["url"], json!("https://reddit.com/r/rust"));
+    assert_eq!(r.body["domain"], json!("reddit.com"));
+}
+
+/// §5.4 ingest passthrough → /summary: a STORED web detail surfaces on the
+/// by_site rows (detail + detail_kind) — both the extension-supplied /watch
+/// detail and the URL-derived detail for known sites; a detail-less row stays
+/// a single site-only row with detail null.
+#[tokio::test]
+async fn stored_web_detail_surfaces_in_summary_by_site() {
+    let (mut app, _path) = test_app_seeded("bs-detail", "admin", "admin-pass-1").await;
+    let token = login(&mut app).await;
+
+    let now = timeutil::now_ms();
+    let base = now - 300_000;
+    let range_end = now + 60_000;
+
+    // dev-bs (base-relative):
+    //   P web [0s, 30s]    youtube.com/watch?v=p  + extension detail vlogbrothers/channel
+    //   Q web [60s, 90s]   reddit.com/r/rust      → detail rust/subreddit (URL-derived)
+    //   R web [120s, 150s] youtube.com/watch?v=r  → site-only (detail null)
+    let r = call(
+        &mut app,
+        Method::POST,
+        "/api/v2/ingest",
+        Some(&token),
+        Some(json!({
+            "device": { "id": "dev-bs", "hostname": "bs-pc", "os": "windows" },
+            "events": [
+                { "bucket": "aw-watcher-web", "timestamp_ms": base, "duration_ms": 30_000,
+                  "data": { "url": "https://youtube.com/watch?v=p", "title": "vid p", "browser": "Librewolf", "detail": "vlogbrothers", "detail_kind": "channel" } },
+                { "bucket": "aw-watcher-web", "timestamp_ms": base + 60_000, "duration_ms": 30_000,
+                  "data": { "url": "https://reddit.com/r/rust", "browser": "Firefox" } },
+                { "bucket": "aw-watcher-web", "timestamp_ms": base + 120_000, "duration_ms": 30_000,
+                  "data": { "url": "https://youtube.com/watch?v=r", "browser": "Librewolf" } },
+            ],
+        })),
+    )
+    .await;
+    assert_eq!(r.body["inserted"], json!(3));
+
+    let r = call(
+        &mut app,
+        Method::GET,
+        &format!("/api/v2/summary?start_ms=0&end_ms={range_end}&device=dev-bs"),
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert_eq!(r.body["total_ms"].as_i64().unwrap(), 90_000);
+    let by_site = r.body["by_site"].as_array().unwrap();
+    assert_eq!(by_site.len(), 3, "one row per (site, detail) — detail-less stays separate");
+
+    let vlogs = by_site.iter().find(|s| s["detail"] == json!("vlogbrothers")).expect("stored detail must surface");
+    assert_eq!(vlogs["name"], json!("YouTube"));
+    assert_eq!(vlogs["detail_kind"], json!("channel"));
+    assert_eq!(vlogs["ms"], json!(30_000));
+
+    let rust = by_site.iter().find(|s| s["detail"] == json!("rust")).expect("URL-derived detail must surface");
+    assert_eq!(rust["name"], json!("Reddit"));
+    assert_eq!(rust["detail_kind"], json!("subreddit"));
+    assert_eq!(rust["ms"], json!(30_000));
+
+    let site_only = by_site.iter().find(|s| s["name"] == json!("YouTube") && s["detail"].is_null()).expect("site-only row");
+    assert!(site_only["detail_kind"].is_null());
+    assert_eq!(site_only["ms"], json!(30_000));
+}
+
 /// Query-time site normalization: rows stored with odd labels (an odd
 /// client-supplied `site` rides through enrichment untouched) must DISPLAY as
 /// the mapped brand on /current + by_site — "You Tube" → "YouTube"
