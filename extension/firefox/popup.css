@@ -90,3 +90,7 @@ h1 { font-size: 13px; font-weight: 600; flex: 1; }
 .hidden { display: none; }
 .offline-note { color: var(--red); font-size: 12px; text-align: center; margin-top: 2px; }
 .muted { color: var(--muted); }
+/* YouTube channel-extraction debug line (storage.local yt_debug / yt_channel /
+   yt_debug_bg) — small, so the user can see on their own machine what the
+   extraction produced when attach fails. */
+.yt-debug { font-size: 11px; margin-top: 4px; word-break: break-word; }

@@ -81,6 +81,19 @@
  *   Each message carries the url it was read from, so the background can reject late
  *   messages from an older video (openSeq/URL guard). The background holds the page's
  *   FIRST event ≤2.5 s (DETAIL_EXTRACT_TIMEOUT_MS) so detail lands merge-safe.
+ *
+ *   OBSERVABILITY + MESSAGE-INDEPENDENT HANDOFF (attach must work even when
+ *   runtime.sendMessage fails — the Librewolf case — and be diagnosable on the
+ *   user's machine):
+ *   - every extraction attempt logs via console.debug and stores
+ *     {url, channel, error, ts} in storage.local `yt_debug` (rendered by popup.js);
+ *   - the extracted channel is ALSO written to storage.local `yt_channel` as
+ *     {url, channel, detail_kind, ts} — the background reads it (at openPage, on its
+ *     ~10 s pass and on the 60 s alarm) and attaches detail when its url matches the
+ *     open page, so attachment no longer depends on message passing;
+ *   - on /watch pages the script re-checks at ~1 s / 3 s / 8 s (added to the
+ *     300/1200/2000 ms passes) so a lost first message still attaches later.
+ *     Per-URL dedupe (reportedUrl) keeps the re-checks from spamming.
  */
 
 "use strict";
@@ -267,6 +280,9 @@
   // --- reporting + stale-owner guard -----------------------------------------
 
   const HREF_POLL_MS = 2000; // location.href safety-net poll cadence
+  // /watch pages re-check at these extra delays (~1 s / 3 s / 8 s) so a lost
+  // first message still attaches later (per-URL dedupe prevents spam).
+  const WATCH_RECHECK_MS = [1000, 3000, 8000];
 
   let reportedUrl = null;      // last URL whose send RESOLVED — report once per page URL
   let sendPending = false;     // a send is in flight — don't duplicate while it's pending
@@ -285,6 +301,55 @@
     const oc = currentOwnerClean();
     if (lastChannel && oc && oc !== lastChannel) return true;      // owner changed vs last reported channel
     return false; // DOM still shows the OLD video — do NOT stamp it onto the new URL
+  }
+
+  // --- diagnostics + message-independent handoff -------------------------------
+
+  function isWatchHref(href) {
+    return /^https?:\/\/(www\.)?youtube\.com\/watch/i.test(href);
+  }
+
+  let lastDebugWriteAt = 0; // rate-limit the EMPTY-result debug write (the observer
+                           // fires on every mutation — don't spam storage.local)
+  let lastHandoffAt = 0;    // rate-limit the handoff write the same way
+
+  /** Log + store the last extraction result: storage.local `yt_debug`
+   *  ({url, channel, error, ts}) — popup.js renders it so the user can see on
+   *  their own machine what the extraction produced (Librewolf diagnosis).
+   *  force=true always records (success / failure); empty results are rate-limited
+   *  to ~1/s because the MutationObserver fires report() on every mutation. */
+  function writeDebug(channel, error, force) {
+    const now = Date.now();
+    if (!force && !channel && now - lastDebugWriteAt < 1000) return; // empty-result spam guard
+    lastDebugWriteAt = now;
+    const rec = { url: location.href, channel: channel || "", error: error || null, ts: now };
+    console.debug("time-tracker: yt-channel extraction", rec);
+    try {
+      if (api.storage && api.storage.local) api.storage.local.set({ yt_debug: rec });
+    } catch (e) {
+      // debug write is best-effort — never breaks tracking
+    }
+  }
+
+  /** MESSAGE-INDEPENDENT handoff: store the extracted channel in storage.local
+   *  `yt_channel` ({url, channel, detail_kind, ts}) — the background reads it on
+   *  openPage / its ~10 s pass / the alarm and attaches detail when the url matches
+   *  the open page, EVEN IF runtime.sendMessage failed (Firefox/Librewolf). Written
+   *  BEFORE the send so a failed/rejected send cannot lose it. Rate-limited to ~1/s
+   *  (a failing send retries on every observer tick). */
+  function writeHandoff(channel) {
+    const now = Date.now();
+    if (lastHandoffAt && now - lastHandoffAt < 1000) return;
+    lastHandoffAt = now;
+    try {
+      if (api.storage && api.storage.local) {
+        api.storage.local.set({
+          yt_channel: { url: location.href, channel, detail_kind: "channel", ts: now },
+        });
+      }
+    } catch (e) {
+      // handoff write is best-effort — the message path still carries the channel
+    }
   }
 
   function report() {
@@ -311,7 +376,15 @@
           if (m) channel = clean(m[1]);
         }
       }
-      if (!channel) return; // not ready yet — a later re-check will catch it
+      if (!channel) {
+        // Nothing usable yet — record the empty result (what the page produced)
+        // for diagnosis; a later re-check retries.
+        writeDebug("", null, false);
+        return;
+      }
+
+      // MESSAGE-INDEPENDENT handoff FIRST — survives a failed sendMessage.
+      writeHandoff(channel);
 
       sendPending = true;
       const href = location.href;
@@ -325,16 +398,19 @@
           reportedUrl = href;
           lastChannel = channel;
           lastReportedTitle = document.title;
+          writeDebug(channel, null, true);
         })
-        .catch(() => {
+        .catch((e) => {
           // background momentarily unavailable / rejected — reportedUrl stays unset
-          // so a later re-check retries this page.
+          // so a later re-check retries this page. Record the failure for diagnosis.
           sendPending = false;
+          writeDebug(channel, (e && e.message) || String(e), true);
         });
     } catch (e) {
       // sendMessage can throw synchronously when the background is unavailable —
       // leave reportedUrl unset so a later re-check retries.
       sendPending = false;
+      writeDebug("", (e && e.message) || String(e), true);
     }
   }
 
@@ -396,9 +472,14 @@
     // YouTube fills the owner area asynchronously; retry a few times so a slow
     // render still lands (each report() is guarded by reportedUrl + the gate).
     // 2000 ms stays inside the background's 2.5 s detail hold (merge-safe).
+    // /watch pages ALSO re-check at ~1 s / 3 s / 8 s so a lost first message
+    // still attaches later (the background accepts late attaches merge-safe).
     setTimeout(report, 300);
     setTimeout(report, 1200);
     setTimeout(report, 2000);
+    if (isWatchHref(location.href)) {
+      for (const ms of WATCH_RECHECK_MS) setTimeout(report, ms);
+    }
   }
 
   window.addEventListener("popstate", onNavigate);

@@ -56,6 +56,43 @@ function loadTarget() {
     .catch(() => { /* keep the default base */ });
 }
 
+/** Debug diagnostics: storage.local `yt_debug` (content-script extraction),
+ *  `yt_channel` (message-independent handoff) and `yt_debug_bg` (background
+ *  fallback read) — render a small line so the user can see on their own machine
+ *  what the YouTube channel extraction produced (Librewolf attach failures). */
+function loadDebug() {
+  const api = globalThis.browser ?? globalThis.chrome;
+  return Promise.resolve(api.storage.local.get(["yt_debug", "yt_channel", "yt_debug_bg"]))
+    .then((s) => renderDebug(s || {}))
+    .catch(() => { /* storage read failure → keep the line hidden */ });
+}
+
+function debugPart(rec) {
+  if (!rec || typeof rec !== "object") return "";
+  const ch = typeof rec.channel === "string" && rec.channel.trim() ? rec.channel.trim() : "none";
+  const err = typeof rec.error === "string" && rec.error.trim() ? ` (${rec.error.trim()})` : "";
+  return `${ch}${err}`;
+}
+
+function renderDebug(s) {
+  const el = $("yt-debug");
+  if (!el) return;
+  const parts = [];
+  const cs = debugPart(s.yt_debug);
+  const ho = debugPart(s.yt_channel);
+  const bg = debugPart(s.yt_debug_bg);
+  if (cs) parts.push(`page: ${cs}`);
+  if (ho) parts.push(`handoff: ${ho}`);
+  if (bg) parts.push(`fallback: ${bg}`);
+  if (parts.length === 0) {
+    el.textContent = "";
+    el.classList.add("hidden");
+    return;
+  }
+  el.textContent = "YT debug — " + parts.join(" · ");
+  el.classList.remove("hidden");
+}
+
 let currentBaseMs = 0;   // duration_ms reported by the target for "current"
 let currentBaseAt = 0;   // Date.now() when that reading was taken
 let tickTimer = null;
@@ -247,6 +284,7 @@ function renderToday(summary) {
 
 async function refresh() {
   await loadTarget(); // pick up any mode/port/host/api_key change since the last read
+  await loadDebug();  // refresh the YouTube-extraction debug line
   const [currentRes, summaryRes] = await Promise.allSettled([
     getJson("/current"),
     getJson("/summary"),

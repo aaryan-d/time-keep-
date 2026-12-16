@@ -51,6 +51,20 @@
  *      alarm pass retries the one-shot executeScript read → detail attached + re-emit
  *      SAME timestamp (late-detail merge lands); retries stop once obtained
  *      (per-tab detailObtained).
+ *  19. yt-channel.js interval re-send + diagnostics: on a /watch page the script
+ *      schedules re-checks at ~1 s/3 s/8 s (lost first message still attaches later),
+ *      dedupes per URL (no spam), logs every extraction via console.debug, stores
+ *      {url, channel, error, ts} in `yt_debug` AND the message-independent handoff
+ *      {url, channel, detail_kind, ts} in `yt_channel` — even when runtime.sendMessage
+ *      FAILS (Librewolf case); non-/watch pages schedule no 1 s/3 s/8 s re-checks.
+ *  20. background yt_debug_bg + ~10 s fallback retry: the fallback read's last result
+ *      + error are stored for popup diagnostics; the DEDICATED ~10 s retry timer
+ *      (not the 30 s heartbeat pass) attaches detail once the read starts succeeding,
+ *      without any alarm.
+ *  21. storage-handoff attach (message-independent): `yt_channel` is read at openPage
+ *      and on the ~10 s pass / alarm; detail attaches when its url matches the open
+ *      page (host+path+v=) even when the message path is stubbed to fail; a
+ *      url-MISMATCH handoff (different video id) is ignored.
  * No real network, no browser needed — pure Node.
  */
 
@@ -196,8 +210,13 @@ function loadBackground({ health = null, dom = null, executeScriptResult = undef
 
   // Wrap in a function scope: top-level let/const in a Script would land in the
   // realm's global lexical environment and collide across scenarios. The inner
-  // "use strict" stays in directive position inside the wrapper.
-  vm.runInThisContext(`(function () {\n${CODE}\n})()`, { filename: SCRIPT });
+  // "use strict" stays in directive position inside the wrapper. `console` is
+  // shadowed with a silent stub so the console.debug diagnostics (yt_debug_bg /
+  // handoff logging) don't spam the test output.
+  vm.runInThisContext(
+    `(function (console) {\n${CODE}\n})({ log() {}, warn() {}, debug() {}, error() {} })`,
+    { filename: SCRIPT },
+  );
 
   return {
     store,
@@ -465,7 +484,7 @@ console.log(`smoke: background.js target modes (brand=${EXPECTED_BRAND})`);
       setTimeout: () => 0, // suppress the delayed re-checks
       setInterval: () => 0, // suppress the href poll
       clearTimeout: () => {},
-      console,
+      console: { log() {}, warn() {}, debug() {}, error() {} },
     };
     ctx.globalThis.browser = { runtime: { sendMessage: (msg) => { sent = msg; } } };
     vm.runInNewContext(CS_CODE, ctx);
@@ -669,7 +688,7 @@ console.log(`smoke: background.js target modes (brand=${EXPECTED_BRAND})`);
     setTimeout: (cb) => { cb(); return 0; }, // run re-checks / observer throttle immediately
     setInterval: (cb) => { pollCb = cb; return 0; }, // capture the ~2 s href poll
     clearTimeout: () => {},
-    console,
+    console: { log() {}, warn() {}, debug() {}, error() {} },
   };
   ctx.globalThis.browser = { runtime: { sendMessage: (msg) => sent.push(msg) } };
   vm.runInNewContext(CS_CODE, ctx);
@@ -765,7 +784,7 @@ console.log(`smoke: background.js target modes (brand=${EXPECTED_BRAND})`);
     setTimeout: (cb) => { cb(); return 0; }, // run re-checks / observer throttle immediately
     setInterval: () => 0,
     clearTimeout: () => {},
-    console,
+    console: { log() {}, warn() {}, debug() {}, error() {} },
   };
   ctx.globalThis.browser = { runtime: { sendMessage: (msg) => sent.push(msg) } };
   vm.runInNewContext(CS_CODE, ctx);
@@ -1226,6 +1245,195 @@ console.log(`smoke: background.js target modes (brand=${EXPECTED_BRAND})`);
   await sleep(300);
   check("retry: retries stop once detail obtained (detailObtained)",
     env.calls.executeScript.length === 2, `executeScript calls ${env.calls.executeScript.length}`);
+}
+
+// 19. yt-channel.js INTERVAL RE-SEND + yt_debug + yt_channel HANDOFF (Librewolf
+//     attach robustness): on a /watch page the script schedules re-checks at
+//     ~1 s/3 s/8 s (a lost first message still attaches later), dedupes per URL,
+//     logs every extraction via console.debug, stores {url, channel, error, ts}
+//     in `yt_debug` AND the message-independent handoff {url, channel,
+//     detail_kind, ts} in `yt_channel` — even when runtime.sendMessage FAILS.
+{
+  const url = "https://www.youtube.com/watch?v=dbg";
+  const dom = { 'a[href*="/@"]': el("/@scishow", "SciShow") };
+  const mkCtx = (href, send, selDom) => {
+    const timers = [];
+    const debugLogs = [];
+    const store = {};
+    const sent = [];
+    const ctx = {
+      globalThis: {},
+      location: { href },
+      URL, // host global the vm context doesn't inherit (real browsers have it)
+      document: {
+        documentElement: {},
+        querySelector: (sel) => (selDom ? selDom[sel] : null) || null,
+        querySelectorAll: (sel) => {
+          const v = selDom ? selDom[sel] : null;
+          if (!v) return [];
+          return Array.isArray(v) ? v : [v];
+        },
+      },
+      window: {
+        addEventListener: () => {},
+        history: { pushState: () => {}, replaceState: () => {} },
+      },
+      MutationObserver: class { constructor(cb) { this.cb = cb; } observe() {} disconnect() {} },
+      setTimeout: (cb, ms) => { timers.push({ cb, ms }); return timers.length; }, // record, don't run
+      setInterval: () => 0,
+      clearTimeout: () => {},
+      console: { debug: (...a) => debugLogs.push(a), log() {}, warn() {}, error() {} },
+    };
+    ctx.globalThis.browser = {
+      runtime: {
+        sendMessage: (msg) => {
+          sent.push(msg);
+          return send(msg);
+        },
+      },
+      storage: { local: { set: (o) => { Object.assign(store, o); return Promise.resolve(); } } },
+    };
+    vm.runInNewContext(CS_CODE, ctx);
+    return { timers, debugLogs, store, sent };
+  };
+
+  // a) Normal send: document_idle report + ~1 s/3 s/8 s re-checks on /watch.
+  const a = mkCtx(url, () => Promise.resolve(), dom);
+  check("interval: document_idle send carries the channel",
+    a.sent.length === 1 && a.sent[0].channel === "SciShow" && a.sent[0].url === url, JSON.stringify(a.sent));
+  check("interval: /watch re-checks scheduled at ~1s/3s/8s",
+    [1000, 3000, 8000].every((ms) => a.timers.some((t) => t.ms === ms)), JSON.stringify(a.timers.map((t) => t.ms)));
+  await sleep(0); // drain: reportedUrl stamped, yt_debug written
+
+  check("debug: yt_debug stores {url, channel, ts}",
+    !!a.store.yt_debug && a.store.yt_debug.url === url && a.store.yt_debug.channel === "SciShow"
+      && typeof a.store.yt_debug.ts === "number", JSON.stringify(a.store.yt_debug));
+  check("debug: handoff yt_channel stores {url, channel, detail_kind, ts}",
+    !!a.store.yt_channel && a.store.yt_channel.url === url && a.store.yt_channel.channel === "SciShow"
+      && a.store.yt_channel.detail_kind === "channel" && typeof a.store.yt_channel.ts === "number",
+    JSON.stringify(a.store.yt_channel));
+  check("debug: extraction result logged to console.debug",
+    a.debugLogs.some((args) => args[1] && args[1].channel === "SciShow"), JSON.stringify(a.debugLogs));
+
+  // b) Per-URL dedupe: firing the 8 s re-check for the SAME url must NOT re-send.
+  const t8 = a.timers.find((t) => t.ms === 8000);
+  t8.cb();
+  await sleep(0);
+  check("interval: per-URL dedupe — 8s re-check does not spam (sent stays 1)",
+    a.sent.length === 1, JSON.stringify(a.sent));
+
+  // c) MESSAGE-INDEPENDENT: sendMessage FAILS → the handoff is STILL written and
+  //    yt_debug records the error (Librewolf diagnosis).
+  const c = mkCtx(url, () => Promise.reject(new Error("bg down")), dom);
+  await sleep(0);
+  check("handoff: yt_channel written even when sendMessage fails",
+    !!c.store.yt_channel && c.store.yt_channel.channel === "SciShow" && c.store.yt_channel.detail_kind === "channel",
+    JSON.stringify(c.store.yt_channel));
+  check("debug: failed send recorded in yt_debug.error",
+    !!c.store.yt_debug && typeof c.store.yt_debug.error === "string" && c.store.yt_debug.error.includes("bg down"),
+    JSON.stringify(c.store.yt_debug));
+
+  // d) Empty extraction: yt_debug records channel "" (what the page produced);
+  //    no handoff (nothing usable to hand off).
+  const d = mkCtx(url, () => Promise.resolve(), {});
+  await sleep(0);
+  check("debug: empty extraction stores channel '' (diagnosable)",
+    !!d.store.yt_debug && d.store.yt_debug.channel === "" && d.store.yt_debug.url === url,
+    JSON.stringify(d.store.yt_debug));
+  check("debug: empty extraction writes NO handoff", !d.store.yt_channel, JSON.stringify(d.store.yt_channel));
+
+  // e) Non-/watch page: no 1 s/3 s/8 s re-checks scheduled.
+  const e = mkCtx("https://www.youtube.com/", () => Promise.resolve(), {});
+  check("interval: non-/watch page schedules no 1s/3s/8s re-checks",
+    !e.timers.some((t) => t.ms === 1000 || t.ms === 3000 || t.ms === 8000),
+    JSON.stringify(e.timers.map((t) => t.ms)));
+}
+
+// 20. BACKGROUND yt_debug_bg + ~10 s FALLBACK RETRY: the fallback read's last
+//     result + error are stored for popup diagnostics, and the DEDICATED ~10 s
+//     retry timer (not the 30 s heartbeat pass) attaches detail once the read
+//     starts succeeding — no alarm fired.
+{
+  const allEvents = (env) => env.calls.fetch
+    .filter((c) => (c.opts?.method ?? "GET") === "POST")
+    .flatMap((c) => JSON.parse(c.opts.body).events || []);
+  const url = "https://www.youtube.com/watch?v=bgdbg";
+  const env = loadBackground({ executeScriptResult: undefined }); // reads FAIL
+  await sleep(150);
+  env.setTab({ id: 90, url, title: "v" });
+  env.fireActivated();
+  await sleep(2_900); // hold released URL-only; the deadline read recorded a failure
+  check("bgdebug: yt_debug_bg records the failed deadline read",
+    !!env.store.yt_debug_bg && env.store.yt_debug_bg.url === url && env.store.yt_debug_bg.channel === null
+      && typeof env.store.yt_debug_bg.error === "string" && typeof env.store.yt_debug_bg.ts === "number",
+    JSON.stringify(env.store.yt_debug_bg));
+
+  env.st.executeScriptResult = "SciShow"; // the read now succeeds
+  await sleep(10_600); // the ~10 s retry timer fires (no alarm fired here)
+  const evs = allEvents(env).filter((e) => e.data?.url === url);
+  check("bgretry: detail attaches within ~10 s (faster than the 30 s heartbeat pass)",
+    evs.length === 2 && evs[1].data.detail === "SciShow" && evs[1].data.detail_kind === "channel"
+      && evs[1].timestamp_ms === evs[0].timestamp_ms,
+    JSON.stringify(evs.map((e) => [e.timestamp_ms, e.data.detail])));
+  check("bgdebug: yt_debug_bg records the successful read",
+    env.store.yt_debug_bg.channel === "SciShow" && !env.store.yt_debug_bg.error,
+    JSON.stringify(env.store.yt_debug_bg));
+  check("bgretry: executeScript fired once at the deadline + once on the ~10 s pass",
+    env.calls.executeScript.length === 2, `executeScript calls ${env.calls.executeScript.length}`);
+}
+
+// 21. STORAGE-HANDOFF ATTACH (message-independent) — `yt_channel` is read at
+//     openPage and on the ~10 s pass; detail attaches when its url matches the
+//     open page (host+path+v=) even when the message path is stubbed to fail
+//     (no message ever arrives); a url-MISMATCH handoff is ignored.
+{
+  const allEvents = (env) => env.calls.fetch
+    .filter((c) => (c.opts?.method ?? "GET") === "POST")
+    .flatMap((c) => JSON.parse(c.opts.body).events || []);
+  const url = "https://www.youtube.com/watch?v=handoff";
+
+  // a) Handoff present at OPEN → attaches at open time without any message.
+  const env = loadBackground({ executeScriptResult: undefined });
+  env.store.yt_channel = { url, channel: "SciShow", detail_kind: "channel", ts: Date.now() };
+  await sleep(150);
+  env.setTab({ id: 91, url, title: "v" });
+  env.fireActivated();
+  await sleep(250);
+  const evs = allEvents(env).filter((e) => e.data?.url === url);
+  check("handoff: attach at open time without any message (detail on the first event)",
+    evs.length === 1 && evs[0].data.detail === "SciShow" && evs[0].data.detail_kind === "channel",
+    JSON.stringify(evs.map((e) => e.data)));
+
+  // b) Message path dead + deadline read fails → URL-only; the handoff written
+  //    afterwards attaches on the ~10 s pass (no alarm fired), SAME timestamp.
+  const env2 = loadBackground({ executeScriptResult: undefined });
+  await sleep(150);
+  env2.setTab({ id: 92, url, title: "v" });
+  env2.fireActivated();
+  await sleep(2_900); // hold released URL-only (no handoff, no message, read fails)
+  const first = allEvents(env2).filter((e) => e.data?.url === url);
+  check("handoff: URL-only row lands when every path is dead",
+    first.length === 1 && !first[0].data.detail, JSON.stringify(first.map((e) => e.data)));
+  env2.store.yt_channel = { url, channel: "SciShow", detail_kind: "channel", ts: Date.now() };
+  await sleep(10_600); // the ~10 s pass reads the handoff
+  const evs2 = allEvents(env2).filter((e) => e.data?.url === url);
+  check("handoff: ~10 s pass attaches the handoff detail with the SAME timestamp (merge lands)",
+    evs2.length === 2 && evs2[1].data.detail === "SciShow" && evs2[1].timestamp_ms === evs2[0].timestamp_ms,
+    JSON.stringify(evs2.map((e) => [e.timestamp_ms, e.data.detail])));
+
+  // c) URL-MISMATCH handoff (different video id) is IGNORED — page stays URL-only.
+  const env3 = loadBackground({ executeScriptResult: undefined });
+  env3.store.yt_channel = {
+    url: "https://www.youtube.com/watch?v=OTHER",
+    channel: "Wrong Channel", detail_kind: "channel", ts: Date.now(),
+  };
+  await sleep(150);
+  env3.setTab({ id: 93, url, title: "v" });
+  env3.fireActivated();
+  await sleep(2_900); // open-time handoff rejected (v= mismatch) + deadline read fails
+  const evs3 = allEvents(env3).filter((e) => e.data?.url === url);
+  check("handoff: url-mismatch storage handoff ignored (no wrong channel stamped)",
+    evs3.length === 1 && !evs3[0].data.detail, JSON.stringify(evs3.map((e) => e.data)));
 }
 
 console.log(failures === 0 ? "\nsmoke: ALL PASS" : `\nsmoke: ${failures} FAILURE(S)`);

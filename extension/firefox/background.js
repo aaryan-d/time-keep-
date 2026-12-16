@@ -39,13 +39,23 @@
  *     (older-version persistence) can't run the seq check → accepted.
  *     At the hold deadline a one-shot tabs.executeScript fallback read recovers detail
  *     on re-opens (focus-regain / title-change / worker-restart) where the content
- *     script won't re-report for an already-reported URL (finding 4). EVERY ~30 s
- *     heartbeat pass and the 60 s alarm ALSO retry that read for a /watch page whose
- *     open event still lacks detail — the content-script message path loses detail
- *     intermittently (MV3 worker races, rehydrated state, guard drops). When a retry
- *     yields a channel it is attached to the open event (re-emit SAME timestamp +
- *     data+detail so the agent/server late-detail merge lands) and retries STOP for
- *     that page (per-tab detailObtained). Every failure falls back to URL-only. reddit/x/twitch need no DOM read — their URLs already
+ *     script won't re-report for an already-reported URL (finding 4). THREE paths
+ *     recover detail for a /watch page whose open event still lacks detail:
+ *     (a) the content-script message, (b) MESSAGE-INDEPENDENT STORAGE HANDOFF — the
+ *     content script writes {url, channel, detail_kind, ts} to storage.local
+ *     `yt_channel`; this is read at openPage, on the ~10 s pass and on the 60 s
+ *     alarm, and attached when its url matches the open page (host+path+v=) — so
+ *     attachment works even when runtime.sendMessage fails (Firefox/Librewolf), and
+ *     (c) the executeScript fallback read, retried by a DEDICATED ~10 s timer
+ *     (DETAIL_RETRY_INTERVAL_MS) plus the 30 s heartbeat pass and the 60 s alarm.
+ *     When a path yields a channel it is attached to the open event (re-emit SAME
+ *     timestamp + data+detail so the agent/server late-detail merge lands) and
+ *     retries STOP for that page (per-tab detailObtained). Every failure falls back
+ *     to URL-only.
+ *     OBSERVABILITY: the content script's last extraction is in storage.local
+ *     `yt_debug` and the fallback read's last result + error in `yt_debug_bg`
+ *     (both logged via console.debug, both rendered by popup.js) — attach failures
+ *     are diagnosable on the user's machine. reddit/x/twitch need no DOM read — their URLs already
  *     parse to channel/subreddit/account. See the extraction section.
  *   - FOCUS-BASED RESUME (leave/return precision): tabs.onActivated only fires for tab
  *     changes INSIDE browser windows — switching to a desktop app and back can fire
@@ -118,6 +128,7 @@ const STALE_TAIL_MS = 60_000;             // ...then don't claim time beyond las
 const MAX_QUEUE_LEN = 500;                // buffer cap (agent-down resilience)
 const BATCH_SIZE = 50;                    // events per POST
 const DETAIL_EXTRACT_TIMEOUT_MS = 2_500;  // hard deadline for the content-script detail hold
+const DETAIL_RETRY_INTERVAL_MS = 10_000; // fallback/handoff retry cadence until detail obtained
 const DEVICE_ALIGN_INTERVAL_MS = 300_000; // generated device-id re-check cadence: every few minutes
 
 // --- persistent state (survives MV3 service-worker termination) -------------
@@ -473,7 +484,9 @@ function flushQueue() {
 // (merge compares timestamp AND data — a mid-page data change would insert an overlapping
 // duplicate). At the deadline a one-shot tabs.executeScript fallback read recovers detail
 // on re-opens (finding 4); attach is guarded against late messages from older pages
-// (finding 6 — url match, openSeq fallback).
+// (finding 6 — url match, openSeq fallback). A MESSAGE-INDEPENDENT storage handoff
+// (storage.local `yt_channel` written by the content script) is read at openPage and on
+// every ~10 s pass / alarm — attachment does not depend on runtime.sendMessage.
 
 // Table-driven: an entry fires only when its host matches AND needsDetail(pathname).
 // reddit.com (/r/<sub>), x.com / twitter.com (/<handle>) and twitch.tv (/<channel>)
@@ -715,58 +728,124 @@ const YT_FALLBACK_READ_CODE = `(() => {
   return "";
 })()`;
 
+/** Debug diagnostics: storage.local `yt_debug_bg` = {url, channel, error, ts} —
+ *  the LAST fallback-read result + any error (console.debug logs it; popup.js
+ *  renders it) so attach failures are diagnosable on the user's machine. */
+function recordDetailDebug(url, channel, error) {
+  const rec = { url: url || "", channel: channel || null, error: error || null, ts: Date.now() };
+  console.debug("time-tracker: yt fallback read", rec);
+  try {
+    api.storage.local.set({ yt_debug_bg: rec });
+  } catch (err) {
+    console.warn("time-tracker: yt_debug_bg write failed", err);
+  }
+}
+
 /** One-shot tabs.executeScript fallback read (finding 4). Returns a clean channel name
  *  or null — never throws. Chrome answers an array (one result per frame); Firefox may
- *  answer a bare value — both shapes are handled. */
-async function readDetailFallback(tabId) {
-  if (!api.tabs || typeof api.tabs.executeScript !== "function") return null;
+ *  answer a bare value — both shapes are handled. Every attempt is recorded to
+ *  `yt_debug_bg` (result + error) for the popup's debug line. */
+async function readDetailFallback(tabId, url) {
+  if (!api.tabs || typeof api.tabs.executeScript !== "function") {
+    recordDetailDebug(url, null, "executeScript unavailable");
+    return null;
+  }
   try {
     const res = await api.tabs.executeScript(tabId, { code: YT_FALLBACK_READ_CODE });
     const r = Array.isArray(res)
       ? res.find((x) => typeof x === "string" && x.trim().length > 0)
       : res;
-    return typeof r === "string" && r.trim().length > 0 ? r.trim() : null;
+    const channel = typeof r === "string" && r.trim().length > 0 ? r.trim() : null;
+    recordDetailDebug(url, channel, channel ? null : "no channel found");
+    return channel;
   } catch (err) {
-    return null; // agent/permission/engine failure → URL-only release
+    recordDetailDebug(url, null, (err && err.message) || String(err));
+    return null; // engine/permission failure → URL-only release
   }
 }
 
-// --- periodic detail-read retry (the intermittent-missing-detail fix) --------------
+/** MESSAGE-INDEPENDENT storage handoff: read storage.local `yt_channel` — written by
+ *  yt-channel.js on every extraction ({url, channel, detail_kind, ts}). Returns
+ *  {channel, url} or null. The URL-match guard lives in attachChannelDetail
+ *  (host+path+v= via detailMessageMatches), so a stale handoff from an older video
+ *  can never stamp the open page. */
+async function readChannelHandoff() {
+  try {
+    const stored = await api.storage.local.get("yt_channel");
+    const rec = stored && stored.yt_channel;
+    if (!rec || typeof rec !== "object") return null;
+    const channel = typeof rec.channel === "string" ? rec.channel.trim() : "";
+    if (!channel || typeof rec.url !== "string") return null;
+    return { channel, url: rec.url };
+  } catch (err) {
+    return null; // storage read failure → fall through to the executeScript path
+  }
+}
+
+// --- periodic detail-recovery (the intermittent-missing-detail fix) --------------
 // The content-script message path can lose detail intermittently: MV3 worker races
 // (message received while the worker dies before attach), rehydrated state, and the
-// attach guards dropping messages. The hold-deadline read is ONE-SHOT, so a page whose
-// first read failed would stay detail-less forever. So EVERY ~30 s heartbeat pass and
-// the 60 s alarm ALSO retry a one-shot tabs.executeScript read (same tiers + cleaning
-// gate as yt-channel.js: ytInitialData owner freshness-gated → DOM inner anchor →
-// /channel/ name → href @handle) for a /watch page whose open event still lacks detail
-// — until one yields a channel: detail is attached to the open event (attachChannelDetail
+// attach guards dropping messages — on Librewolf runtime.sendMessage can fail outright.
+// So a /watch page whose open event still lacks detail is recovered by TWO standing
+// paths, driven by a DEDICATED ~10 s timer (DETAIL_RETRY_INTERVAL_MS) plus the 30 s
+// heartbeat pass and the 60 s alarm:
+//   (b) MESSAGE-INDEPENDENT storage handoff — storage.local `yt_channel` written by
+//       yt-channel.js ({url, channel, detail_kind, ts}); attached when its url matches
+//       the open page (host+path+v= via attachChannelDetail's guard);
+//   (c) the one-shot tabs.executeScript read (same tiers + cleaning gate as
+//       yt-channel.js: ytInitialData owner freshness-gated → DOM inner anchor →
+//       /channel/ name → href @handle).
+// Until one yields a channel: detail is attached to the open event (attachChannelDetail
 // re-emits the SAME timestamp with data+detail so the agent/server late-detail merge
 // lands) and retries STOP for that page instance (per-tab detailObtained, keyed
 // tabId → openSeq). Nothing found yet → the next pass retries; failures stay URL-only.
 const detailObtained = new Map(); // tabId -> openSeq of the page whose read yielded a channel
-let detailReadInFlight = false;   // one read at a time — heartbeat pass and alarm don't stack
+let detailReadInFlight = false;   // one read at a time — timer pass and alarm don't stack
 
 async function maybeRetryDetailRead() {
   if (!state || !isYouTubeWatch(state.url)) return;
   if (state.detail || state.pendingDetail) return; // detail present, or the hold owns the read
   const seq = state.openSeq;
   if (detailObtained.get(state.tabId) === seq) return; // this page already yielded a channel
-  if (detailReadInFlight) return;
-  detailReadInFlight = true;
   const tabId = state.tabId;
   const url = state.url;
+  // Path (b): the storage handoff — message-independent.
+  const handoff = await readChannelHandoff();
+  if (handoff) {
+    attachChannelDetail(tabId, handoff.channel, handoff.url, seq);
+    if (state && state.tabId === tabId && state.detail) {
+      detailObtained.set(tabId, seq); // attached → stop retrying for this page
+      return;
+    }
+  }
+  // Path (c): the executeScript fallback read.
+  if (detailReadInFlight) return;
+  detailReadInFlight = true;
   let channel = null;
   try {
-    channel = await readDetailFallback(tabId);
+    channel = await readDetailFallback(tabId, url);
   } finally {
     detailReadInFlight = false;
   }
-  if (!channel) return; // nothing readable yet — a later heartbeat/alarm pass retries
+  if (!channel) return; // nothing readable yet — a later pass retries
   // A channel was obtained: attach it to the open event (guard: same tab + same page →
   // accepted; a mid-read navigation makes the guard reject the stamp) and stop retrying
   // for THIS page instance. attachChannelDetail re-emits same timestamp + data+detail.
   attachChannelDetail(tabId, channel, url, seq);
   detailObtained.set(tabId, seq);
+}
+
+// Dedicated ~10 s retry driver: the 30 s heartbeat pass / 60 s alarm are too slow for
+// the Librewolf attach failure — a detail-less /watch page recovers within ~10 s once
+// a path starts succeeding. maybeRetryDetailRead's guards make idle passes cheap.
+let detailRetryTimer = null;
+function startDetailRetryTimer() {
+  if (detailRetryTimer) clearTimeout(detailRetryTimer);
+  detailRetryTimer = setTimeout(async () => {
+    detailRetryTimer = null;
+    await maybeRetryDetailRead();
+    startDetailRetryTimer();
+  }, DETAIL_RETRY_INTERVAL_MS);
 }
 
 let openSeq = 0; // monotonic guard — stale async detail reads can't touch newer state
@@ -791,13 +870,20 @@ function openPage(tab, now) {
   // startup clears pendingDetail and handleActiveTab emits the first event URL-only.
   state.pendingDetail = true;
   saveState();
+  // Path (b) at OPEN: the content script may have already written the channel to
+  // storage.local `yt_channel` (message-independent) — read it now and attach when
+  // its url matches this page. A write that lands AFTER this open is picked up by
+  // the ~10 s pass / alarm instead.
+  readChannelHandoff().then((h) => {
+    if (h) attachChannelDetail(tab.id, h.channel, h.url, seq);
+  });
   setTimeout(async () => {
     if (!state || state.tabId !== tab.id || state.url !== tab.url || state.openSeq !== seq || !state.pendingDetail) return;
     // Deadline reached with no content-script message yet. Before releasing URL-only,
     // one-shot fallback DOM read (finding 4) — recovers detail on re-opens (focus-regain
     // / title-change / worker-restart) where the content script won't re-report for an
     // already-reported URL, and on slow first renders.
-    const detail = isYouTubeWatch(tab.url) ? await readDetailFallback(tab.id) : null;
+    const detail = isYouTubeWatch(tab.url) ? await readDetailFallback(tab.id, tab.url) : null;
     if (!state || state.tabId !== tab.id || state.url !== tab.url || state.openSeq !== seq || !state.pendingDetail) return;
     if (detail) {
       state.detail = detail;
@@ -1032,6 +1118,7 @@ loaded = loadTarget()
   .then(() => {
     api.alarms.create(ALARM_NAME, { periodInMinutes: ALARM_PERIOD_MINUTES });
     startHeartbeatTimer();
+    startDetailRetryTimer(); // ~10 s detail-recovery driver (Librewolf attach robustness)
     schedule(handleActiveTab); // seed state (or re-sync after worker restart)
     pump();                    // flush anything buffered while the target was down
   });

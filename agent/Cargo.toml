@@ -1,6 +1,6 @@
 [package]
 name = "activity-timer-agent"
-version = "2.2.7"
+version = "2.2.8"
 edition = "2021"
 description = "Activity Timer local agent: Win32 watchers + local SQLite cache + offline forward queue + relay to the main server (plan.md v2 §3.2/§6)"
 
