@@ -113,9 +113,10 @@ page). In direct-to-server mode the agent is optional — configure the target k
 `/watch` page it reads the channel NAME from the DOM (visible text preferred — never @handles or
 "UC…" IDs) and stamps it on the web event, so YouTube rows carry a channel instead of staying
 site-only. The popup's **CURRENT** line shows **"YouTube — <channel>"** when the target exposes the
-detail: direct-to-server mode shows it instantly; in default agent mode the agent's `/current` does
-not expose `detail` yet, so the popup shows site-only "YouTube" and the channel appears in the
-server's top-sites after the relay (~10 s). Note the popup reads the agent's `/api/v1/current`, which
+detail: direct-to-server mode shows it instantly; in default agent mode the agent's
+`/api/v1/current` is web-preferred and passes the cached `detail` through, so the popup shows the
+channel as soon as the event reaches the agent (within ~30–40 s when the heartbeat fallback read
+attached it). Note the popup reads the agent's `/api/v1/current`, which
 is **web-preferred** — while the extension is posting it shows the extension's website entry, not the
 agent's window-title entry. Site-only on the dashboard means the DOM read fell back (page not fully
 loaded) or the event hasn't arrived yet — see Troubleshooting below.
@@ -244,8 +245,10 @@ When a site (or a YouTube channel) doesn't show up, verify the chain in order:
    **web-preferred**: while the extension is posting it reports the **extension's website
    entry**, not the agent's window-title entry — the popup is not a mirror of what the exe
    reports. The channel suffix (`YouTube — <channel>`) appears when the target exposes
-   `detail` — direct-to-server mode instantly; the agent's `/current` does not yet, so an
-   agent-mode popup showing site-only "YouTube" is expected. Verify the channel at step 3.
+   `detail` — both modes do: direct-to-server instantly, and the agent's `/api/v1/current` is
+   web-preferred and passes the cached detail through. If the popup shows site-only while the
+   stored rows carry detail, it's a display fallback; if the stored rows have NO detail, the
+   content-script/fallback read isn't running — see the Permanent-install checklist below.
 3. **Server top-sites** — within ~10 s the dashboard row shows **"YouTube — <channel>"**
    (channel NAME). Dashboard showing only the video title / site-only "YouTube" means either
    the **channel DOM read fell back** (page not fully loaded — the background holds the
@@ -256,17 +259,42 @@ When a site (or a YouTube channel) doesn't show up, verify the chain in order:
    Librewolf/Zen: `about:debugging` → reload (or remove + re-load); Opera:
    `opera://extensions` → refresh. A stale build/add-on is the most common cause of
    "my change didn't appear".
+
 ## Permanent install (survives restarts)
 
-Temporary add-ons (about:debugging) are removed on every browser restart. For a PERMANENT install:
+Temporary add-ons (about:debugging) are **unloaded when the browser restarts** — re-load them after
+every restart. A permanent install via `.xpi` **survives restarts**. For a PERMANENT install:
 
 **Librewolf / Zen (Firefox/Gecko):**
-1. Run `extension\make-extension-xpi.ps1` ? produces `extension\firefox.xpi`.
-2. `about:config` ? set `xpinstall.signatures.required` = `false` (allows local unsigned installs).
-3. `about:addons` ? "Install Add-on From File..." ? pick `extension\firefox.xpi`.
+1. Run `extension\make-extension-xpi.ps1` → produces `extension\firefox.xpi`.
+2. `about:config` → set `xpinstall.signatures.required` = `false` (allows local unsigned installs).
+3. `about:addons` → "Install Add-on From File..." → pick `extension\firefox.xpi`.
    The extension is now installed permanently and stays across restarts.
 (Alternative signed route: submit the xpi to AMO as unlisted, then install the signed build.)
 
-**Opera (Chromium):** `opera://extensions` ? Developer mode ? Load unpacked ? `extension\chrome\` folder. Unpacked loads persist across restarts (no signature needed). `extension\chrome.zip` is the folder zip if you prefer.
+**Opera (Chromium):** `opera://extensions` → Developer mode → Load unpacked → `extension\chrome\`
+folder. Unpacked loads persist across restarts (no signature needed). `extension\chrome.zip` is the
+folder zip if you prefer.
 
-Note: after any code change, rebuild (`build-extension.ps1` / `make-extension-xpi.ps1`) and reinstall the xpi (or refresh the unpacked Opera load).
+Note: after any code change, rebuild (`build-extension.ps1` / `make-extension-xpi.ps1`) and reinstall
+the xpi (or refresh the unpacked Opera load).
+
+### Permanent-install verification checklist (YouTube channel)
+
+1. **Panel permission:** open YouTube → toolbar puzzle-piece → the extension must show
+   **"Can always read and change data on this site"** (YouTube `host_permissions` granted; the
+   content script can run).
+2. **Popup CURRENT within ~30–40 s:** open a `/watch` video → CURRENT shows
+   **"YouTube — <channel>"** — immediately via the content script, or within ~30–40 s via the
+   heartbeat fallback read if the first message was lost.
+3. **Stored detail (agent, port 5600):**
+   `Invoke-RestMethod http://127.0.0.1:5600/api/v1/summary | ConvertTo-Json -Depth 5` → the
+   `by_site` YouTube rows carry `"detail": "<channel>"` (+ `"detail_kind": "channel"`);
+   `/api/v1/current` shows the same detail on the web entry while the video is open. (There is no
+   raw GET web-events endpoint on the agent — `summary`/`current` are the read path.)
+4. **Troubleshooting:** site-only CURRENT but stored rows carry detail → display fallback (the
+   agent's `/current` is web-preferred and passes detail through — reopen the popup); stored rows
+   have NO detail → the content script/fallback read isn't running (re-check the panel permission,
+   reinstall a fresh xpi).
+5. **Temporary vs permanent:** temporary add-ons unload on every restart; the permanent xpi
+   survives restarts.

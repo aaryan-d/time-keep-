@@ -449,15 +449,53 @@ When a site (or a YouTube channel) doesn't show up, walk the chain in order:
 
 ## Permanent install (survives restarts)
 
-Temporary add-ons (about:debugging) are removed on every browser restart. For a PERMANENT install:
+Temporary add-ons (about:debugging) are **unloaded when the browser restarts** — re-load them after
+every restart. A permanent install via `.xpi` **survives restarts** — no re-load needed. For a
+PERMANENT install:
 
 **Librewolf / Zen (Firefox/Gecko):**
-1. Run `extension\make-extension-xpi.ps1` ? produces `extension\firefox.xpi`.
-2. `about:config` ? set `xpinstall.signatures.required` = `false` (allows local unsigned installs).
-3. `about:addons` ? "Install Add-on From File..." ? pick `extension\firefox.xpi`.
+1. Run `extension\make-extension-xpi.ps1` → produces `extension\firefox.xpi`.
+2. `about:config` → set `xpinstall.signatures.required` = `false` (allows local unsigned installs).
+3. `about:addons` → "Install Add-on From File..." → pick `extension\firefox.xpi`.
    The extension is now installed permanently and stays across restarts.
 (Alternative signed route: submit the xpi to AMO as unlisted, then install the signed build.)
 
-**Opera (Chromium):** `opera://extensions` ? Developer mode ? Load unpacked ? `extension\chrome\` folder. Unpacked loads persist across restarts (no signature needed). `extension\chrome.zip` is the folder zip if you prefer.
+**Opera (Chromium):** `opera://extensions` → Developer mode → Load unpacked → `extension\chrome\`
+folder. Unpacked loads persist across restarts (no signature needed). `extension\chrome.zip` is the
+folder zip if you prefer.
 
-Note: after any code change, rebuild (`build-extension.ps1` / `make-extension-xpi.ps1`) and reinstall the xpi (or refresh the unpacked Opera load).
+Note: after any code change, rebuild (`build-extension.ps1` / `make-extension-xpi.ps1`) and reinstall
+the xpi (or refresh the unpacked Opera load).
+
+### Permanent-install verification checklist (YouTube channel)
+
+Run after a PERMANENT xpi install (Librewolf/Zen; the same checks apply to the Opera unpacked load):
+
+1. **Panel permission on YouTube:** open `https://www.youtube.com/` → toolbar puzzle-piece → the
+   extension's entry must show **"Can always read and change data on this site"** — the YouTube
+   `host_permissions` are granted and the `yt-channel.js` content script can run. Without this the
+   channel is never read.
+2. **Popup CURRENT within ~30–40 s:** open a YouTube `/watch` video → the popup's CURRENT line shows
+   **"YouTube — <channel>"**. The content script normally reports immediately; if that message is
+   lost, the background's heartbeat/alarm fallback re-read (every ~30 s while the page still lacks
+   detail) attaches it, so expect the channel within ~30–40 s of opening the video.
+3. **Stored detail on the agent** (agent mode, port 5600) — PowerShell:
+
+   ```powershell
+   Invoke-RestMethod http://127.0.0.1:5600/api/v1/summary | ConvertTo-Json -Depth 5
+   ```
+
+   The `by_site` rows for YouTube carry `"detail": "<channel>"` + `"detail_kind": "channel"`; while
+   the video is open, `Invoke-RestMethod http://127.0.0.1:5600/api/v1/current | ConvertTo-Json -Depth 5`
+   returns the web entry with the same `detail`. (The agent exposes no raw GET event-list endpoint —
+   `GET /api/v1/buckets/:id/events` is not implemented — so `summary`/`current` are the read path.)
+4. **Troubleshooting:**
+   - **CURRENT shows site-only "YouTube" BUT the stored rows carry `detail`** → display fallback:
+     the agent's `/api/v1/current` is web-preferred and passes the same-domain web entry's detail
+     through, so reopen/refresh the popup — the channel appears on the next render.
+   - **Stored rows have NO `detail` at all** → the content script / fallback read isn't running:
+     re-check the panel permission (step 1), then rebuild and reinstall a fresh xpi
+     (`make-extension-xpi.ps1` → remove the old add-on in `about:addons` → install the new one).
+5. **Temporary vs permanent:** temporary add-ons (about:debugging) are **unloaded on every restart**
+   (re-load after each restart); the permanent xpi install **survives restarts** — verify once after
+   installing, and again only after a code change + reinstall.
