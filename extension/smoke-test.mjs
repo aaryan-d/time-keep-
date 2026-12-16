@@ -191,7 +191,7 @@ function loadBackground({ health = null, dom = null, executeScriptResult = undef
     st,
     calls,
     setTab: (t) => { currentTab = t; },
-    fireActivated: () => listeners.onActivated.forEach((fn) => fn()),
+    fireActivated: (info) => listeners.onActivated.forEach((fn) => fn(info)),
     // Deliver a content-script channel message from the given tab (sender.tab.id).
     // `url` (optional) rides in the message — the background matches it against the
     // open page (finding 6 guard); omit it to test the openSeq fallback path.
@@ -416,17 +416,29 @@ console.log(`smoke: background.js target modes (brand=${EXPECTED_BRAND})`);
     dup.length === 1 && dup[0]?.data?.detail === "First", JSON.stringify(dup.map((e) => e.data)));
 
   // f) The REAL content script vs fake DOM variants — exercises the candidate tier order
-  //    and the name-cleaning (no "@", no site name, no UC… ID leakage). extractChannel is
-  //    driven through a stubbed document; it returns "" when nothing usable is found.
+  //    and the name-cleaning (no "@", no site name, no UC… ID leakage, no generic
+  //    tab labels like "Videos"). extractChannel is driven through a stubbed
+  //    document (querySelector + querySelectorAll; a selector may map to an
+  //    ARRAY of anchors to exercise iteration); it returns "" when nothing
+  //    usable is found.
 
   // Run the content script against a fake DOM + fake location; return extractChannel's
   // result by reading the message the script would send (cleaned channel name).
   const runContent = (selectors, href = "https://www.youtube.com/watch?v=x") => {
     let sent = null;
+    const listOf = (sel) => {
+      const v = selectors[sel];
+      if (!v) return [];
+      return Array.isArray(v) ? v : [v];
+    };
     const ctx = {
       globalThis: {},
       location: { href },
-      document: { documentElement: {}, querySelector: (sel) => selectors[sel] || null },
+      document: {
+        documentElement: {},
+        querySelector: (sel) => listOf(sel)[0] || null,
+        querySelectorAll: (sel) => listOf(sel),
+      },
       window: {
         addEventListener: () => {},
         history: { pushState: () => {}, replaceState: () => {} },
@@ -483,6 +495,26 @@ console.log(`smoke: background.js target modes (brand=${EXPECTED_BRAND})`);
   // Empty DOM → null.
   const r8 = runContent({});
   check("yt script: empty DOM → null (URL-only fallback)", r8 === null, JSON.stringify(r8));
+
+  // Real-DOM regressions (selector tiers probed LIVE on youtube.com /watch,
+  // 2026-12-16): the old tiers returned "" for the owner anchor (first match is
+  // the EMPTY avatar) and then "Videos" (first /channel/ link is the tab link on
+  // @handle-style channels) → the dashboard showed "YouTube — Videos".
+  const r9 = runContent({ "ytd-channel-name a[href*=\"/@\"]": [el("/@jawed", ""), el("/@jawed", "jawed")] });
+  check("yt script: avatar-first anchors → iterate to the name", r9 === "jawed", JSON.stringify(r9));
+  const r10 = runContent({ "a[href*=\"/channel/\"]": [el("/channel/UCx/videos", "Videos"), el("/channel/UCx", "Real Name")] });
+  check("yt script: 'Videos' tab link rejected → real /channel/ name", r10 === "Real Name", JSON.stringify(r10));
+  const r11 = runContent({ "#owner a[href*=\"/@\"]": el("/@rick", "Rick Astley 4.57m subscribers") });
+  check("yt script: subscriber-count suffix stripped → 'Rick Astley'", r11 === "Rick Astley", JSON.stringify(r11));
+  const r12 = runContent({ "#channel-name": el(null, "jawed jawed") });
+  check("yt script: hidden-tooltip doubled phrase collapsed → single name", r12 === "jawed", JSON.stringify(r12));
+  const r13 = runContent({ "a[href*=\"/channel/\"]": el("/@analog", "/ @analogshiftofficial") });
+  check("yt script: '@'-containing share junk rejected", r13 === null, JSON.stringify(r13));
+  const r14 = runContent({
+    "ytd-channel-name a[href*=\"/@\"]": el("/@LTT", "Linus Tech Tips"),
+    "a[href*=\"/channel/\"]": el("/channel/UCx", "Videos"),
+  });
+  check("yt script: name-element inner anchor wins over tab-link junk", r14 === "Linus Tech Tips", JSON.stringify(r14));
 }
 
 // 8. FOCUS-BASED RESUME — blur closes the row, focus-regain reopens once -----------
@@ -549,6 +581,10 @@ console.log(`smoke: background.js target modes (brand=${EXPECTED_BRAND})`);
     document: {
       documentElement: {},
       querySelector: (sel) => (doms[ctx.location.href] || {})[sel] || null,
+      querySelectorAll: (sel) => {
+        const el = (doms[ctx.location.href] || {})[sel];
+        return el ? [el] : [];
+      },
     },
     window: {
       addEventListener: () => {},
@@ -714,7 +750,17 @@ console.log(`smoke: background.js target modes (brand=${EXPECTED_BRAND})`);
   check("fallback: template literal evaluates to code", typeof fallbackCode === "string" && fallbackCode.length > 0);
   if (typeof fallbackCode === "string") {
     const runFallback = (selectors) => {
-      const ctx = { document: { querySelector: (sel) => selectors[sel] || null } };
+      const listOf = (sel) => {
+        const v = selectors[sel];
+        if (!v) return [];
+        return Array.isArray(v) ? v : [v];
+      };
+      const ctx = {
+        document: {
+          querySelector: (sel) => listOf(sel)[0] || null,
+          querySelectorAll: (sel) => listOf(sel),
+        },
+      };
       try {
         return vm.runInNewContext(fallbackCode, ctx);
       } catch (err) {
@@ -728,6 +774,15 @@ console.log(`smoke: background.js target modes (brand=${EXPECTED_BRAND})`);
     check("fallback code: UC… ID rejected → ''",
       runFallback({ "ytd-channel-name": el(null, "UCX6OQ3DkcsbYNE6H8uQVVA") }) === "");
     check("fallback code: empty DOM → ''", runFallback({}) === "");
+    // Real-DOM mirror checks (same tiers as yt-channel.js, probed live 2026-12-16):
+    check("fallback code: avatar-first anchors → iterate to the name",
+      runFallback({ "ytd-channel-name a[href*=\"/@\"]": [el("/@jawed", ""), el("/@jawed", "jawed")] }) === "jawed");
+    check("fallback code: 'Videos' tab link rejected → real /channel/ name",
+      runFallback({ "a[href*=\"/channel/\"]": [el("/channel/UCx/videos", "Videos"), el("/channel/UCx", "Real Name")] }) === "Real Name");
+    check("fallback code: subscriber suffix stripped",
+      runFallback({ "#owner a[href*=\"/@\"]": el("/@rick", "Rick Astley 4.57m subscribers") }) === "Rick Astley");
+    check("fallback code: doubled phrase collapsed",
+      runFallback({ "#channel-name": el(null, "jawed jawed") }) === "jawed");
   }
 }
 
@@ -877,6 +932,11 @@ console.log(`smoke: background.js target modes (brand=${EXPECTED_BRAND})`);
   const q2 = env.calls.query[env.calls.query.length - 1];
   check("query(E7): focus-regain retargets queries to the new windowId",
     !!q2 && q2.windowId === 7, JSON.stringify(q2));
+  env.fireActivated({ tabId: 1, windowId: 9 }); // activation names its own window
+  await sleep(150);
+  const q3 = env.calls.query[env.calls.query.length - 1];
+  check("query(E7): tab activation records its windowId → later queries target it",
+    !!q3 && q3.windowId === 9, JSON.stringify(q3));
 }
 
 console.log(failures === 0 ? "\nsmoke: ALL PASS" : `\nsmoke: ${failures} FAILURE(S)`);

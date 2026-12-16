@@ -8,7 +8,9 @@
  *
  * Tracking model (ActivityWatch aw-watcher-web style, plan.md §3.3):
  *   - Event-driven: tabs.onActivated + tabs.onUpdated (active tab only), plus a
- *     60 s alarm that re-checks the active tab and retries buffered events.
+ *     60 s alarm that re-checks the active tab and retries buffered events. Tab
+ *     activation also records the window id it happened in (E7 hardening) so
+ *     every re-check queries THAT window's active tab — never a stale window.
  *   - Per-tab "current page" state: when the active tab or its URL changes, the
  *     previous event is closed (duration = now - start) and a new one opens.
  *     URL changes are debounced ~500 ms to absorb URL-bar typing churn.
@@ -22,17 +24,20 @@
  *     NAME from the page DOM and sends {type:"yt-channel", channel, url} here; the
  *     background stamps data.detail + data.detail_kind on the CURRENT open event for
  *     that tab — server enrichment passes supplied detail through. Candidates prefer
- *     the VISIBLE name text over href handles; "YouTube"/"@handle"/"UC…"-ID forms are
- *     rejected, so the stamped value is a clean name. The content script detects SPA
- *     navigation via wrapped history.pushState/replaceState + a ~2 s href poll + a
- *     live MutationObserver, so EVERY video re-reports (finding 3). Attach is guarded
- *     (finding 6): the message's url must match the open page, else a late message
- *     from an older video is skipped (openSeq fallback when the url is absent). At
- *     the hold deadline a one-shot tabs.executeScript fallback read recovers detail on
- *     re-opens (focus-regain / title-change / worker-restart) where the content script
- *     won't re-report for an already-reported URL (finding 4). Every failure falls
- *     back to URL-only. reddit/x/twitch need no DOM read — their URLs already parse
- *     to channel/subreddit/account. See the extraction section.
+ *     the name-element INNER anchor text (the real /watch DOM puts the avatar anchor
+ *     and the "Videos"/"About" tab links OUTSIDE the name element, and a hidden
+ *     tooltip duplicates it — verified live 2026-12-16); generic tab labels
+ *     ("Videos", "About", "Home", "Live", …), "YouTube", "@handle" and "UC…"-ID
+ *     forms are rejected, so the stamped value is a clean name. The content script
+ *     detects SPA navigation via wrapped history.pushState/replaceState + a ~2 s href
+ *     poll + a live MutationObserver, so EVERY video re-reports (finding 3). Attach is
+ *     guarded (finding 6): the message's url must match the open page, else a late
+ *     message from an older video is skipped (openSeq fallback when the url is absent).
+ *     At the hold deadline a one-shot tabs.executeScript fallback read recovers detail
+ *     on re-opens (focus-regain / title-change / worker-restart) where the content
+ *     script won't re-report for an already-reported URL (finding 4). Every failure
+ *     falls back to URL-only. reddit/x/twitch need no DOM read — their URLs already
+ *     parse to channel/subreddit/account. See the extraction section.
  *   - FOCUS-BASED RESUME (leave/return precision): tabs.onActivated only fires for tab
  *     changes INSIDE browser windows — switching to a desktop app and back can fire
  *     nothing, so the row would keep heartbeating across the excursion and never resume.
@@ -449,9 +454,10 @@ function flushQueue() {
 // — server enrichment passes supplied detail through untouched (it only fills detail when
 // absent). The content script re-checks on SPA navigation + a couple of delays, so it
 // lands on real YouTube (the old one-shot executeScript read could miss the owner-area
-// markup at document_idle). Candidates prefer the VISIBLE name text over href handles;
-// empty / "YouTube" / "@handle" / legacy "UC…"-ID forms are rejected in the content
-// script, so the stamped value is always a clean NAME (e.g. "vlogbrothers"). LIGHT: fires
+// markup at document_idle). Candidates prefer the name-element INNER anchor text;
+// empty / "YouTube" / "@handle" / legacy "UC…"-ID / generic tab-label ("Videos",
+// "About", …) forms are rejected in the content script, so the stamped value is
+// always a clean NAME (e.g. "vlogbrothers", never "Videos"). LIGHT: fires
 // only on page open for listed hosts, no polling, every failure falls back to URL-only.
 // The FIRST event of such a page is held until the detail arrives or times out, so all
 // events of the page carry identical data and merge-on-ingest folds them into ONE row
@@ -595,31 +601,51 @@ function closeCurrent(now) {
 // DOM. This recovers detail on RE-OPENS (focus-regain / title-change / worker-restart)
 // where the content script won't re-report for an already-reported URL, and on first
 // opens whose DOM wasn't ready by the deadline. Mirrors yt-channel.js's candidate tiers
-// + cleaning (visible name text wins; "YouTube"/UC…-ID rejected). Only used for YouTube
-// /watch pages; every failure falls back to URL-only.
+// + cleaning EXACTLY: name-element INNER anchor first (the avatar anchor and the
+// "Videos"/"About" tab links live outside ytd-channel-name), iterated owner/@ anchors
+// (the first #owner anchor is the EMPTY avatar), generic-label ("Videos", "About",
+// "Home", "Live", …), UC…-ID and "@"/"/"-junk rejections, subscriber-count suffix and
+// exact doubled-phrase stripping. Only used for YouTube /watch pages; every failure
+// falls back to URL-only.
 const YT_FALLBACK_READ_CODE = `(() => {
+  const GENERIC = new Set(["videos", "video", "about", "home", "live", "playlists", "playlist", "subscriptions", "subscription", "history", "watch later", "watchlater", "your videos", "youtube", "youtube music", "music youtube", "subscribe", "subscribed", "sign in", "signin", "music"]);
   const clean = (raw) => {
     if (!raw) return "";
-    const t = String(raw).replace(/\\s+/g, " ").trim().replace(/^@+/, "").trim();
+    let t = String(raw).replace(/\\s+/g, " ").trim().replace(/^@+/, "").trim();
     if (!t || t.toLowerCase() === "youtube") return "";
     if (/^UC[0-9A-Za-z_-]{20,}$/.test(t)) return "";
+    t = t.replace(/\\s+[\\d.,]+\\s*[kKmMbB]?\\s*subscribers$/i, "").trim();
+    if (!t) return "";
+    if (t.includes("@") || t.startsWith("/")) return "";
+    const words = t.split(" ");
+    if (words.length % 2 === 0) {
+      const half = words.length / 2;
+      const first = words.slice(0, half).join(" ").toLowerCase();
+      if (first === words.slice(half).join(" ").toLowerCase()) t = words.slice(0, half).join(" ");
+    }
+    if (GENERIC.has(t.toLowerCase())) return "";
     return t;
   };
+  const text = (el) => (el ? (el.textContent || "").trim() : "");
   const q = (sel) => { try { return document.querySelector(sel); } catch (e) { return null; } };
-  const txt = (el) => (el ? (el.textContent || "").trim() : "");
-  const ownerSels = ['ytd-watch-metadata a[href*="/@"]', '#owner a[href*="/@"]'];
-  for (const sel of ownerSels) { const t = clean(txt(q(sel))); if (t) return t; }
-  const c = q('a[href*="/channel/"]');
-  if (c) { const ct = clean(txt(c)); if (ct) return ct; }
-  const at = clean(txt(q('a[href*="/@"]')));
-  if (at) return at;
-  for (const sel of ["#channel-name", "ytd-channel-name", ".channel-name"]) {
-    const nt = clean(txt(q(sel)));
+  const qAll = (sel) => { try { return Array.from(document.querySelectorAll(sel)); } catch (e) { return []; } };
+  const firstAnchorName = (sels) => {
+    for (const sel of sels) {
+      for (const a of qAll(sel)) { const t = clean(text(a)); if (t) return t; }
+    }
+    return "";
+  };
+  let t = firstAnchorName(['ytd-channel-name a[href*="/@"]', "#channel-name a", "ytd-channel-name yt-formatted-string", "#channel-name yt-formatted-string"]);
+  if (t) return t;
+  t = firstAnchorName(['#owner a[href*="/@"]', 'ytd-watch-metadata a[href*="/@"]', 'a[href*="/@"]']);
+  if (t) return t;
+  for (const a of qAll('a[href*="/channel/"]')) { const ct = clean(text(a)); if (ct) return ct; }
+  for (const sel of ["#owner-channel-name", "#channel-name", "ytd-channel-name", ".channel-name"]) {
+    const nt = clean(text(q(sel)));
     if (nt) return nt;
   }
-  const ot = clean(txt(q("#owner-channel-name")));
-  if (ot) return ot;
-  for (const sel of ownerSels.concat(['a[href*="/@"]'])) {
+  const hrefSels = ['ytd-channel-name a[href*="/@"]', "#channel-name a", '#owner a[href*="/@"]', 'ytd-watch-metadata a[href*="/@"]', 'a[href*="/@"]'];
+  for (const sel of hrefSels) {
     const a = q(sel);
     const m = a ? /\\/@([^/?#]+)/.exec(a.getAttribute("href") || "") : null;
     if (m) { const h = clean(m[1]); if (h) return h; }
@@ -818,7 +844,16 @@ function onAlarm() {
 
 // --- listeners: registered synchronously at top level (MV3 wake-up requirement)
 
-api.tabs.onActivated.addListener(() => schedule(handleActiveTab));
+api.tabs.onActivated.addListener((activeInfo) => schedule(async () => {
+  // E7 hardening: an activation names the window it happened in — record it so
+  // queries stay windowId-driven for THAT window even if a focus event was
+  // missed (window switches fire onFocusChanged; tab clicks inside one window
+  // fire onActivated with its windowId).
+  if (activeInfo && typeof activeInfo.windowId === "number" && activeInfo.windowId >= 0) {
+    lastFocusedWindowId = activeInfo.windowId;
+  }
+  await handleActiveTab();
+}));
 
 api.tabs.onUpdated.addListener((tabId, changeInfo) => {
   if (!state || tabId !== state.tabId) return; // only the tracked (active) tab

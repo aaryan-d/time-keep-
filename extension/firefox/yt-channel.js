@@ -13,17 +13,31 @@
  *   script lives in the page, re-checks on SPA navigation, and retries a couple of
  *   times as the DOM fills in — it lands on real YouTube reliably.
  *
- * EXTRACTION (robust selectors, priority order):
- *   1) owner-area anchor text  (ytd-watch-metadata / #owner a[href*="/@"])
- *   2) legacy /channel/ link text  (a[href*="/channel/"])
- *   3) any @handle anchor text     (a[href*="/@"], leading "@" stripped)
- *   4) dedicated name elements     (#channel-name, ytd-channel-name, .channel-name,
- *                                  #owner-channel-name)
- *   5) last resort: the @handle from an anchor's href (no visible text anywhere)
+ * EXTRACTION (verified against the REAL youtube.com /watch DOM — tiers below
+ * were probed live on 2026-12-16; priority order):
+ *   1) name-element INNER anchor/name string
+ *      (ytd-channel-name / #channel-name → their <a> or yt-formatted-string).
+ *      On the real page the avatar anchor and the "Videos"/"About" tab links live
+ *      OUTSIDE ytd-channel-name, and the hidden tooltip duplicate is NOT inside
+ *      the anchor — so this yields the exact NAME ("Rick Astley", "jawed").
+ *   2) owner-area @ anchors, ITERATED (#owner / ytd-watch-metadata / document-wide
+ *      a[href*="/@"]): the first anchor is the avatar (EMPTY text) — iterate and
+ *      take the first with usable text; the subscriber-count suffix
+ *      ("Rick Astley 4.57m subscribers") is stripped in clean().
+ *   3) legacy /channel/ link NAME text, ITERATED — tab links ("Videos", "About")
+ *      are rejected by clean() (this was the old bug: on @handle-style channels
+ *      the FIRST /channel/ link is the "Videos" tab → dashboard showed
+ *      "YouTube — Videos").
+ *   4) dedicated name elements (#owner-channel-name, #channel-name, ytd-channel-name,
+ *      .channel-name) whole text — last resort (textContent can carry the hidden
+ *      tooltip duplicate; an exact doubled phrase is collapsed in clean()).
+ *   5) last resort: the @handle from an anchor's href (no visible text anywhere).
  *
- * CLEANING: candidates that are empty, "YouTube", or a legacy UC… channel ID are
- * rejected; whitespace is collapsed; a leading "@" is stripped — so the sent value is
- * always a clean NAME (e.g. "vlogbrothers", never "@vlogbrothers" or "UCh…").
+ * CLEANING (the gate): candidates that are empty, "YouTube", a legacy UC… channel
+ * ID, generic tab/site labels ("Videos", "About", "Home", "Live", …), "@"/"-leading
+ * junk, or an exact doubled phrase are rejected; whitespace is collapsed; a leading
+ * "@" and a trailing subscriber count are stripped — so the sent value is always a
+ * clean NAME (e.g. "vlogbrothers", never "@vlogbrothers", "UCh…", or "Videos").
  *
  * NAVIGATION (the big fix — finding 3): YouTube switches videos via the History API
  * (history.pushState/replaceState), which fires NO popstate/hashchange. The old
@@ -52,12 +66,39 @@
 
   // --- name cleaning + candidate selection (pure, testable) -------------------
 
-  /** Collapse whitespace, strip a leading "@", reject empty / "YouTube" / UC… IDs. */
+  // Generic channel-tab / site-family labels that are NEVER a channel name.
+  // Verified junk on the real /watch DOM: the "Videos" and "About" tab links
+  // (a[href*="/channel/…/videos"]) were the source of the "YouTube — Videos" row.
+  const GENERIC_LABELS = new Set([
+    "videos", "video", "about", "home", "live", "playlists", "playlist",
+    "subscriptions", "subscription", "history", "watch later", "watchlater",
+    "your videos", "youtube", "youtube music", "music youtube",
+    "subscribe", "subscribed", "sign in", "signin", "music",
+  ]);
+
+  /** Collapse whitespace, strip a leading "@", strip a subscriber-count suffix,
+   *  collapse an exact doubled phrase, reject empty / generic-label / "YouTube" /
+   *  UC… IDs / "@"-or "/"-leading junk. Returns "" when nothing usable. */
   function clean(raw) {
     if (!raw) return "";
-    const t = String(raw).replace(/\s+/g, " ").trim().replace(/^@+/, "").trim();
+    let t = String(raw).replace(/\s+/g, " ").trim().replace(/^@+/, "").trim();
     if (!t || t.toLowerCase() === "youtube") return "";
     if (/^UC[0-9A-Za-z_-]{20,}$/.test(t)) return ""; // legacy channel ID, not a name
+    // Owner-area anchors carry the subscriber count ("Rick Astley 4.57m subscribers").
+    t = t.replace(/\s+[\d.,]+\s*[kKmMbB]?\s*subscribers$/i, "").trim();
+    if (!t) return "";
+    // Share-widget junk ("/ @analogshiftofficial") — never a name.
+    if (t.includes("@") || t.startsWith("/")) return "";
+    // Hidden-tooltip duplicate inside name elements ("jawed jawed") — collapse.
+    const words = t.split(" ");
+    if (words.length % 2 === 0) {
+      const half = words.length / 2;
+      const first = words.slice(0, half).join(" ").toLowerCase();
+      if (first === words.slice(half).join(" ").toLowerCase()) {
+        t = words.slice(0, half).join(" ");
+      }
+    }
+    if (GENERIC_LABELS.has(t.toLowerCase())) return "";
     return t;
   }
 
@@ -73,34 +114,60 @@
     }
   }
 
+  function qAll(sel) {
+    try {
+      return Array.from(document.querySelectorAll(sel));
+    } catch (e) {
+      return [];
+    }
+  }
+
+  /** First anchor across the given selectors whose cleaned text is usable —
+   *  iteration matters: the first #owner @ anchor is the EMPTY avatar anchor. */
+  function firstAnchorName(sels) {
+    for (const sel of sels) {
+      for (const a of qAll(sel)) {
+        const t = clean(text(a));
+        if (t) return t;
+      }
+    }
+    return "";
+  }
+
   /** Extract a clean channel name from the page DOM, or "" when nothing usable. */
   function extractChannel() {
-    // 1) owner-area anchors — VISIBLE NAME text wins over the href handle.
-    const ownerSels = ['ytd-watch-metadata a[href*="/@"]', '#owner a[href*="/@"]'];
-    for (const sel of ownerSels) {
-      const t = clean(text(q(sel)));
-      if (t) return t;
-    }
-    // 2) legacy /channel/ link — NAME text only; the UC… id in the href is never used.
-    const c = q('a[href*="/channel/"]');
-    if (c) {
-      const ct = clean(text(c));
+    // 1) name-element INNER anchor / name string — the exact NAME. The avatar
+    //    anchor and the "Videos"/"About" tab links live outside ytd-channel-name,
+    //    and the hidden tooltip duplicate is not inside the anchor.
+    let t = firstAnchorName([
+      'ytd-channel-name a[href*="/@"]',
+      "#channel-name a",
+      "ytd-channel-name yt-formatted-string",
+      "#channel-name yt-formatted-string",
+    ]);
+    if (t) return t;
+    // 2) owner-area @ anchors (iterated — skip the empty avatar; subscriber
+    //    count stripped in clean()).
+    t = firstAnchorName(['#owner a[href*="/@"]', 'ytd-watch-metadata a[href*="/@"]', 'a[href*="/@"]']);
+    if (t) return t;
+    // 3) legacy /channel/ link NAME text (iterated — "Videos"/"About" rejected).
+    for (const a of qAll('a[href*="/channel/"]')) {
+      const ct = clean(text(a));
       if (ct) return ct;
     }
-    // 3) any @handle anchor — NAME text (clean() strips a leading "@").
-    const at = clean(text(q('a[href*="/@"]')));
-    if (at) return at;
-    // 4) dedicated channel-name elements.
-    const nameSels = ["#channel-name", "ytd-channel-name", ".channel-name"];
-    for (const sel of nameSels) {
+    // 4) dedicated name elements — whole text, last resort.
+    for (const sel of ["#owner-channel-name", "#channel-name", "ytd-channel-name", ".channel-name"]) {
       const nt = clean(text(q(sel)));
       if (nt) return nt;
     }
-    // 5) #owner-channel-name.
-    const ot = clean(text(q("#owner-channel-name")));
-    if (ot) return ot;
-    // 6) last resort: the @handle from an anchor's href — still name-like, "@" stripped.
-    const hrefSels = ownerSels.concat(['a[href*="/@"]']);
+    // 5) last resort: the @handle from an anchor's href — still name-like.
+    const hrefSels = [
+      'ytd-channel-name a[href*="/@"]',
+      "#channel-name a",
+      '#owner a[href*="/@"]',
+      'ytd-watch-metadata a[href*="/@"]',
+      'a[href*="/@"]',
+    ];
     for (const sel of hrefSels) {
       const a = q(sel);
       const m = a ? /\/@([^/?#]+)/.exec(a.getAttribute("href") || "") : null;
