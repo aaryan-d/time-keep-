@@ -15,13 +15,17 @@
  *      message is attached as data.detail + data.detail_kind on the open event (exactly ONE
  *      event per page — merge-safe); no detail arrives → URL-only fallback after the hold
  *      deadline; no DOM read for URL-parsed sites; the content script's candidate tiers yield
- *      clean NAMES (no "@" / site-name / UC…-ID leakage) across fake-DOM variants.
+ *      clean NAMES (no "@" / site-name / UC…-ID leakage) across fake-DOM variants — plus the ytInitialData PRIMARY tier (fresh → used, outranks DOM; FROZEN/stale videoId mismatch → rejected, no stale leak; canonical @handle last resort).
  *   8. focus-based resume → blur (windowId -1) closes the row with its exact duration;
  *      the alarm must NOT reopen while unfocused; focus-regain reopens exactly once;
  *      no duplicate rows across the excursion.
  *   9. yt-channel.js SPA-navigation re-report (finding 3): wrapped history.pushState +
  *      ~2 s href poll + live MutationObserver → every video re-reports once per page
  *      URL, no duplicates for the same URL.
+  *   9b. STALE-OWNER GUARD (real cross-channel SPA click): after the URL change YouTube
+  *      keeps showing the OLD video's owner ~0.6–0.9 s and ytInitialData stays frozen —
+  *      the stale owner must NOT be stamped on the new URL; the script re-reports only
+  *      once the page re-renders (document.title / owner changed).
  *  10. detail-message guards (finding 6): a late message from an older video (url match
  *      or receipt-time openSeq fallback) can't stamp the wrong channel onto a newer page.
  *  11. re-open detail recovery (finding 4): one-shot tabs.executeScript fallback read at
@@ -424,7 +428,9 @@ console.log(`smoke: background.js target modes (brand=${EXPECTED_BRAND})`);
 
   // Run the content script against a fake DOM + fake location; return extractChannel's
   // result by reading the message the script would send (cleaned channel name).
-  const runContent = (selectors, href = "https://www.youtube.com/watch?v=x") => {
+  // `opts.ytInitialData` seeds window.ytInitialData (the PRIMARY source); `opts.docTitle`
+  // seeds document.title (used by the stale-owner re-render gate).
+  const runContent = (selectors, href = "https://www.youtube.com/watch?v=x", opts = {}) => {
     let sent = null;
     const listOf = (sel) => {
       const v = selectors[sel];
@@ -434,14 +440,17 @@ console.log(`smoke: background.js target modes (brand=${EXPECTED_BRAND})`);
     const ctx = {
       globalThis: {},
       location: { href },
+      URL, // host global the vm context doesn't inherit (real browsers have it)
       document: {
         documentElement: {},
+        title: opts.docTitle || "",
         querySelector: (sel) => listOf(sel)[0] || null,
         querySelectorAll: (sel) => listOf(sel),
       },
       window: {
         addEventListener: () => {},
         history: { pushState: () => {}, replaceState: () => {} },
+        ytInitialData: opts.ytInitialData,
       },
       MutationObserver: class { constructor(cb) { this.cb = cb; } observe() {} disconnect() {} },
       setTimeout: () => 0, // suppress the delayed re-checks
@@ -515,6 +524,63 @@ console.log(`smoke: background.js target modes (brand=${EXPECTED_BRAND})`);
     "a[href*=\"/channel/\"]": el("/channel/UCx", "Videos"),
   });
   check("yt script: name-element inner anchor wins over tab-link junk", r14 === "Linus Tech Tips", JSON.stringify(r14));
+
+  // --- ytInitialData PRIMARY (tier 0) — the verified real-page source ----------
+  // On /watch the channel name lives at videoSecondaryInfoRenderer.owner.videoOwnerRenderer.title
+  // (NO top-level channelMetadataRenderer / videoDetails). It is read straight from the page
+  // (no network), so it lands even before the DOM renders. FRESHNESS GATE: ytInitialData is
+  // FROZEN on SPA navigation, so it is used only when its currentVideoEndpoint.videoId === the
+  // URL's v= param — a stale one must never supply the channel.
+  const ytFreshFor = (vid, name, canonical) => ({
+    currentVideoEndpoint: { watchEndpoint: { videoId: vid } },
+    contents: {
+      twoColumnWatchNextResults: {
+        results: {
+          results: {
+            contents: [
+              {
+                videoSecondaryInfoRenderer: {
+                  owner: {
+                    videoOwnerRenderer: {
+                      title: { runs: [{ text: name }] },
+                      navigationEndpoint: {
+                        commandMetadata: { webCommandMetadata: { url: canonical } },
+                      },
+                    },
+                  },
+                },
+              },
+            ],
+          },
+        },
+      },
+    },
+  });
+
+  const y1 = runContent({}, "https://www.youtube.com/watch?v=vid1", { ytInitialData: ytFreshFor("vid1", "Rick Astley", "/@RickAstleyYT") });
+  check("yt script: ytInitialData owner title → channel (empty DOM, fresh)", y1 === "Rick Astley", JSON.stringify(y1));
+
+  const y2 = runContent({ "#channel-name a": el("/@other", "DOMName") }, "https://www.youtube.com/watch?v=vid1", { ytInitialData: ytFreshFor("vid1", "True Name", "/@true") });
+  check("yt script: ytInitialData title beats DOM anchor name (primary outranks DOM)", y2 === "True Name", JSON.stringify(y2));
+
+  // FRESHNESS GATE: frozen/stale ytInitialData (videoId mismatch) is rejected — with an
+  // empty DOM the script stays silent (no stale channel leaks onto the new video).
+  const y3 = runContent({}, "https://www.youtube.com/watch?v=NEWVID", { ytInitialData: ytFreshFor("OLDVID", "Stale Channel", "/@stale") });
+  check("yt script: stale ytInitialData (videoId mismatch) rejected → null", y3 === null, JSON.stringify(y3));
+
+  // Stale ytInitialData + a rendered DOM name → the DOM tier supplies it (gate falls through).
+  const y4 = runContent({ "#channel-name a": el("/@dom", "DOM Name") }, "https://www.youtube.com/watch?v=NEWVID", { ytInitialData: ytFreshFor("OLDVID", "Stale Channel", "/@stale") });
+  check("yt script: stale ytInitialData → DOM tier fallback", y4 === "DOM Name", JSON.stringify(y4));
+
+  // Cleaning gate applies to ytInitialData titles too: "YouTube" / UC…-ID rejected.
+  const y5 = runContent({}, "https://www.youtube.com/watch?v=vid1", { ytInitialData: ytFreshFor("vid1", "YouTube", "") });
+  check("yt script: ytInitialData 'YouTube' title rejected → null", y5 === null, JSON.stringify(y5));
+  const y6 = runContent({}, "https://www.youtube.com/watch?v=vid1", { ytInitialData: ytFreshFor("vid1", "UCX6OQ3DkcsbYNE6H8uQVVA", "") });
+  check("yt script: ytInitialData UC… ID rejected → null", y6 === null, JSON.stringify(y6));
+
+  // Canonical-handle last resort: title unusable but webCommandMetadata.url handle present.
+  const y7 = runContent({}, "https://www.youtube.com/watch?v=vid1", { ytInitialData: ytFreshFor("vid1", "", "/@vlogbrothers") });
+  check("yt script: ytInitialData canonical @handle last resort (no '@')", y7 === "vlogbrothers", JSON.stringify(y7));
 }
 
 // 8. FOCUS-BASED RESUME — blur closes the row, focus-regain reopens once -----------
@@ -623,6 +689,102 @@ console.log(`smoke: background.js target modes (brand=${EXPECTED_BRAND})`);
   await sleep(0);
   check("nav: href-poll safety net re-reports when pushState is bypassed",
     sent.length === 3 && sent[2].channel === "Third" && sent[2].url === urlC, JSON.stringify(sent));
+}
+
+// 9b. STALE-OWNER GUARD (verified on a REAL cross-channel SPA click: Rick Astley →
+//     Michael Jackson video). After the URL changes YouTube keeps showing the OLD video's
+//     owner area for ~0.6–0.9 s and window.ytInitialData stays FROZEN (same object ref,
+//     stale videoId). The script must NOT stamp the stale owner onto the new URL, and must
+//     re-report once the page re-renders (document.title / owner name change).
+{
+  const urlA = "https://www.youtube.com/watch?v=AAA";
+  const urlB = "https://www.youtube.com/watch?v=BBB";
+
+  // Frozen ytInitialData: fresh for A (videoId AAA); the SAME object persists for B (stale).
+  const ytFrozen = {
+    currentVideoEndpoint: { watchEndpoint: { videoId: "AAA" } },
+    contents: {
+      twoColumnWatchNextResults: {
+        results: {
+          results: {
+            contents: [
+              {
+                videoSecondaryInfoRenderer: {
+                  owner: {
+                    videoOwnerRenderer: {
+                      title: { runs: [{ text: "First" }] },
+                      navigationEndpoint: {
+                        commandMetadata: { webCommandMetadata: { url: "/@first" } },
+                      },
+                    },
+                  },
+                },
+              },
+            ],
+          },
+        },
+      },
+    },
+  };
+
+  // Per-phase DOM + title. "staleB" = DOM/title still show video A (pre-render window).
+  let phase = "A";
+  const phases = {
+    A:      { owner: el("/@first", "First"),   title: "First vid - YouTube" },
+    staleB: { owner: el("/@first", "First"),   title: "First vid - YouTube" },
+    B:      { owner: el("/@second", "Second"), title: "Second vid - YouTube" },
+  };
+
+  const sent = [];
+  let observerCb = null;
+  const ctx = {
+    globalThis: {},
+    location: { href: urlA },
+    URL, // host global the vm context doesn't inherit (real browsers have it)
+    document: {
+      documentElement: {},
+      get title() { return phases[phase].title; },
+      querySelector: (sel) => (sel === "#channel-name a" ? phases[phase].owner : null),
+      querySelectorAll: (sel) => (sel === "#channel-name a" ? [phases[phase].owner] : []),
+    },
+    window: {
+      addEventListener: () => {},
+      history: { pushState: () => {}, replaceState: () => {} },
+      ytInitialData: ytFrozen,
+    },
+    MutationObserver: class { constructor(cb) { observerCb = cb; } observe() {} disconnect() {} },
+    setTimeout: (cb) => { cb(); return 0; }, // run re-checks / observer throttle immediately
+    setInterval: () => 0,
+    clearTimeout: () => {},
+    console,
+  };
+  ctx.globalThis.browser = { runtime: { sendMessage: (msg) => sent.push(msg) } };
+  vm.runInNewContext(CS_CODE, ctx);
+
+  // Initial load: ytInitialData is FRESH for A → the PRIMARY source reports "First".
+  check("stale-owner: initial video reports the ytInitialData channel",
+    sent.length === 1 && sent[0].channel === "First" && sent[0].url === urlA, JSON.stringify(sent));
+  await sleep(0); // drain: reportedUrl=urlA, lastChannel="First", lastReportedTitle="First vid - YouTube"
+
+  // pushState to B while the DOM/title STILL show A (stale) — the stale owner must NOT be sent.
+  phase = "staleB";
+  ctx.location.href = urlB;
+  ctx.window.history.pushState(null, "", urlB); // wrapper → checkHref → onNavigate (snapshot title)
+  await sleep(0);
+  check("stale-owner: stale DOM after URL change is NOT stamped (no send)",
+    sent.length === 1, JSON.stringify(sent));
+
+  // Page re-renders for B (owner + title change) → observer tick → re-report "Second".
+  phase = "B";
+  observerCb();
+  await sleep(0);
+  check("stale-owner: re-render re-reports the NEW video's channel",
+    sent.length === 2 && sent[1].channel === "Second" && sent[1].url === urlB, JSON.stringify(sent));
+
+  // Same URL again → no duplicate (reportedUrl blocks re-sends per exact URL).
+  observerCb();
+  await sleep(0);
+  check("stale-owner: no duplicate report for the same URL", sent.length === 2, JSON.stringify(sent));
 }
 
 // 10. DETAIL-MESSAGE GUARDS (finding 6) — a late message from an older video must not
@@ -749,7 +911,7 @@ console.log(`smoke: background.js target modes (brand=${EXPECTED_BRAND})`);
   }
   check("fallback: template literal evaluates to code", typeof fallbackCode === "string" && fallbackCode.length > 0);
   if (typeof fallbackCode === "string") {
-    const runFallback = (selectors) => {
+    const runFallback = (selectors, opts = {}) => {
       const listOf = (sel) => {
         const v = selectors[sel];
         if (!v) return [];
@@ -760,6 +922,9 @@ console.log(`smoke: background.js target modes (brand=${EXPECTED_BRAND})`);
           querySelector: (sel) => listOf(sel)[0] || null,
           querySelectorAll: (sel) => listOf(sel),
         },
+        window: { ytInitialData: opts.ytInitialData },
+        location: { href: opts.href || "https://www.youtube.com/watch?v=x" },
+        URL, // host global the vm context doesn't inherit (real browsers have it)
       };
       try {
         return vm.runInNewContext(fallbackCode, ctx);
@@ -783,6 +948,44 @@ console.log(`smoke: background.js target modes (brand=${EXPECTED_BRAND})`);
       runFallback({ "#owner a[href*=\"/@\"]": el("/@rick", "Rick Astley 4.57m subscribers") }) === "Rick Astley");
     check("fallback code: doubled phrase collapsed",
       runFallback({ "#channel-name": el(null, "jawed jawed") }) === "jawed");
+
+    // ytInitialData PRIMARY mirrored in the fallback read (freshness-gated), same as
+    // yt-channel.js tier 0. The fallback runs at the 2.5 s hold deadline, where the DOM
+    // is rendered even after an SPA navigation — but the ytInitialData tier still helps
+    // on slow renders and must reject a FROZEN (stale) ytInitialData.
+    const fbYt = (vid, name, canonical) => ({
+      currentVideoEndpoint: { watchEndpoint: { videoId: vid } },
+      contents: {
+        twoColumnWatchNextResults: {
+          results: {
+            results: {
+              contents: [
+                {
+                  videoSecondaryInfoRenderer: {
+                    owner: {
+                      videoOwnerRenderer: {
+                        title: { runs: [{ text: name }] },
+                        navigationEndpoint: {
+                          commandMetadata: { webCommandMetadata: { url: canonical } },
+                        },
+                      },
+                    },
+                  },
+                },
+              ],
+            },
+          },
+        },
+      },
+    });
+    check("fallback code: ytInitialData owner title (fresh) → name",
+      runFallback({}, { ytInitialData: fbYt("vid1", "Rick Astley", "/@rick"), href: "https://www.youtube.com/watch?v=vid1" }) === "Rick Astley");
+    check("fallback code: stale ytInitialData (videoId mismatch) + empty DOM → ''",
+      runFallback({}, { ytInitialData: fbYt("OLD", "Stale", "/@s"), href: "https://www.youtube.com/watch?v=NEW" }) === "");
+    check("fallback code: stale ytInitialData + DOM name → DOM name (gate falls through)",
+      runFallback({ "#channel-name a": el("/@dom", "DOM Name") }, { ytInitialData: fbYt("OLD", "Stale", "/@s"), href: "https://www.youtube.com/watch?v=NEW" }) === "DOM Name");
+    check("fallback code: ytInitialData canonical handle last resort",
+      runFallback({}, { ytInitialData: fbYt("vid1", "", "/@vlogbrothers"), href: "https://www.youtube.com/watch?v=vid1" }) === "vlogbrothers");
   }
 }
 

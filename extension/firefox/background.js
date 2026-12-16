@@ -596,17 +596,22 @@ function closeCurrent(now) {
   enqueueEvent({ timestamp_ms: startMs, duration_ms: Math.max(0, end - startMs), data });
 }
 
-// One-shot fallback DOM read used at the detail-hold RELEASE time (finding 4): when no
-// content-script message arrived, tabs.executeScript re-reads the channel from the page
-// DOM. This recovers detail on RE-OPENS (focus-regain / title-change / worker-restart)
-// where the content script won't re-report for an already-reported URL, and on first
-// opens whose DOM wasn't ready by the deadline. Mirrors yt-channel.js's candidate tiers
-// + cleaning EXACTLY: name-element INNER anchor first (the avatar anchor and the
-// "Videos"/"About" tab links live outside ytd-channel-name), iterated owner/@ anchors
-// (the first #owner anchor is the EMPTY avatar), generic-label ("Videos", "About",
-// "Home", "Live", …), UC…-ID and "@"/"/"-junk rejections, subscriber-count suffix and
-// exact doubled-phrase stripping. Only used for YouTube /watch pages; every failure
-// falls back to URL-only.
+// One-shot fallback read used at the detail-hold RELEASE time (finding 4): when no
+// content-script message arrived, tabs.executeScript re-reads the channel from the page.
+// This recovers detail on RE-OPENS (focus-regain / title-change / worker-restart) where
+// the content script won't re-report for an already-reported URL, and on first opens
+// whose DOM wasn't ready by the deadline. MIRRORS yt-channel.js's tiers EXACTLY
+// (verified on real /watch pages, 2026-12-16):
+//   0) ytInitialData PRIMARY — videoSecondaryInfoRenderer.owner.videoOwnerRenderer.title
+//      (the exact channel name; /watch ytInitialData has NO top-level channelMetadataRenderer
+//      / videoDetails). FRESHNESS-GATED: ytInitialData is FROZEN on SPA navigation, so it
+//      is trusted only when currentVideoEndpoint.watchEndpoint.videoId === the URL's v=.
+//   1-5) DOM tiers: name-element INNER anchor, iterated owner/@ anchors (first is the EMPTY
+//      avatar), legacy /channel/ NAME text, dedicated name elements, href @handle.
+//   6) ytInitialData canonical handle — final last resort.
+// Cleaning gate unchanged: generic-label ("Videos", "About", "Home", "Live", …), "YouTube",
+// UC…-ID and "@"/"/"-junk rejected; subscriber-count suffix and exact doubled-phrase stripped.
+// Only used for YouTube /watch pages; every failure falls back to URL-only.
 const YT_FALLBACK_READ_CODE = `(() => {
   const GENERIC = new Set(["videos", "video", "about", "home", "live", "playlists", "playlist", "subscriptions", "subscription", "history", "watch later", "watchlater", "your videos", "youtube", "youtube music", "music youtube", "subscribe", "subscribed", "sign in", "signin", "music"]);
   const clean = (raw) => {
@@ -635,7 +640,32 @@ const YT_FALLBACK_READ_CODE = `(() => {
     }
     return "";
   };
-  let t = firstAnchorName(['ytd-channel-name a[href*="/@"]', "#channel-name a", "ytd-channel-name yt-formatted-string", "#channel-name yt-formatted-string"]);
+  // ytInitialData PRIMARY (freshness-gated) — mirrors yt-channel.js tier 0.
+  const yt = (typeof window !== "undefined" && window.ytInitialData) || null;
+  const ytOwner = () => {
+    try {
+      const twoCol = yt && yt.contents && yt.contents.twoColumnWatchNextResults;
+      const results = twoCol && twoCol.results && twoCol.results.results && twoCol.results.results.contents;
+      if (!Array.isArray(results)) return null;
+      for (const item of results) {
+        const vsi = item && item.videoSecondaryInfoRenderer;
+        const owner = vsi && vsi.owner;
+        const vor = owner && owner.videoOwnerRenderer;
+        if (!vor || !vor.title) continue;
+        const title = vor.title.runs ? vor.title.runs.map((r) => (r && r.text) || "").join("") : (vor.title.simpleText || "");
+        const canonical = (vor.navigationEndpoint && vor.navigationEndpoint.commandMetadata && vor.navigationEndpoint.commandMetadata.webCommandMetadata && vor.navigationEndpoint.commandMetadata.webCommandMetadata.url) || "";
+        return { title: String(title || ""), canonical: String(canonical || "") };
+      }
+    } catch (e) {}
+    return null;
+  };
+  let urlV = null;
+  try { urlV = new URL(location.href).searchParams.get("v"); } catch (e) {}
+  const ytFresh = !urlV || !!(yt && yt.currentVideoEndpoint && yt.currentVideoEndpoint.watchEndpoint && yt.currentVideoEndpoint.watchEndpoint.videoId === urlV);
+  let t = "";
+  if (ytFresh) { const o = ytOwner(); if (o) t = clean(o.title); }
+  if (t) return t;
+  t = firstAnchorName(['ytd-channel-name a[href*="/@"]', "#channel-name a", "ytd-channel-name yt-formatted-string", "#channel-name yt-formatted-string"]);
   if (t) return t;
   t = firstAnchorName(['#owner a[href*="/@"]', 'ytd-watch-metadata a[href*="/@"]', 'a[href*="/@"]']);
   if (t) return t;
@@ -649,6 +679,11 @@ const YT_FALLBACK_READ_CODE = `(() => {
     const a = q(sel);
     const m = a ? /\\/@([^/?#]+)/.exec(a.getAttribute("href") || "") : null;
     if (m) { const h = clean(m[1]); if (h) return h; }
+  }
+  // ytInitialData canonical handle — final last resort (freshness-gated).
+  if (ytFresh) {
+    const o = ytOwner();
+    if (o) { const m = /\\/@([^/?#]+)/.exec(o.canonical || ""); if (m) { const h = clean(m[1]); if (h) return h; } }
   }
   return "";
 })()`;

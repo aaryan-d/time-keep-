@@ -39,7 +39,7 @@ unchanged. The temporary-add-on restart caveat applies identically (see the Zen 
 | File | Purpose |
 |---|---|
 | `background.js` | Shared tracking logic (WebExtension API; `browser ?? chrome`) — posts tab events to the configured target (agent or server); attaches YouTube `/watch` channel NAME supplied by the `yt-channel.js` content script (visible text only — never @handles/IDs); closes the web row when the browser window loses focus and reopens it on focus-regain |
-| `yt-channel.js` | **Content script** registered for `https://www.youtube.com/*` + `https://youtube.com/*` (run_at document_idle). Reads the channel NAME from the page DOM (robust selectors) and sends `{type:"yt-channel", channel, url}` to the background. SPA navigation is detected three ways — wrapped `history.pushState`/`replaceState`, a ~2 s `location.href` poll safety net, and a live MutationObserver — so EVERY video re-reports once per page URL (fixes the old bug where the channel was lost on the second+ video); the report is stamped only AFTER the background send resolves, so a failed send retries on a later re-check |
+| `yt-channel.js` | **Content script** registered for `https://www.youtube.com/*` + `https://youtube.com/*` (run_at document_idle). Reads the channel NAME — PRIMARY from `window.ytInitialData` (the `/watch` owner-renderer title; read-only, no network/hooks), with robust DOM selectors as fallbacks — and sends `{type:"yt-channel", channel, url}` to the background. SPA navigation is detected three ways — wrapped `history.pushState`/`replaceState`, a ~2 s `location.href` poll safety net, and a live MutationObserver — so EVERY video re-reports once per page URL (fixes the old bug where the channel was lost on the second+ video); ytInitialData is FROZEN across SPA navigation, so it is trusted only when its videoId matches the URL's `v=` (freshness gate), and after a URL change the DOM is trusted only once the page re-renders (stale-owner guard — the old owner area is never stamped onto the new video); the report is stamped only AFTER the background send resolves, so a failed send retries on a later re-check |
 | `popup.html` / `popup.js` / `popup.css` | Dark toolbar widget: current activity + today's top sites/apps, read from the configured target. The Current line shows the channel when present (`YouTube — <channel>`); Today bars also render `name — detail` when a `by_site` row carries detail — so you can verify extraction directly |
 | `manifest.firefox.json` | Librewolf **and Zen** manifest (MV3, `background.scripts`, gecko id `time-usage-tracker@local.dev`, `content_scripts` for yt-channel.js) |
 | `manifest.chrome.json` | Opera/Chromium manifest (MV3, `service_worker`, `content_scripts` for yt-channel.js) |
@@ -225,7 +225,7 @@ node extension\smoke-test.mjs   # stubbed-runtime target-mode + channel-extracti
 - **Channel on `/watch` pages via a CONTENT SCRIPT:** a `youtube.com/watch?v=…` URL carries no channel
   handle, so URL enrichment yields site-only there. The `yt-channel.js` content script (registered in
   BOTH manifests for `https://www.youtube.com/*` + `https://youtube.com/*`, run_at document_idle) closes
-  that gap: it reads the channel NAME from the page DOM and sends `{type:"yt-channel", channel, url}` to
+  that gap: it reads the channel NAME — PRIMARY from `window.ytInitialData` (read-only), with the page DOM as fallbacks — and sends `{type:"yt-channel", channel, url}` to
   the background, which stamps `data.detail` + `data.detail_kind:"channel"` on the CURRENT open event for
   that tab — server enrichment passes supplied detail through untouched. **Why a content script:** YouTube
   is an SPA, so the old one-shot `tabs.executeScript` read could run before the owner-area markup existed
@@ -235,7 +235,7 @@ node extension\smoke-test.mjs   # stubbed-runtime target-mode + channel-extracti
   `location.href` poll is a safety net for navigations that bypass the wrapper, and a LIVE MutationObserver
   (no longer disconnects after reporting; throttled) catches late DOM fills. `reportedUrl` resets on every
   URL change, so EVERY video re-reports once per page URL — previously the channel was lost on the second+
-  video. Candidates are collected in priority order and prefer the VISIBLE channel NAME text over href
+  video. The PRIMARY source is `window.ytInitialData` (`videoSecondaryInfoRenderer.owner.videoOwnerRenderer.title`), freshness-gated to the URL's `v=` (it is frozen on SPA navigation); DOM candidates are then collected in priority order and prefer the VISIBLE channel NAME text over href
   handles: owner-area anchor text (`ytd-watch-metadata` / `#owner`) → `a[href*="/channel/"]` text → any
   `a[href*="/@"]` text (leading "@" stripped) → `#channel-name` / `ytd-channel-name` / `.channel-name` →
   `#owner-channel-name`; the @handle from an anchor's href is only a last resort when no visible text
