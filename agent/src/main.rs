@@ -21,6 +21,7 @@ use activity_timer_agent::api;
 use activity_timer_agent::autostart;
 use activity_timer_agent::config::{self, RuntimeFlags, SharedConfig};
 use activity_timer_agent::db::Db;
+use activity_timer_agent::extension;
 use activity_timer_agent::metrics;
 use activity_timer_agent::relay::{self, Sink};
 use activity_timer_agent::setup;
@@ -164,6 +165,14 @@ async fn main() {
     let (tz_offset_min, tz_name) = win32::local_tz();
 
     let runtime = Arc::new(RuntimeFlags::new());
+
+    // §18 permanent cancel-out: restore the extension_seen gate from db meta so
+    // browser-app rows stay suppressed across restarts once the extension has
+    // EVER posted a web event (the flag is already persisted — flipping the
+    // in-memory gate here never re-writes the meta).
+    if db.get_meta(extension::SEEN_META_KEY).ok().flatten().as_deref() == Some("1") {
+        runtime.note_extension_seen();
+    }
 
     // Emit path shared by watchers + local ingest endpoint; pings the relay.
     // The setup handler keeps a clone so saving a key wakes the relay at once.

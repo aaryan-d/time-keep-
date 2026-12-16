@@ -6,8 +6,15 @@
 //! - GET  /api/v1/current            — from the local cache (no round-trip); web
 //!   entries pass through detail/detail_kind/browser (additive; §5.5 parity with the
 //!   server's /api/v2/current so the popup shows "YouTube — <channel>" in agent mode).
+//!   When the current web row lacks detail but a SAME-DOMAIN row inside its
+//!   interval has one, that detail is reported too (display-level fallback;
+//!   stored data is never altered).
 //! - GET  /api/v1/summary            — from the local cache (default: last 24 h); by_site
 //!   carries detail/detail_kind/browsers like the server's top sites (§5.5 parity).
+//! - GET  /api/v1/web-events         — inspection (additive, read-only): the most
+//!   recent aw-watcher-web cache rows with their detail fields, so a user can
+//!   verify ON THEIR MACHINE what detail is stored per row (diagnose whether
+//!   detail lands on rows — intermittent YouTube channel loss).
 //! - GET  /health                    — tiny agent status.
 //! - GET  /api/v1/health             — v1 alias {ok:true} for old popup code.
 //! - GET  /setup + POST /setup       — first-run setup website (plan §17).
@@ -18,6 +25,8 @@
 //! §13 contract coverage + documented deviations (§20.2 A16/A17):
 //! - IMPLEMENTED v1 routes: POST /api/v1/buckets/:id/events, GET /api/v1/current,
 //!   GET /api/v1/summary, GET /api/v1/health — everything the shipped extensions use.
+//!   Plus ADDITIVE diagnostic routes (no §13 counterpart, old consumers ignore
+//!   them): GET /api/v1/web-events (detail-storage inspection).
 //! - MISSING vs §13 (answered 404): GET /api/v1/buckets, GET + DELETE
 //!   /api/v1/buckets/:id/events, GET /api/v1/info, PUT /api/v1/config. The agent is
 //!   a cache-only relay: no bucket registry, no event read/delete API, and no runtime
@@ -110,6 +119,7 @@ pub fn router(state: AppState) -> Router {
     let api = Router::new()
         .route("/current", get(current))
         .route("/summary", get(summary))
+        .route("/web-events", get(web_events))
         .route("/buckets/:id/events", post(ingest_events))
         .route("/health", get(v1_health_alias));
 
@@ -323,6 +333,10 @@ async fn health(State(state): State<AppState>) -> Json<Value> {
         // §18: browser extension currently posting web events (drives the
         // window-watcher cancel-out; also useful for live verification).
         "extension_active": extension::extension_active(),
+        // §18: PERMANENT gate — true once any web ingest has ever succeeded on
+        // this install (persisted in db meta, seeded at startup). While true,
+        // browser-app window rows are suppressed regardless of freshness.
+        "extension_seen": state.runtime.extension_seen(),
         // A13: local-cache write failures (DB writer gone) — non-zero means
         // events are being dropped; the tray menu flags it too.
         "db_write_failures": state.runtime.db_write_failures(),
@@ -393,8 +407,18 @@ async fn ingest_events(State(state): State<AppState>, Path(id): Path<String>, Js
             // Extension cancel-out (§18): a successful web-bucket ingest stamps
             // the extension as ACTIVE — the window watcher then skips generic
             // browser app rows while it stays fresh (see watchers/window.rs).
+            // The FIRST-EVER web ingest also flips the PERMANENT extension_seen
+            // gate (RuntimeFlags + db meta): from then on browser-app rows are
+            // suppressed ALWAYS, even when the 120 s stamp goes stale while the
+            // user is away from the browser — browser time comes solely from
+            // the extension's web events.
             if id == BUCKET_WEB {
                 extension::note_web_event();
+                if state.runtime.note_extension_seen() {
+                    if let Err(e) = state.db.set_meta(extension::SEEN_META_KEY, "1").await {
+                        eprintln!("[api] could not persist extension_seen meta: {e}");
+                    }
+                }
             }
             Json(json!({ "inserted": inserted, "merged": merged })).into_response()
         }
@@ -527,6 +551,18 @@ async fn current(State(state): State<AppState>) -> Response {
                 out["site"] = json!(site);
             }
         }
+        // Display-level detail fallback (intermittent YouTube channel loss): the
+        // current row lacks detail, but a SAME-DOMAIN row inside its interval HAS
+        // one → report that detail (+ kind) instead of null. Stored data is NEVER
+        // altered — this only shapes the response.
+        if b.data.get("detail").and_then(Value::as_str).unwrap_or("").is_empty() {
+            if let Some((detail, kind)) = web_detail_fallback(&state.db, &b, now) {
+                out["detail"] = json!(detail);
+                if !kind.is_empty() {
+                    out["detail_kind"] = json!(kind);
+                }
+            }
+        }
         out["since_ms"] = json!(b.timestamp_ms);
         out["duration_ms"] = json!(b.duration_ms); // extension-owned: stored duration stands
     }
@@ -558,6 +594,108 @@ fn web_supersedes_window(w: &EventRow, b: &EventRow, now_ms: i64) -> bool {
     let w_end = w.timestamp_ms + effective_duration(w, now_ms);
     let b_end = b.timestamp_ms + effective_duration(b, now_ms);
     w.timestamp_ms <= b_end && b.timestamp_ms <= w_end // interval overlap
+}
+
+/// Domain of a web row for same-domain matching: the stored `domain`, else
+/// derived from `url` (same lowercase normalization as ingest enrichment).
+/// None when neither yields anything usable.
+fn web_row_domain(row: &EventRow) -> Option<String> {
+    if let Some(d) = row.data.get("domain").and_then(Value::as_str) {
+        let d = d.trim().to_ascii_lowercase();
+        if !d.is_empty() {
+            return Some(d);
+        }
+    }
+    let url = row.data.get("url").and_then(Value::as_str)?;
+    names::domain_from_url(url)
+}
+
+/// Display-level detail fallback for `/current` (intermittent YouTube channel
+/// loss): when the selected web row carries NO `detail`, look for a SAME-DOMAIN
+/// web row that genuinely overlaps the current row's interval AND carries a
+/// `detail`, and report that detail (+ its kind) instead of null. The LATEST
+/// matching row wins (cache order: timestamp, then id). Stored data is NEVER
+/// altered — this only shapes the response.
+///
+/// Overlap is STRICT (positive-length): the extension tiles web segments
+/// end-to-end (an old segment closes exactly where the next opens), so an
+/// adjacent previous page must NOT leak its detail into the current one.
+/// An open (duration-0) current row counts up to `now_ms` (§16.2 read-side
+/// derivation); an open CANDIDATE must have started within the current
+/// interval — a duration-0 row that predates it is crash residue, not a live
+/// segment, and its detail must not surface either.
+fn web_detail_fallback(db: &Db, current: &EventRow, now_ms: i64) -> Option<(String, String)> {
+    let domain = web_row_domain(current)?;
+    // Current interval: [ts, ts+duration]; an open (duration-0) row runs to now.
+    let cur_end = if current.duration_ms == 0 {
+        now_ms.max(current.timestamp_ms)
+    } else {
+        current.timestamp_ms + current.duration_ms
+    };
+    let rows = db.all_events_in_range(current.timestamp_ms, cur_end).ok()?;
+    rows.into_iter()
+        .filter(|r| r.bucket_id == BUCKET_WEB && r.id != current.id)
+        .filter(|r| web_row_domain(r).as_deref() == Some(domain.as_str()))
+        .filter(|r| {
+            // Open candidates count up to now; closed ones use their stored end.
+            let cand_end = if r.duration_ms == 0 { now_ms } else { r.timestamp_ms + r.duration_ms };
+            // STRICT overlap: excludes single-point adjacency (segment tiling).
+            let overlaps = r.timestamp_ms < cur_end && cand_end > current.timestamp_ms;
+            // An open candidate must start within the current interval —
+            // earlier duration-0 rows are unclosed residue, not live segments.
+            let open_is_fresh = r.duration_ms != 0 || r.timestamp_ms >= current.timestamp_ms;
+            overlaps && open_is_fresh
+        })
+        .filter(|r| !r.data.get("detail").and_then(Value::as_str).unwrap_or("").is_empty())
+        .max_by_key(|r| (r.timestamp_ms, r.id))
+        .map(|r| (
+            r.data.get("detail").and_then(Value::as_str).unwrap_or("").to_string(),
+            r.data.get("detail_kind").and_then(Value::as_str).unwrap_or("").to_string(),
+        ))
+}
+
+// ---------------------------------------------------------------------------
+// GET /api/v1/web-events — inspection: what detail is stored per web row
+// ---------------------------------------------------------------------------
+
+/// Default row count for /api/v1/web-events when ?limit is absent.
+const WEB_EVENTS_DEFAULT_LIMIT: i64 = 50;
+/// Hard cap on /api/v1/web-events rows (out-of-range limits clamp into 1..=cap).
+const WEB_EVENTS_MAX_LIMIT: i64 = 1_000;
+
+#[derive(Debug, Deserialize)]
+struct WebEventsQuery {
+    limit: Option<i64>,
+}
+
+/// GET /api/v1/web-events?limit=N — ADDITIVE read-only inspection endpoint for
+/// diagnosing the intermittent YouTube channel detail loss: the most recent
+/// `aw-watcher-web` cache rows, NEWEST FIRST, each shaped
+/// `{timestamp_ms, duration_ms, data:{url, site, domain, detail, detail_kind,
+/// browser}}`. Keys the row doesn't carry answer null, so a row WITHOUT detail
+/// is visibly distinct from one that carries it — verify ON YOUR MACHINE what
+/// detail lands per row (cache + merge behavior, not the server).
+async fn web_events(State(state): State<AppState>, Query(q): Query<WebEventsQuery>) -> Response {
+    let limit = q.limit.unwrap_or(WEB_EVENTS_DEFAULT_LIMIT).clamp(1, WEB_EVENTS_MAX_LIMIT);
+    match state.db.recent_events(BUCKET_WEB, limit) {
+        Ok(rows) => Json(json!({
+            "limit": limit,
+            "events": rows.iter().map(|r| json!({
+                "timestamp_ms": r.timestamp_ms,
+                "duration_ms": r.duration_ms,
+                "data": {
+                    "url": r.data.get("url").cloned().unwrap_or(Value::Null),
+                    "site": r.data.get("site").cloned().unwrap_or(Value::Null),
+                    "domain": r.data.get("domain").cloned().unwrap_or(Value::Null),
+                    "detail": r.data.get("detail").cloned().unwrap_or(Value::Null),
+                    "detail_kind": r.data.get("detail_kind").cloned().unwrap_or(Value::Null),
+                    "browser": r.data.get("browser").cloned().unwrap_or(Value::Null),
+                },
+            })).collect::<Vec<_>>(),
+        }))
+        .into_response(),
+        Err(e) => err500(&e),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1192,6 +1330,330 @@ mod tests {
         assert_eq!(by_site[0]["name"].as_str(), Some("YouTube"));
         assert_eq!(by_site[0]["detail"].as_str(), Some("LTT"));
         assert_eq!(by_site[0]["ms"].as_i64(), Some(9_000), "merged row keeps max duration — no double-count");
+
+        drop(app);
+        drop(state);
+        let _ = handle.join();
+        cleanup(&path);
+    }
+
+    #[tokio::test]
+    async fn web_events_endpoint_inspects_detail_storage() {
+        // Diagnostic endpoint: the most recent aw-watcher-web cache rows, NEWEST
+        // FIRST, with the detail-relevant fields. Rows without detail answer
+        // null — a user can SEE on their machine whether detail lands per row.
+        let (state, handle, path) = test_state("webevents");
+        let app = router(state.clone());
+
+        // Older row WITH channel detail + browser.
+        let req = post_events_req(
+            BUCKET_WEB,
+            json!({ "events": [{ "timestamp_ms": 10_000, "duration_ms": 5_000, "data": {
+                "url": "https://www.youtube.com/watch?v=x", "title": "vid",
+                "detail": "LTT", "detail_kind": "channel", "browser": "Librewolf"
+            } }] }),
+        );
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), 200);
+
+        // Newer row WITHOUT detail (the latest — wins /current).
+        let req = post_events_req(
+            BUCKET_WEB,
+            json!({ "events": [{ "timestamp_ms": 20_000, "duration_ms": 3_000, "data": {
+                "url": "https://www.youtube.com/", "title": "home"
+            } }] }),
+        );
+        app.clone().oneshot(req).await.unwrap();
+
+        let resp = app.clone().oneshot(get_req("/api/v1/web-events?limit=10")).await.unwrap();
+        assert_eq!(resp.status(), 200);
+        let v = body_json(resp).await;
+        let events = v["events"].as_array().unwrap();
+        assert_eq!(events.len(), 2);
+
+        // Newest first; the detail-less row shows null detail fields (additive
+        // keys present, null — shape never changes for old consumers).
+        assert_eq!(events[0]["timestamp_ms"].as_i64(), Some(20_000));
+        assert_eq!(events[0]["duration_ms"].as_i64(), Some(3_000));
+        assert_eq!(events[0]["data"]["url"].as_str(), Some("https://www.youtube.com/"));
+        assert_eq!(events[0]["data"]["site"].as_str(), Some("YouTube"));
+        assert_eq!(events[0]["data"]["domain"].as_str(), Some("youtube.com"));
+        assert!(events[0]["data"]["detail"].is_null());
+        assert!(events[0]["data"]["detail_kind"].is_null());
+        assert!(events[0]["data"]["browser"].is_null());
+
+        // The older row carries the stored detail end-to-end.
+        assert_eq!(events[1]["timestamp_ms"].as_i64(), Some(10_000));
+        assert_eq!(events[1]["data"]["detail"].as_str(), Some("LTT"));
+        assert_eq!(events[1]["data"]["detail_kind"].as_str(), Some("channel"));
+        assert_eq!(events[1]["data"]["browser"].as_str(), Some("Librewolf"));
+
+        // ?limit clamps to the newest N rows.
+        let resp = app.clone().oneshot(get_req("/api/v1/web-events?limit=1")).await.unwrap();
+        let v = body_json(resp).await;
+        let events = v["events"].as_array().unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0]["timestamp_ms"].as_i64(), Some(20_000));
+
+        // Absent ?limit → default (all rows here; ≤ default cap).
+        let resp = app.clone().oneshot(get_req("/api/v1/web-events")).await.unwrap();
+        let v = body_json(resp).await;
+        assert_eq!(v["events"].as_array().unwrap().len(), 2);
+
+        // Out-of-range limits clamp (0 → 1) instead of erroring.
+        let resp = app.clone().oneshot(get_req("/api/v1/web-events?limit=0")).await.unwrap();
+        assert_eq!(resp.status(), 200);
+        let v = body_json(resp).await;
+        assert_eq!(v["events"].as_array().unwrap().len(), 1);
+
+        drop(app);
+        drop(state);
+        let _ = handle.join();
+        cleanup(&path);
+    }
+
+    #[tokio::test]
+    async fn current_falls_back_to_same_domain_detail_within_interval() {
+        // Intermittent channel-loss mitigation: the LATEST web row (what
+        // /current selects) has no detail, but a SAME-DOMAIN row overlapping its
+        // interval HAS one → /current reports that detail (display-level only;
+        // stored data is never altered).
+        let (state, handle, path) = test_state("detailfallback");
+        let app = router(state.clone());
+
+        // Older same-domain row WITH channel detail: [10_000..30_000].
+        let req = post_events_req(
+            BUCKET_WEB,
+            json!({ "events": [{ "timestamp_ms": 10_000, "duration_ms": 20_000, "data": {
+                "url": "https://www.youtube.com/watch?v=a", "title": "vid-a",
+                "detail": "LTT", "detail_kind": "channel", "browser": "Librewolf"
+            } }] }),
+        );
+        app.clone().oneshot(req).await.unwrap();
+
+        // Latest row WITHOUT detail, overlapping the older one: [20_000..40_000]
+        // → wins /current.
+        let req = post_events_req(
+            BUCKET_WEB,
+            json!({ "events": [{ "timestamp_ms": 20_000, "duration_ms": 20_000, "data": {
+                "url": "https://www.youtube.com/", "title": "home"
+            } }] }),
+        );
+        app.clone().oneshot(req).await.unwrap();
+
+        let cur = body_json(app.clone().oneshot(get_req("/api/v1/current")).await.unwrap()).await;
+        assert_eq!(cur["type"].as_str(), Some("browser"));
+        assert_eq!(cur["since_ms"].as_i64(), Some(20_000)); // current row's own fields
+        assert_eq!(cur["duration_ms"].as_i64(), Some(20_000));
+        // Fallback detail from the overlapping same-domain row.
+        assert_eq!(cur["detail"].as_str(), Some("LTT"));
+        assert_eq!(cur["detail_kind"].as_str(), Some("channel"));
+
+        // DISPLAY-LEVEL ONLY: the stored current row is unchanged (no detail key).
+        let cached = state.db.last_event(BUCKET_WEB).unwrap().unwrap();
+        assert_eq!(cached.timestamp_ms, 20_000);
+        assert!(cached.data.get("detail").is_none());
+
+        drop(app);
+        drop(state);
+        let _ = handle.join();
+        cleanup(&path);
+    }
+
+    #[tokio::test]
+    async fn current_detail_fallback_respects_interval_and_domain() {
+        // Negative guards for the fallback: out-of-interval / different-domain
+        // rows never leak detail, and a current row WITH its own detail is never
+        // overridden.
+        let (state, handle, path) = test_state("detailfallback-neg");
+        let app = router(state.clone());
+
+        // Row A: same domain but ENDED before the current interval started.
+        let req = post_events_req(
+            BUCKET_WEB,
+            json!({ "events": [{ "timestamp_ms": 1_000, "duration_ms": 4_000, "data": {
+                "url": "https://www.youtube.com/watch?v=a", "detail": "OldChan", "detail_kind": "channel"
+            } }] }),
+        );
+        app.clone().oneshot(req).await.unwrap();
+
+        // Row B: latest, no detail, [10_000..20_000] → wins /current; A does not
+        // overlap it → detail stays null.
+        let req = post_events_req(
+            BUCKET_WEB,
+            json!({ "events": [{ "timestamp_ms": 10_000, "duration_ms": 10_000, "data": {
+                "url": "https://www.youtube.com/"
+            } }] }),
+        );
+        app.clone().oneshot(req).await.unwrap();
+
+        let cur = body_json(app.clone().oneshot(get_req("/api/v1/current")).await.unwrap()).await;
+        assert_eq!(cur["type"].as_str(), Some("browser"));
+        assert!(cur["detail"].is_null(), "out-of-interval detail must not leak in");
+
+        // Row C: OVERLAPS B but a DIFFERENT domain → still no fallback.
+        let req = post_events_req(
+            BUCKET_WEB,
+            json!({ "events": [{ "timestamp_ms": 11_000, "duration_ms": 9_000, "data": {
+                "url": "https://github.com/x", "detail": "gh-user", "detail_kind": "account"
+            } }] }),
+        );
+        app.clone().oneshot(req).await.unwrap();
+
+        // Row D: latest (ts 12_000), youtube.com, no detail → wins /current.
+        let req = post_events_req(
+            BUCKET_WEB,
+            json!({ "events": [{ "timestamp_ms": 12_000, "duration_ms": 8_000, "data": {
+                "url": "https://www.youtube.com/"
+            } }] }),
+        );
+        app.clone().oneshot(req).await.unwrap();
+
+        let cur = body_json(app.clone().oneshot(get_req("/api/v1/current")).await.unwrap()).await;
+        assert_eq!(cur["since_ms"].as_i64(), Some(12_000));
+        assert!(cur["detail"].is_null(), "different-domain detail must not leak in");
+
+        // Row E: latest WITH its own detail → the fallback never overrides it.
+        let req = post_events_req(
+            BUCKET_WEB,
+            json!({ "events": [{ "timestamp_ms": 25_000, "duration_ms": 5_000, "data": {
+                "url": "https://www.youtube.com/watch?v=b", "detail": "Mine", "detail_kind": "channel"
+            } }] }),
+        );
+        app.clone().oneshot(req).await.unwrap();
+
+        let cur = body_json(app.clone().oneshot(get_req("/api/v1/current")).await.unwrap()).await;
+        assert_eq!(cur["detail"].as_str(), Some("Mine"), "the row's own detail always wins");
+
+        drop(app);
+        drop(state);
+        let _ = handle.join();
+        cleanup(&path);
+    }
+
+    #[tokio::test]
+    async fn current_detail_fallback_excludes_adjacent_previous_page() {
+        // The extension tiles web segments end-to-end: the previous page's
+        // segment closes EXACTLY where the current one opens. Adjacent ≠
+        // overlapping — the previous page's detail must NOT leak into the
+        // current (detail-less) page. Only genuine (positive-length) overlap
+        // qualifies for the fallback.
+        let (state, handle, path) = test_state("detailfallback-tile");
+        let app = router(state.clone());
+
+        // Previous page WITH detail: [10_000..20_000].
+        let req = post_events_req(
+            BUCKET_WEB,
+            json!({ "events": [{ "timestamp_ms": 10_000, "duration_ms": 10_000, "data": {
+                "url": "https://www.youtube.com/watch?v=a", "detail": "TileChan", "detail_kind": "channel"
+            } }] }),
+        );
+        app.clone().oneshot(req).await.unwrap();
+
+        // Current page WITHOUT detail, opening EXACTLY where the previous one
+        // closed: [20_000..30_000] → latest, wins /current.
+        let req = post_events_req(
+            BUCKET_WEB,
+            json!({ "events": [{ "timestamp_ms": 20_000, "duration_ms": 10_000, "data": {
+                "url": "https://www.youtube.com/"
+            } }] }),
+        );
+        app.clone().oneshot(req).await.unwrap();
+
+        let cur = body_json(app.clone().oneshot(get_req("/api/v1/current")).await.unwrap()).await;
+        assert_eq!(cur["type"].as_str(), Some("browser"));
+        assert_eq!(cur["since_ms"].as_i64(), Some(20_000));
+        assert!(cur["detail"].is_null(), "an adjacent previous page's detail must not leak");
+
+        drop(app);
+        drop(state);
+        let _ = handle.join();
+        cleanup(&path);
+    }
+
+    #[tokio::test]
+    async fn current_detail_fallback_works_for_open_current_row() {
+        // The live case: the current row is an OPEN web segment (duration 0,
+        // the extension's model) without detail; a same-domain CLOSED row that
+        // genuinely overlaps [ts, now] carries the detail → reported.
+        let (state, handle, path) = test_state("detailfallback-open");
+        let app = router(state.clone());
+        let now = win32::now_ms();
+
+        // Closed same-domain row WITH detail overlapping the open segment:
+        // [now-3_000 .. now-500] vs the open row's interval [now-1_000, now].
+        let req = post_events_req(
+            BUCKET_WEB,
+            json!({ "events": [{ "timestamp_ms": now - 3_000, "duration_ms": 2_500, "data": {
+                "url": "https://www.youtube.com/watch?v=c", "detail": "OpenChan", "detail_kind": "channel"
+            } }] }),
+        );
+        app.clone().oneshot(req).await.unwrap();
+
+        // Open current row (duration 0), no detail, started at now-1_000 → latest.
+        let req = post_events_req(
+            BUCKET_WEB,
+            json!({ "events": [{ "timestamp_ms": now - 1_000, "duration_ms": 0, "data": {
+                "url": "https://www.youtube.com/"
+            } }] }),
+        );
+        app.clone().oneshot(req).await.unwrap();
+
+        let cur = body_json(app.clone().oneshot(get_req("/api/v1/current")).await.unwrap()).await;
+        assert_eq!(cur["type"].as_str(), Some("browser"));
+        assert_eq!(cur["duration_ms"].as_i64(), Some(0), "open web row: stored duration stands");
+        assert_eq!(cur["detail"].as_str(), Some("OpenChan"));
+        assert_eq!(cur["detail_kind"].as_str(), Some("channel"));
+
+        drop(app);
+        drop(state);
+        let _ = handle.join();
+        cleanup(&path);
+    }
+
+    #[tokio::test]
+    async fn web_ingest_persists_extension_seen_flag() {
+        // §18 permanent cancel-out: the FIRST successful web ingest flips the
+        // permanent gate AND persists it to db meta (the startup seed restores
+        // it across restarts); later ingests don't rewrite it, window ingests
+        // never touch it, and /health exposes it.
+        let (state, handle, path) = test_state("extseen");
+        let app = router(state.clone());
+
+        assert!(!state.runtime.extension_seen());
+        assert!(state.db.get_meta(extension::SEEN_META_KEY).unwrap().is_none());
+
+        let req = post_events_req(
+            BUCKET_WEB,
+            json!({ "events": [{ "timestamp_ms": win32::now_ms(), "duration_ms": 0, "data": { "url": "https://example.com/", "title": "x" } }] }),
+        );
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), 200);
+
+        // Flipped + persisted exactly once.
+        assert!(state.runtime.extension_seen());
+        assert_eq!(state.db.get_meta(extension::SEEN_META_KEY).unwrap().as_deref(), Some("1"));
+
+        // A second web ingest keeps the flag (no rewrite — value still "1").
+        let req = post_events_req(
+            BUCKET_WEB,
+            json!({ "events": [{ "timestamp_ms": win32::now_ms() + 1, "duration_ms": 0, "data": { "url": "https://example.com/2", "title": "y" } }] }),
+        );
+        app.clone().oneshot(req).await.unwrap();
+        assert!(state.runtime.extension_seen());
+        assert_eq!(state.db.get_meta(extension::SEEN_META_KEY).unwrap().as_deref(), Some("1"));
+
+        // Window-bucket ingests do NOT touch the gate.
+        let req = post_events_req(
+            BUCKET_WINDOW,
+            json!({ "events": [{ "timestamp_ms": win32::now_ms(), "duration_ms": 0, "data": { "app": "Word", "exe": "winword.exe" } }] }),
+        );
+        app.clone().oneshot(req).await.unwrap();
+        assert!(state.runtime.extension_seen());
+
+        // /health exposes the permanent flag alongside the freshness stamp.
+        let h = body_json(app.clone().oneshot(get_req("/health")).await.unwrap()).await;
+        assert_eq!(h["extension_seen"].as_bool(), Some(true));
 
         drop(app);
         drop(state);

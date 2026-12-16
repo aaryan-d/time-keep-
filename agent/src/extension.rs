@@ -5,8 +5,15 @@
 //! [`LAST_WEB_EVENT_MS`]; while the newest stamp is within ~120 s the extension
 //! counts as ACTIVE, and the window watcher skips emitting a generic browser
 //! app row for a foreground browser (`watchers/window.rs`) so browser time is
-//! attributed to the extension's website entries instead. When no web events
-//! arrive (extension missing/offline), browsers are tracked normally.
+//! attributed to the extension's website entries instead.
+//!
+//! The 120 s window alone is NOT enough (the stamp goes stale while the user is
+//! away from the browser, and a returning browser then re-emits an app row that
+//! outranks the extension's web entry). The PERMANENT gate is `extension_seen`
+//! (db meta [`SEEN_META_KEY`] + [`crate::config::RuntimeFlags`]): once ANY web
+//! ingest has ever succeeded, browser-app rows are suppressed ALWAYS — browser
+//! time comes solely from the extension's web events. When no web event has
+//! EVER arrived (extension missing/offline), browsers are tracked normally.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -15,6 +22,11 @@ use crate::win32;
 /// Millis since the last ingested web event after which the extension counts
 /// as INACTIVE (the extension heartbeats far more often than this).
 pub const WEB_ACTIVE_WINDOW_MS: i64 = 120_000;
+
+/// db meta key holding the PERMANENT extension-seen flag ("1" once any web
+/// ingest has ever succeeded on this install). Seeded at startup so the
+/// window-watcher suppression survives agent restarts.
+pub const SEEN_META_KEY: &str = "extension_seen";
 
 /// Wall-clock ms of the most recent successful web-bucket ingest. 0 = never.
 pub static LAST_WEB_EVENT_MS: AtomicU64 = AtomicU64::new(0);

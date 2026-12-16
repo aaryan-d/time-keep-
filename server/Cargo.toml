@@ -1,6 +1,6 @@
 [package]
 name = "activity-timer-server"
-version = "2.1.8"
+version = "2.1.9"
 edition = "2021"
 description = "Activity Timer main server: multi-user activity tracking, auth, ingest relay, analytics (plan.md v2 §5)"
 

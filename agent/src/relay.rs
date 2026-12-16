@@ -157,7 +157,10 @@ pub struct MergedEvent {
 
 /// Collapse duplicate heartbeats within a queue batch: same (bucket,
 /// timestamp_ms, data) → keep first-seen order with `max(duration_ms)`. The
-/// server re-merges on its side; this only keeps payloads small after long
+/// data comparison is CANONICAL (parsed + re-serialized with sorted keys —
+/// `db::canonical_data`), so a re-emit whose JSON keys arrive in a different
+/// order still collapses instead of shipping a near-duplicate to the server.
+/// The server re-merges on its side; this only keeps payloads small after long
 /// offline periods. Pure function — unit-tested.
 pub fn merge_batch(rows: &[QueuedEvent]) -> Vec<MergedEvent> {
     use std::collections::HashMap;
@@ -166,7 +169,7 @@ pub fn merge_batch(rows: &[QueuedEvent]) -> Vec<MergedEvent> {
     let mut out: Vec<MergedEvent> = Vec::with_capacity(rows.len());
 
     for row in rows {
-        let key = (row.bucket.clone(), row.timestamp_ms, row.data.clone());
+        let key = (row.bucket.clone(), row.timestamp_ms, crate::db::canonical_data(&row.data));
         match index.get(&key) {
             Some(&pos) => {
                 out[pos].duration_ms = out[pos].duration_ms.max(row.duration_ms);
@@ -659,10 +662,11 @@ mod tests {
         assert_eq!(t.chars().count(), 201); // 200 chars + ellipsis
     }
 
-    /// Detail-path trace (relay leg): merge_batch keys on the full data string
-    /// and passes it through verbatim — the extension's detail/detail_kind/
-    /// browser must survive into the §5.4 payload the server re-merges on its
-    /// side (heartbeat repeats collapse; the detail rides along intact).
+    /// Detail-path trace (relay leg): merge_batch keys on the CANONICAL data
+    /// (sorted-key JSON) and passes it through verbatim — the extension's
+    /// detail/detail_kind/browser must survive into the §5.4 payload the server
+    /// re-merges on its side (heartbeat repeats collapse; the detail rides along
+    /// intact).
     #[test]
     fn ingest_body_preserves_web_detail_and_browser() {
         const DATA: &str = r#"{"browser":"Librewolf","detail":"LTT","detail_kind":"channel","domain":"youtube.com","site":"YouTube","title":"vid","url":"https://www.youtube.com/watch?v=x"}"#;
@@ -681,6 +685,21 @@ mod tests {
         assert_eq!(data["browser"].as_str(), Some("Librewolf"));
         assert_eq!(data["site"].as_str(), Some("YouTube"));
         assert_eq!(data["domain"].as_str(), Some("youtube.com"));
+    }
+
+    /// Key-order hardening: two queue rows holding the SAME payload with keys
+    /// in different JSON order collapse into ONE event (canonical key), with
+    /// the max duration — the wire payload never carries a near-duplicate.
+    #[test]
+    fn merge_batch_collapses_reordered_key_duplicates() {
+        let rows = vec![
+            qrow(1, "aw-watcher-web", 1000, 500, r#"{"url":"https://youtube.com/watch?v=x","detail":"LTT","browser":"Librewolf"}"#),
+            qrow(2, "aw-watcher-web", 1000, 900, r#"{"browser":"Librewolf","detail":"LTT","url":"https://youtube.com/watch?v=x"}"#),
+        ];
+        let merged = merge_batch(&rows);
+        assert_eq!(merged.len(), 1, "reordered identical payload must collapse");
+        assert_eq!(merged[0].duration_ms, 900);
+        assert_eq!(merged[0].data.get("detail").and_then(Value::as_str), Some("LTT"));
     }
 
     /// Minimal canned server: every POST /api/v2/ingest answers 200 with the

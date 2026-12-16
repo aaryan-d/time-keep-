@@ -9,10 +9,12 @@
 //! - `meta`           — key/value state (persisted auto-generated device_id).
 //!
 //! Heartbeat merge (pinned v1 semantics, plan §13): on ingest, if the bucket's
-//! last event has the same `timestamp_ms` AND the exact same `data` JSON string
-//! → extend it (`duration_ms = max(existing, incoming)`) and count as merged;
-//! otherwise insert a new row. A LATE-DETAIL arrival (same ts, data = the old
-//! data plus `detail`/`detail_kind` keys — audit finding 5) also MERGES: the
+//! last event has the same `timestamp_ms` AND the same `data` payload — compared
+//! as CANONICAL JSON (parsed + re-serialized with sorted keys, so re-emissions
+//! whose keys arrive in a DIFFERENT order still match) → extend it
+//! (`duration_ms = max(existing, incoming)`) and count as merged; otherwise
+//! insert a new row. A LATE-DETAIL arrival (same ts, data = the old data plus
+//! `detail`/`detail_kind`/`browser` keys — audit finding 5) also MERGES: the
 //! richer data wins and duration extends to max, instead of inserting a
 //! duplicate overlapping row. Cache writes and queue appends happen in ONE
 //! transaction per flush, so nothing is ever cached-but-not-queued (or vice
@@ -279,6 +281,23 @@ impl Db {
                  WHERE bucket_id = ?1 ORDER BY timestamp_ms DESC, id DESC LIMIT 1",
             )?;
             stmt.query_row(params![bucket_id], |r| Ok(row_to_event(r)?)).optional()
+        })
+    }
+
+    /// Most recent events of a bucket, NEWEST FIRST (`timestamp_ms DESC, id DESC`).
+    /// Powers the `/api/v1/web-events` inspection endpoint so a user can verify
+    /// ON THEIR MACHINE what detail is stored per row (diagnose whether detail
+    /// lands on rows).
+    pub fn recent_events(&self, bucket_id: &str, limit: i64) -> Result<Vec<EventRow>, String> {
+        self.with_reader(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT id, bucket_id, timestamp_ms, duration_ms, data FROM events \
+                 WHERE bucket_id = ?1 ORDER BY timestamp_ms DESC, id DESC LIMIT ?2",
+            )?;
+            let rows = stmt
+                .query_map(params![bucket_id, limit], |r| Ok(row_to_event(r)?))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(rows)
         })
     }
 
@@ -648,11 +667,12 @@ fn run_op<'c>(
 }
 
 /// Heartbeat-merge ingest into the cache + raw append to the forward queue:
-/// same bucket last event with identical timestamp_ms and identical data JSON
-/// string → extend duration (max), count as merged; a late-detail arrival (same
-/// ts, data = old data PLUS detail/detail_kind keys) → merge too (richer data
-/// wins, duration extends to max); otherwise insert. Every event also gets a
-/// queue row (the server re-merges on its side). Returns (inserted, merged).
+/// same bucket last event with identical timestamp_ms and identical data payload
+/// — compared as CANONICAL JSON (key-order-insensitive) → extend duration (max),
+/// count as merged; a late-detail arrival (same ts, data = old data PLUS
+/// detail/detail_kind/browser keys) → merge too (richer data wins, duration
+/// extends to max); otherwise insert. Every event also gets a queue row (the
+/// server re-merges on its side). Returns (inserted, merged).
 fn record_events<'c>(
     stmts: &mut WriteStmts<'c>,
     bucket_id: &str,
@@ -670,25 +690,33 @@ fn record_events<'c>(
             })
             .optional()?;
 
-        match last {
-            Some((last_id, last_ts, last_data)) if last_ts == ev.timestamp_ms && last_data == ev.data => {
-                stmts.event_extend.execute(params![last_id, ev.duration_ms])?;
-                merged += 1;
+        let mut merged_this = false;
+        if let Some((last_id, last_ts, last_data)) = &last {
+            if *last_ts == ev.timestamp_ms {
+                if canonical_data(&last_data) == canonical_data(&ev.data) {
+                    // Heartbeat repeat — canonical (sorted-key) equality, so a
+                    // re-emit whose JSON keys arrive in a DIFFERENT order still
+                    // merges instead of inserting a duplicate row.
+                    stmts.event_extend.execute(params![last_id, ev.duration_ms])?;
+                    merged += 1;
+                    merged_this = true;
+                } else if is_late_detail_extension(last_data, &ev.data) {
+                    // Late-detail arrival (audit finding 5): same ts, incoming
+                    // data = the old data PLUS detail/detail_kind/browser keys →
+                    // MERGE into the existing row (richer data wins, duration
+                    // extends to max) instead of inserting a duplicate
+                    // overlapping row. Works regardless of key order (map
+                    // comparison) and regardless of enrichment keys already on
+                    // the stored row (e.g. `browser`).
+                    stmts.event_merge_detail.execute(params![last_id, ev.duration_ms, &ev.data])?;
+                    merged += 1;
+                    merged_this = true;
+                }
             }
-            // Late-detail arrival (audit finding 5): same ts, incoming data = the
-            // old data PLUS detail/detail_kind keys → MERGE into the existing row
-            // (richer data wins, duration extends to max) instead of inserting a
-            // duplicate overlapping row.
-            Some((last_id, last_ts, last_data))
-                if last_ts == ev.timestamp_ms && is_late_detail_extension(&last_data, &ev.data) =>
-            {
-                stmts.event_merge_detail.execute(params![last_id, ev.duration_ms, &ev.data])?;
-                merged += 1;
-            }
-            _ => {
-                stmts.event_insert.execute(params![bucket_id, ev.timestamp_ms, ev.duration_ms, ev.data])?;
-                inserted += 1;
-            }
+        }
+        if !merged_this {
+            stmts.event_insert.execute(params![bucket_id, ev.timestamp_ms, ev.duration_ms, ev.data])?;
+            inserted += 1;
         }
 
         // Raw row for the forward queue (server-side merge handles duplicates).
@@ -696,6 +724,19 @@ fn record_events<'c>(
     }
 
     Ok((inserted, merged))
+}
+
+/// Canonical form of a stored `data` JSON string: parsed and re-serialized so
+/// OBJECT KEYS come out in sorted order (serde_json's object is a BTreeMap) —
+/// two payloads that differ only in key order canonicalize to the SAME string.
+/// Unparseable payloads keep the raw string (compared verbatim). Shared by the
+/// cache merge (`record_events`) and the relay's queue-batch collapse
+/// (`relay::merge_batch`) so both sides detect "same event" identically.
+pub fn canonical_data(data: &str) -> String {
+    match serde_json::from_str::<Value>(data) {
+        Ok(v) => v.to_string(),
+        Err(_) => data.to_string(),
+    }
 }
 
 /// True when `new_data` is the cached `old_data` PLUS late-arriving enrichment
@@ -706,6 +747,9 @@ fn record_events<'c>(
 /// payloads must be JSON objects. Such an arrival MERGES into the existing row
 /// instead of inserting a duplicate overlapping one; anything else (changed
 /// values, other extra keys, fewer keys) falls through to a plain insert.
+/// Comparison is MAP-BASED, so it is insensitive to JSON key order, and works
+/// when the stored row already carries enrichment keys (e.g. `browser`): the
+/// re-emit only needs to ADD detail-like keys on top of everything stored.
 /// Key list mirrors server/src/db.rs DETAIL_LIKE_KEYS so the two sides merge
 /// identically (an agent-only insert there would double-count the interval in
 /// the agent's own /summary).
@@ -722,7 +766,7 @@ fn is_late_detail_extension(old_data: &str, new_data: &str) -> bool {
         return false;
     };
     if new_map.len() <= old_map.len() {
-        return false; // no enrichment keys added (exact duplicates merge via string equality)
+        return false; // no enrichment keys added (canonical-equal duplicates merge earlier)
     }
     for (key, value) in old_map {
         if new_map.get(key) != Some(value) {
@@ -887,6 +931,120 @@ mod tests {
             .record(
                 "aw-watcher-web",
                 vec![ev(1_000, 100, r#"{"detail":"other","site":"YouTube","url":"https://www.youtube.com/watch?v=x"}"#)],
+            )
+            .await
+            .unwrap();
+        assert_eq!((ins, mer), (1, 0));
+
+        drop(db);
+        let _ = handle.join();
+        remove_db_files(&path);
+    }
+
+    #[test]
+    fn canonical_data_normalizes_key_order() {
+        // Sorted-key normalization: same payload in different key order →
+        // identical canonical string.
+        assert_eq!(
+            canonical_data(r#"{"b":2,"a":1}"#),
+            canonical_data(r#"{"a":1,"b":2}"#),
+        );
+        assert_eq!(canonical_data(r#"{"b":2,"a":1}"#), r#"{"a":1,"b":2}"#);
+        // Nested objects normalize too.
+        assert_eq!(
+            canonical_data(r#"{"x":{"p":1,"q":2},"y":3}"#),
+            canonical_data(r#"{"y":3,"x":{"q":2,"p":1}}"#),
+        );
+        // Verbatim payloads are unchanged in content (just re-serialized).
+        assert_eq!(canonical_data(r#"{"a":1}"#), r#"{"a":1}"#);
+        // Unparseable payloads fall back to the raw string.
+        assert_eq!(canonical_data("not-json"), "not-json");
+        // Different payloads stay different.
+        assert_ne!(canonical_data(r#"{"a":1}"#), canonical_data(r#"{"a":2}"#));
+    }
+
+    #[tokio::test]
+    async fn exact_heartbeat_with_reordered_keys_merges() {
+        // The intermittent-loss hardening: a heartbeat re-emit whose JSON keys
+        // arrive in a DIFFERENT order than the stored row must still MERGE
+        // (canonical comparison) — the old raw-string equality inserted a
+        // duplicate and could shadow the stored detail on /current.
+        let (db, handle, path) = test_db("reorderheartbeat");
+
+        let (ins, mer) = db
+            .record("aw-watcher-web", vec![ev(1_000, 500, r#"{"url":"https://youtube.com/watch?v=x","browser":"Librewolf","domain":"youtube.com","site":"YouTube"}"#)])
+            .await
+            .unwrap();
+        assert_eq!((ins, mer), (1, 0));
+
+        // Same payload, keys REVERSED, longer duration → merged (not inserted).
+        let (ins, mer) = db
+            .record("aw-watcher-web", vec![ev(1_000, 800, r#"{"site":"YouTube","domain":"youtube.com","browser":"Librewolf","url":"https://youtube.com/watch?v=x"}"#)])
+            .await
+            .unwrap();
+        assert_eq!((ins, mer), (0, 1), "reordered identical payload must merge");
+
+        let cached = db.all_events_in_range(0, 10_000).unwrap();
+        assert_eq!(cached.len(), 1, "no duplicate row from a reordered heartbeat");
+        assert_eq!(cached[0].duration_ms, 800);
+
+        drop(db);
+        let _ = handle.join();
+        remove_db_files(&path);
+    }
+
+    #[tokio::test]
+    async fn late_detail_with_reordered_keys_merges() {
+        // Late-detail arrival whose keys arrive in a different order than the
+        // stored row → still merges into the existing row (map-based check).
+        let (db, handle, path) = test_db("reorderdetail");
+
+        let base = r#"{"url":"https://www.youtube.com/watch?v=x","browser":"Librewolf","domain":"youtube.com","site":"YouTube"}"#;
+        db.record("aw-watcher-web", vec![ev(1_000, 500, base)]).await.unwrap();
+
+        // Re-emit with detail, keys in yet another order.
+        let richer = r#"{"detail_kind":"channel","domain":"youtube.com","detail":"LTT","browser":"Librewolf","site":"YouTube","url":"https://www.youtube.com/watch?v=x"}"#;
+        let (ins, mer) = db.record("aw-watcher-web", vec![ev(1_000, 900, richer)]).await.unwrap();
+        assert_eq!((ins, mer), (0, 1), "reordered late-detail arrival must merge");
+
+        let cached = db.all_events_in_range(0, 10_000).unwrap();
+        assert_eq!(cached.len(), 1);
+        assert_eq!(cached[0].duration_ms, 900);
+        assert_eq!(cached[0].data.get("detail").and_then(Value::as_str), Some("LTT"));
+        assert_eq!(cached[0].data.get("detail_kind").and_then(Value::as_str), Some("channel"));
+
+        drop(db);
+        let _ = handle.join();
+        remove_db_files(&path);
+    }
+
+    #[tokio::test]
+    async fn late_detail_merges_when_stored_row_already_has_browser() {
+        // The stored row ALREADY carries `browser` (and the agent-side
+        // enrichment keys): a re-emit that adds detail/detail_kind on top must
+        // merge regardless — the enrichment keys already present never block
+        // the late-detail merge.
+        let (db, handle, path) = test_db("browserpresent");
+
+        let stored = r#"{"browser":"Librewolf","domain":"youtube.com","site":"YouTube","url":"https://www.youtube.com/watch?v=x"}"#;
+        db.record("aw-watcher-web", vec![ev(1_000, 500, stored)]).await.unwrap();
+
+        // Browser unchanged; detail/detail_kind added (different key order).
+        let richer = r#"{"url":"https://www.youtube.com/watch?v=x","detail":"LTT","browser":"Librewolf","detail_kind":"channel","site":"YouTube","domain":"youtube.com"}"#;
+        let (ins, mer) = db.record("aw-watcher-web", vec![ev(1_000, 1_200, richer)]).await.unwrap();
+        assert_eq!((ins, mer), (0, 1), "stored browser must not block the late-detail merge");
+
+        let cached = db.all_events_in_range(0, 10_000).unwrap();
+        assert_eq!(cached.len(), 1);
+        assert_eq!(cached[0].duration_ms, 1_200);
+        assert_eq!(cached[0].data.get("browser").and_then(Value::as_str), Some("Librewolf"));
+        assert_eq!(cached[0].data.get("detail").and_then(Value::as_str), Some("LTT"));
+
+        // A changed browser VALUE is still not a late-detail arrival → insert.
+        let (ins, mer) = db
+            .record(
+                "aw-watcher-web",
+                vec![ev(1_000, 100, r#"{"browser":"Chrome","domain":"youtube.com","site":"YouTube","url":"https://www.youtube.com/watch?v=x","detail":"LTT","detail_kind":"channel"}"#)],
             )
             .await
             .unwrap();

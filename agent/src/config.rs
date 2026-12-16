@@ -370,6 +370,12 @@ pub struct RuntimeFlags {
     /// thread (writer gone / DB error). Non-zero = events are being dropped;
     /// surfaced on `/health` and in the tray menu.
     db_write_failures: AtomicU64,
+    /// §18 PERMANENT cancel-out gate: has ANY `aw-watcher-web` ingest EVER
+    /// succeeded on this install? Persisted in agent.db meta (`extension_seen`)
+    /// and seeded at startup, so browser-app rows stay suppressed across
+    /// restarts once the extension has been seen — regardless of the 120 s
+    /// freshness stamp going stale while the user is away from the browser.
+    extension_seen: AtomicBool,
 }
 
 impl RuntimeFlags {
@@ -449,6 +455,21 @@ impl RuntimeFlags {
     /// A13: total failed local-cache writes since start (0 = healthy).
     pub fn db_write_failures(&self) -> u64 {
         self.db_write_failures.load(Ordering::Relaxed)
+    }
+
+    /// §18: true once ANY web-bucket ingest has EVER succeeded on this install
+    /// (permanent gate — seeded from db meta at startup, flipped on first web
+    /// ingest). While set, the window watcher ALWAYS suppresses browser-app
+    /// rows: browser time comes solely from the extension's web events.
+    pub fn extension_seen(&self) -> bool {
+        self.extension_seen.load(Ordering::Relaxed)
+    }
+
+    /// §18: flip the permanent extension-seen flag; returns true when THIS call
+    /// flipped it false→true (the first ever) so the caller persists it to db
+    /// meta exactly once.
+    pub fn note_extension_seen(&self) -> bool {
+        !self.extension_seen.swap(true, Ordering::Relaxed)
     }
 }
 
@@ -608,6 +629,18 @@ mod tests {
         rt.note_db_write_failure();
         rt.note_db_write_failure();
         assert_eq!(rt.db_write_failures(), 2);
+    }
+
+    #[test]
+    fn extension_seen_flips_once_and_stays() {
+        // §18 permanent gate: the FIRST note flips false→true (returns true,
+        // the caller persists); every later note keeps it true (returns false).
+        let rt = RuntimeFlags::new();
+        assert!(!rt.extension_seen());
+        assert!(rt.note_extension_seen(), "first ever flip");
+        assert!(rt.extension_seen());
+        assert!(!rt.note_extension_seen(), "repeat ingest does not re-flip");
+        assert!(rt.extension_seen(), "permanent — never reverts");
     }
 
     #[test]
