@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "activity-timer-server"
-version = "2.1.9"
+version = "2.2.0"
 dependencies = [
  "axum",
  "getrandom 0.2.17",

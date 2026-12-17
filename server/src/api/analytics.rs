@@ -10,8 +10,10 @@
 //!
 //! OPEN SEGMENTS (§20.1 S1): the agent stores an open window/afk segment with
 //! duration 0 until it closes; range analytics EXTEND those rows at query time
-//! (mirror of `/current`'s `current_elapsed`, capped by the device's
-//! `last_seen` and the requested range end) so live activity is never dropped.
+//! (capped by the device's `last_seen` and the requested range end) so live
+//! activity is never dropped. `/current`'s `current_elapsed` applies the SAME
+//! `last_seen` cap to an open row's elapsed — a dead/offline device's open row
+//! stops ticking at its last report instead of growing forever on the dashboard.
 //!
 //! BROWSER CANCEL-OUT (§18 parity): browser-exe window rows overlapping their
 //! OWN device's web-event intervals are clipped out at query time too, so
@@ -693,15 +695,25 @@ fn web_detail_fallback(rows: &[EventRow], current: &EventRow, now_ms: i64) -> Op
         ))
 }
 
+/// The device's last report, or `now_ms` when the device is unknown (treated as
+/// live) — the same fallback [`extend_open_segments`] uses for its cap.
+fn last_seen_or(now_ms: i64, last_seen: &HashMap<String, i64>, device_id: &str) -> i64 {
+    last_seen.get(device_id).copied().unwrap_or(now_ms)
+}
+
 /// Elapsed for the latest row (§16.2 emission model — mirrors the agent's read
 /// side): an agent-bucket row (window/afk) still reading duration 0 is an OPEN
-/// segment — the activity continues until `now`, so elapsed = now - starttime.
-/// Closed rows pass through with their recorded duration; extension-fed web
-/// rows carry real durations from their own heartbeats and are untouched.
-fn current_elapsed(row: &EventRow, now_ms: i64) -> i64 {
+/// segment. HARDENING: the elapsed is capped by the device's last report —
+/// `min(now_ms, last_seen_ms)`, mirroring [`extend_open_segments`] — so a
+/// dead/offline device's open row stops ticking at its last heartbeat instead
+/// of growing forever on the dashboard. Closed rows pass through with their
+/// recorded duration; extension-fed web rows carry real durations from their
+/// own heartbeats and are untouched.
+fn current_elapsed(row: &EventRow, now_ms: i64, last_seen_ms: i64) -> i64 {
     let dur = row.endtime_ms - row.starttime_ms;
     if dur == 0 && (row.bucket_id == BUCKET_WINDOW || row.bucket_id == BUCKET_AFK) {
-        return (now_ms - row.starttime_ms).max(0);
+        let cap = now_ms.min(last_seen_ms);
+        return (cap - row.starttime_ms).max(0);
     }
     dur
 }
@@ -713,6 +725,10 @@ pub async fn current(
 ) -> Result<Json<Value>, AppError> {
     let rows = state.db.recent_events(principal.user_id, q.device.as_deref(), 50)?;
     let now = timeutil::now_ms();
+    // HARDENING (mirror of extend_open_segments): an OPEN row's elapsed is
+    // capped by the device's last report — a dead/offline device's open row
+    // cannot tick forever on the dashboard. Unknown device → live (now cap).
+    let last_seen = state.db.device_last_seen(principal.user_id)?;
 
     // Latest active (window/web) event and the LATEST afk event (any status —
     // a newer "not-idle" means the user is back, even if an older idle row exists).
@@ -751,7 +767,7 @@ pub async fn current(
         return Ok(Json(json!({
             "type": "idle", "app": null, "title": null, "url": null, "domain": null, "site": null,
             "detail": null, "detail_kind": null, "browser": null,
-            "since_ms": i.starttime_ms, "duration_ms": current_elapsed(i, now),
+            "since_ms": i.starttime_ms, "duration_ms": current_elapsed(i, now, last_seen_or(now, &last_seen, &i.device_id)),
             // §20.1 S14: open = the segment is still running (dur-0 agent row).
             // Closed/stale rows report their recorded extent — consumers (the UI
             // hero timer) must NOT keep ticking on a stale row from a dead device.
@@ -809,9 +825,10 @@ pub async fn current(
                 "detail_kind": detail_kind.as_deref(),
                 "browser": a.data.get("browser").and_then(Value::as_str),
                 "since_ms": a.starttime_ms,
-                // OPEN segments report continuous elapsed (now - since); closed
-                // rows report their recorded duration.
-                "duration_ms": current_elapsed(a, now),
+                // OPEN segments report continuous elapsed up to the device's last
+                // report (extend_open_segments' cap); closed rows report their
+                // recorded duration.
+                "duration_ms": current_elapsed(a, now, last_seen_or(now, &last_seen, &a.device_id)),
                 "open": a.endtime_ms == a.starttime_ms
                     && (a.bucket_id == BUCKET_WINDOW || a.bucket_id == BUCKET_AFK),
                 "device": a.device_id,
@@ -1576,7 +1593,8 @@ pub async fn info(
 }
 
 // ---------------------------------------------------------------------------
-// Tests: /current open-segment elapsed derivation (§16.2 parity with agent)
+// Tests: /current open-segment elapsed derivation (§16.2 parity with agent;
+// open elapsed capped by the device's last report — extend_open_segments mirror)
 // ---------------------------------------------------------------------------
 
 #[cfg(test)]
@@ -1802,40 +1820,93 @@ mod tests {
 
     #[test]
     fn open_window_segment_reports_continuous_elapsed() {
-        // Duration-0 window row = OPEN segment → elapsed = now - since.
+        // Duration-0 window row = OPEN segment, live device (last report at or
+        // after now) → elapsed = now - since.
         let r = row(BUCKET_WINDOW, 1_000, 0);
-        assert_eq!(current_elapsed(&r, 5_000), 4_000);
+        assert_eq!(current_elapsed(&r, 5_000, 5_000), 4_000);
     }
 
     #[test]
     fn open_afk_segment_reports_continuous_elapsed() {
         let r = row(BUCKET_AFK, 1_000, 0);
-        assert_eq!(current_elapsed(&r, 5_000), 4_000);
+        assert_eq!(current_elapsed(&r, 5_000, 5_000), 4_000);
     }
 
     #[test]
     fn closed_rows_pass_through_untouched() {
+        // The last_seen cap only applies to OPEN rows: closed rows keep their
+        // recorded extent even when the device's last report is stale.
         let w = row(BUCKET_WINDOW, 1_000, 3_000);
-        assert_eq!(current_elapsed(&w, 9_000), 3_000); // recorded extent, not now-start
+        assert_eq!(current_elapsed(&w, 9_000, 4_000), 3_000); // recorded extent, not now-start
         let a = row(BUCKET_AFK, 1_000, 2_000);
-        assert_eq!(current_elapsed(&a, 9_000), 2_000);
+        assert_eq!(current_elapsed(&a, 9_000, 4_000), 2_000);
     }
 
     #[test]
     fn web_rows_keep_their_real_durations() {
         // Extension-fed web rows are not agent buckets — even a 0-duration row
-        // passes through (web heartbeats carry real extents).
+        // passes through (web heartbeats carry real extents), stale or not.
         let w = row(BUCKET_WEB, 1_000, 500);
-        assert_eq!(current_elapsed(&w, 9_000), 500);
+        assert_eq!(current_elapsed(&w, 9_000, 4_000), 500);
         let z = row(BUCKET_WEB, 1_000, 0);
-        assert_eq!(current_elapsed(&z, 9_000), 0);
+        assert_eq!(current_elapsed(&z, 9_000, 4_000), 0);
     }
 
     #[test]
     fn elapsed_never_goes_negative() {
         // Clock skew guard (since_ms slightly ahead of now).
         let r = row(BUCKET_WINDOW, 9_000, 0);
-        assert_eq!(current_elapsed(&r, 5_000), 0);
+        assert_eq!(current_elapsed(&r, 5_000, 5_000), 0);
+    }
+
+    // --- /current hardening: open elapsed capped by the device's last report --
+
+    #[test]
+    fn open_row_elapsed_capped_by_stale_last_seen() {
+        // Device last reported at 6 s but "now" is 10 s: the open row stops
+        // ticking at its last heartbeat — 6 s − 1 s = 5 s, NOT 10 s − 1 s = 9 s.
+        let r = row(BUCKET_WINDOW, 1_000, 0);
+        assert_eq!(current_elapsed(&r, 10_000, 6_000), 5_000);
+    }
+
+    #[test]
+    fn open_row_elapsed_full_when_last_seen_is_fresh() {
+        // Live device (last report ahead of now): cap = now → full now − since.
+        let r = row(BUCKET_WINDOW, 1_000, 0);
+        assert_eq!(current_elapsed(&r, 10_000, 12_000), 9_000);
+    }
+
+    #[test]
+    fn open_afk_row_elapsed_capped_by_stale_last_seen() {
+        // The idle branch carries the same cap: a dead device's open idle row
+        // cannot tick forever either.
+        let r = row(BUCKET_AFK, 1_000, 0);
+        assert_eq!(current_elapsed(&r, 10_000, 6_000), 5_000);
+    }
+
+    #[test]
+    fn stale_last_seen_before_row_start_yields_zero() {
+        // Mirror of extend_open_segments' starttime.max(cap): a device whose
+        // last report predates the open row's start contributes nothing.
+        let r = row(BUCKET_WINDOW, 10_000, 0);
+        assert_eq!(current_elapsed(&r, 20_000, 5_000), 0);
+    }
+
+    #[test]
+    fn last_seen_equal_to_now_reports_full_elapsed() {
+        // Boundary: last report exactly at now → the cap is a no-op.
+        let r = row(BUCKET_WINDOW, 1_000, 0);
+        assert_eq!(current_elapsed(&r, 10_000, 10_000), 9_000);
+    }
+
+    #[test]
+    fn unknown_device_treated_as_live_for_the_cap() {
+        // extend_open_segments' fallback: no last report → now cap (live).
+        let empty = HashMap::new();
+        assert_eq!(last_seen_or(10_000, &empty, "gone"), 10_000);
+        let mut ls = HashMap::new();
+        ls.insert("dev".to_string(), 6_000);
+        assert_eq!(last_seen_or(10_000, &ls, "dev"), 6_000);
     }
 
     // --- §20.1 S1: open-segment extension for range analytics --------------
