@@ -35,10 +35,11 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde_json::json;
+use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tokio::time::{interval, MissedTickBehavior};
 
-use crate::config::{Config, RuntimeFlags, suspended_close_end_ms};
+use crate::config::{Config, RuntimeFlags, shutdown_close_end_ms, suspended_close_end_ms};
 use crate::db::RawEvent;
 use crate::metrics;
 use crate::names;
@@ -87,13 +88,18 @@ enum ForegroundRead {
 /// `request_shutdown()` during graceful shutdown so the hook thread exits and
 /// the task finishes promptly (channel close). The controller is harmless if
 /// the worker fell back to polling (no thread owns the event then).
+///
+/// `sys_shutdown_tx` is forwarded to the WinEvent hook thread (§21): it sends on
+/// the receiver when the OS delivers WM_ENDSESSION, waking main's graceful
+/// shutdown so the open segment closes + flushes before the process is killed.
 pub fn spawn(
     sink: Sink,
     runtime: Arc<RuntimeFlags>,
     config: Arc<Config>,
     shutdown: Arc<AtomicBool>,
+    sys_shutdown_tx: mpsc::Sender<()>,
 ) -> (JoinHandle<()>, HookController) {
-    let (hook, rx) = eventwin::start(runtime.clone());
+    let (hook, rx) = eventwin::start(runtime.clone(), sys_shutdown_tx);
     let handle = tokio::spawn(async move {
         run(sink, runtime, config, shutdown, rx).await;
     });
@@ -185,10 +191,9 @@ async fn event_loop(
         evaluate(sink, &cache, &mut current, &runtime, &mut was_paused, &mut was_suspended).await;
     }
 
-    // Graceful exit: close the open segment with its exact duration.
-    if let Some(state) = current.take() {
-        close_segment(&sink, &state);
-    }
+    // Graceful exit: close the open segment (exact duration; AT the shutdown
+    // onset on a system shutdown — §21).
+    close_open_on_exit(&sink, &runtime, &mut current);
     false
 }
 
@@ -217,9 +222,9 @@ async fn polling_loop(sink: Sink, runtime: Arc<RuntimeFlags>, shutdown: Arc<Atom
         apply_read(&sink, read, &mut current);
     }
 
-    if let Some(state) = current.take() {
-        close_segment(&sink, &state);
-    }
+    // §21: close the open segment on exit — AT the shutdown onset on a system
+    // shutdown (exact duration), now on a plain Ctrl+C / tray-quit exit.
+    close_open_on_exit(&sink, &runtime, &mut current);
 }
 
 /// Pause/suspend gating shared by both paths. Returns false when the caller must
@@ -427,6 +432,18 @@ fn close_segment_at(sink: &Sink, state: &CurrentState, end_ms: i64) {
             data: state.data.clone(),
         },
     );
+}
+
+/// §21: close the open segment on a graceful exit. On a SYSTEM SHUTDOWN the
+/// segment ends AT the recorded shutdown onset (exact duration, never spanning the
+/// off period); a plain Ctrl+C / tray-quit exit ends it now. Takes the open state
+/// by value (leaves `current` empty) so both the event loop and the polling
+/// fallback share one exit path. Pure w.r.t. the runtime flags — unit-tested.
+fn close_open_on_exit(sink: &Sink, runtime: &RuntimeFlags, current: &mut Option<CurrentState>) {
+    if let Some(state) = current.take() {
+        let end = shutdown_close_end_ms(runtime.system_shutdown(), runtime.shutdown_onset_ms(), win32::now_ms());
+        close_segment_at(sink, &state, end);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -641,6 +658,116 @@ mod tests {
         assert!(
             (4_000..=6_000).contains(&last.duration_ms),
             "segment should close at the onset (~5 s), got {} ms",
+            last.duration_ms
+        );
+
+        drop(sink);
+        drop(db);
+        let _ = handle.join();
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(format!("{}-wal", path.display()));
+        let _ = std::fs::remove_file(format!("{}-shm", path.display()));
+    }
+
+    // -----------------------------------------------------------------------
+    // §21 shutdown: a simulated WM_ENDSESSION closes the open segment AT the
+    // recorded shutdown onset (exact duration) + flushes the queue — so a stale
+    // duration-0 open row never survives the shutdown.
+    // -----------------------------------------------------------------------
+
+    #[tokio::test]
+    async fn shutdown_exit_closes_open_window_segment_at_onset_not_exit_time() {
+        // §21: the system-shutdown flag + recorded onset (what WM_ENDSESSION sets)
+        // make the graceful exit close the open window segment AT the onset — exact
+        // duration, never spanning the off period. Onset backdated 5 s; the segment
+        // opened 10 s ago → duration ≈ 5 s, NOT ≈ 10 s (exit-time would be 10 s).
+        let path = std::env::temp_dir().join(format!(
+            "activity-timer-agent-window-shutdown-{}-{}.db",
+            std::process::id(),
+            COUNTER.fetch_add(1, AtomicOrdering::Relaxed)
+        ));
+        let _ = std::fs::remove_file(&path);
+        let (db, handle) = Db::open(&path).expect("open test db");
+        let (notify_tx, notify_rx) = tokio::sync::mpsc::channel(1);
+        drop(notify_rx);
+        let runtime = Arc::new(RuntimeFlags::new());
+        let sink = Sink::new(db.clone(), notify_tx, runtime.clone());
+
+        // Simulate a shutdown that began 5 s ago (WM_ENDSESSION effect).
+        let now = win32::now_ms();
+        runtime.set_system_shutdown();
+        runtime.set_shutdown_onset_ms_for_test(now - 5_000);
+
+        let state = CurrentState {
+            app: "Word".into(),
+            title: "t".into(),
+            exe: "winword.exe".into(),
+            start_ms: now - 10_000,
+            data: json!({ "app": "Word", "title": "t", "exe": "winword.exe" }).to_string(),
+        };
+        send_open(&sink, &state); // the open row (duration 0)
+        let mut current = Some(state);
+
+        // The graceful-exit close must end AT the onset, not at exit time.
+        close_open_on_exit(&sink, &runtime, &mut current);
+        assert!(current.is_none());
+        db.sync().await.unwrap();
+
+        let last = db.last_event(BUCKET_ID).unwrap().expect("segment closed on shutdown");
+        // start → ONSET ≈ 5 s; the 5 s between onset and exit are NOT counted.
+        assert!(
+            (4_000..=6_000).contains(&last.duration_ms),
+            "segment should close at shutdown onset (~5 s), got {} ms",
+            last.duration_ms
+        );
+        // The close row is queued for the relay (flushed), not just cached.
+        assert!(db.queue_count() >= 1, "close row must be queued (flushed)");
+
+        drop(sink);
+        drop(db);
+        let _ = handle.join();
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(format!("{}-wal", path.display()));
+        let _ = std::fs::remove_file(format!("{}-shm", path.display()));
+    }
+
+    #[tokio::test]
+    async fn plain_exit_closes_open_window_segment_at_now() {
+        // §21 guard: with NO system-shutdown flag (a plain Ctrl+C / tray-quit
+        // graceful exit), the open segment still closes — at `now`, not 0. This
+        // confirms shutdown_close_end_ms only special-cases the shutdown path.
+        let path = std::env::temp_dir().join(format!(
+            "activity-timer-agent-window-plainexit-{}-{}.db",
+            std::process::id(),
+            COUNTER.fetch_add(1, AtomicOrdering::Relaxed)
+        ));
+        let _ = std::fs::remove_file(&path);
+        let (db, handle) = Db::open(&path).expect("open test db");
+        let (notify_tx, notify_rx) = tokio::sync::mpsc::channel(1);
+        drop(notify_rx);
+        let runtime = Arc::new(RuntimeFlags::new());
+        let sink = Sink::new(db.clone(), notify_tx, runtime.clone());
+        assert!(!runtime.system_shutdown(), "precondition: not a system shutdown");
+
+        let now = win32::now_ms();
+        let state = CurrentState {
+            app: "Word".into(),
+            title: "t".into(),
+            exe: "winword.exe".into(),
+            start_ms: now - 3_000,
+            data: json!({ "app": "Word", "title": "t", "exe": "winword.exe" }).to_string(),
+        };
+        send_open(&sink, &state);
+        let mut current = Some(state);
+
+        close_open_on_exit(&sink, &runtime, &mut current);
+        db.sync().await.unwrap();
+
+        let last = db.last_event(BUCKET_ID).unwrap().expect("segment closed on plain exit");
+        // Closed at `now` → duration ≈ 3 s (the segment's real age).
+        assert!(
+            (2_000..=6_000).contains(&last.duration_ms),
+            "plain exit should close at now (~3 s), got {} ms",
             last.duration_ms
         );
 

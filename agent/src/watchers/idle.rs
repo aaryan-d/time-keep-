@@ -31,7 +31,7 @@ use serde_json::json;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
-use crate::config::{Config, RuntimeFlags, suspended_close_end_ms};
+use crate::config::{Config, RuntimeFlags, shutdown_close_end_ms, suspended_close_end_ms};
 use crate::db::RawEvent;
 use crate::metrics;
 use crate::relay::Sink;
@@ -335,9 +335,12 @@ async fn run(
 
     // Graceful exit: close the open segment with its exact duration — but NOT one
     // already closed at pause/suspend onset (A2): re-closing would merge a longer
-    // duration and credit the whole gap to the last segment.
+    // duration and credit the whole gap to the last segment. On a system shutdown
+    // (§21) the segment ends AT the recorded shutdown onset (exact duration, never
+    // spanning the off period); a plain Ctrl+C / tray-quit exit ends it now.
     if open {
-        close_segment(&sink, status, status_start, win32::now_ms());
+        let end = shutdown_close_end_ms(runtime.system_shutdown(), runtime.shutdown_onset_ms(), win32::now_ms());
+        close_segment(&sink, status, status_start, end);
     }
 }
 
@@ -696,6 +699,91 @@ mod tests {
         let rows = db.all_events_in_range(0, i64::MAX).unwrap();
         assert_eq!(rows.len(), 1, "exit-while-paused must not emit another close");
         assert_eq!(rows[0].duration_ms, closed_dur);
+
+        drop(sink);
+        drop(db);
+        let _ = handle.join();
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(format!("{}-wal", path.display()));
+        let _ = std::fs::remove_file(format!("{}-shm", path.display()));
+    }
+
+    // -----------------------------------------------------------------------
+    // §21 shutdown: a simulated WM_ENDSESSION makes the idle watcher close its
+    // open segment AT the recorded shutdown onset (exact duration) + flush.
+    // -----------------------------------------------------------------------
+
+    #[tokio::test]
+    async fn shutdown_closes_open_idle_segment_at_onset_and_flushes() {
+        // §21 end-to-end: WM_ENDSESSION sets the system-shutdown flag + onset and
+        // wakes main, which stops the watcher. The idle watcher's open segment must
+        // close AT the recorded onset (exact duration, never spanning the off
+        // period) and the row must land in the forward queue (flushed). A stale
+        // duration-0 open row must NOT survive the shutdown.
+        use crate::db::Db;
+        use std::sync::atomic::{AtomicU32, Ordering as AtomicOrdering};
+        static COUNTER: AtomicU32 = AtomicU32::new(0);
+
+        let path = std::env::temp_dir().join(format!(
+            "activity-timer-agent-idle-shutdown-{}-{}.db",
+            std::process::id(),
+            COUNTER.fetch_add(1, AtomicOrdering::Relaxed)
+        ));
+        let _ = std::fs::remove_file(&path);
+        let (db, handle) = Db::open(&path).expect("open test db");
+        let (notify_tx, notify_rx) = mpsc::channel(1);
+        drop(notify_rx); // relay not running; Sink pings are no-ops
+        let runtime = Arc::new(RuntimeFlags::new());
+        let sink = Sink::new(db.clone(), notify_tx, runtime.clone());
+
+        // High idle threshold + slow cadences: the watcher must NOT tick during the
+        // test window (an idle/not-idle transition would move the open segment).
+        let mut cfg = crate::config::unit_test_config();
+        cfg.idle_threshold_secs = std::sync::atomic::AtomicU64::new(600);
+        cfg.idle_poll_active_secs = 1;
+        cfg.idle_poll_idle_secs = 5;
+        let config = Arc::new(cfg);
+
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let (stop_tx, stop_rx) = mpsc::channel(1);
+        let task = tokio::spawn(run(sink.clone(), runtime.clone(), config, shutdown.clone(), stop_rx));
+
+        // Wait for the open segment (duration 0) and capture its start timestamp.
+        let mut waited_ms = 0u32;
+        let open_ts = loop {
+            db.sync().await.unwrap();
+            if let Some(e) = db.last_event(BUCKET_ID).unwrap() {
+                if e.duration_ms == 0 {
+                    break e.timestamp_ms;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            waited_ms += 50;
+            assert!(waited_ms < 5_000, "open segment never emitted");
+        };
+
+        // Let a little time pass so the onset we record is strictly in the past,
+        // then simulate WM_ENDSESSION: mark shutdown + backdate the onset to just
+        // after the segment opened, and stop the watcher (as main's graceful
+        // shutdown does).
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        runtime.set_system_shutdown();
+        runtime.set_shutdown_onset_ms_for_test(open_ts + 100);
+        shutdown.store(true, Ordering::Relaxed);
+        let _ = stop_tx.send(()).await;
+        let _ = tokio::time::timeout(Duration::from_secs(5), task).await.expect("watcher exited promptly");
+
+        // The open segment closed AT the onset (~100 ms), NOT at exit time (~300 ms).
+        db.sync().await.unwrap();
+        let last = db.last_event(BUCKET_ID).unwrap().expect("segment closed on shutdown");
+        assert!(last.duration_ms > 0, "open segment must be closed, not left duration-0");
+        assert!(
+            (60..=160).contains(&last.duration_ms),
+            "segment should close at shutdown onset (~100 ms), got {} ms",
+            last.duration_ms
+        );
+        // The close row is queued for the relay (flushed), not just cached.
+        assert!(db.queue_count() >= 1, "close row must be queued (flushed)");
 
         drop(sink);
         drop(db);

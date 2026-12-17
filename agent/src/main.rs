@@ -199,7 +199,15 @@ async fn main() {
     // adaptive-cadence idle detection. Both silent while paused or session-suspended;
     // both exit promptly on shutdown so main can close the DB.
     let shutdown_flag = Arc::new(AtomicBool::new(false));
-    let (window_handle, window_hook) = watchers::window::spawn(sink.clone(), runtime.clone(), cfg.clone(), shutdown_flag.clone());
+    // §21: system-shutdown signal. The WinEvent hook thread sends on it when the OS
+    // delivers WM_ENDSESSION (shutdown / logoff / power-off), waking this select so
+    // the graceful-shutdown path below closes the open segments (exact durations)
+    // and flushes the queue BEFORE the process is terminated. A keepalive sender is
+    // held for the agent's lifetime so the receiver never spuriously closes — a dead
+    // hook thread must NOT trigger a shutdown (that path falls back to polling, A10).
+    let (sys_shutdown_tx, mut sys_shutdown_rx) = mpsc::channel(1);
+    let _sys_shutdown_keepalive = sys_shutdown_tx.clone();
+    let (window_handle, window_hook) = watchers::window::spawn(sink.clone(), runtime.clone(), cfg.clone(), shutdown_flag.clone(), sys_shutdown_tx);
     let (idle_stop_tx, idle_stop_rx) = mpsc::channel(1);
     let idle_handle = watchers::idle::spawn(sink.clone(), runtime.clone(), cfg.clone(), shutdown_flag.clone(), idle_stop_rx);
 
@@ -290,10 +298,14 @@ async fn main() {
 
     if let Err(e) = axum::serve(listener, app)
         .with_graceful_shutdown(async move {
-            // Ctrl+C (terminal launch) OR the tray's Quit item (hidden launch).
+            // Ctrl+C (terminal launch), the tray's Quit item (hidden launch), OR a
+            // system shutdown/logoff/power-off (§21: the hook thread signals
+            // WM_ENDSESSION on this channel). Any of them runs the graceful-shutdown
+            // path below — closing open segments + flushing before the DB closes.
             tokio::select! {
                 _ = tokio::signal::ctrl_c() => {}
                 _ = quit_rx.recv() => {}
+                _ = sys_shutdown_rx.recv() => {}
             }
         })
         .await

@@ -25,6 +25,17 @@
 //! an unexpected thread death stays safe. The message drain re-checks the
 //! shutdown event before EVERY queued message (A9, PeekMessage loop), so an
 //! alt-tab storm can't delay exit.
+//!
+//! §21 system shutdown: the hidden window also receives WM_QUERYENDSESSION /
+//! WM_ENDSESSION (system shutdown / logoff / power-off). WM_QUERYENDSESSION is
+//! answered TRUE (never veto) without tearing down — a later app could still
+//! cancel the whole shutdown. WM_ENDSESSION is the definitive "you are about to
+//! be terminated" signal: `signal_system_shutdown()` marks the runtime (recording
+//! the shutdown onset) and pings `SHUTDOWN_TX`, waking main's graceful-shutdown
+//! path so the window + idle watchers close their open segments with EXACT
+//! durations and flush the queue before the process dies. This stops a stale
+//! duration-0 open row from surviving the shutdown (the startup reconciliation
+//! in `idle.rs` can only estimate that row's end afterwards).
 
 use std::cell::RefCell;
 use std::sync::Arc;
@@ -39,8 +50,9 @@ use windows_sys::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWI
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetForegroundWindow,
     MsgWaitForMultipleObjectsEx, PeekMessageW, RegisterClassW, TranslateMessage, EVENT_OBJECT_NAMECHANGE,
-    EVENT_SYSTEM_FOREGROUND, MSG, MWMO_ALERTABLE, OBJID_WINDOW, PM_REMOVE, QS_ALLINPUT, WNDCLASSW, WM_QUIT,
-    WS_POPUP, WM_POWERBROADCAST, WM_WTSSESSION_CHANGE, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS,
+    EVENT_SYSTEM_FOREGROUND, MSG, MWMO_ALERTABLE, OBJID_WINDOW, PM_REMOVE, QS_ALLINPUT, WNDCLASSW, WM_ENDSESSION,
+    WM_QUIT, WM_QUERYENDSESSION, WS_POPUP, WM_POWERBROADCAST, WM_WTSSESSION_CHANGE, WINEVENT_OUTOFCONTEXT,
+    WINEVENT_SKIPOWNPROCESS,
 };
 
 use crate::config::RuntimeFlags;
@@ -109,11 +121,23 @@ impl Drop for HookController {
 thread_local! {
     static TOKEN_TX: RefCell<Option<mpsc::Sender<HookSignal>>> = RefCell::new(None);
     static RUNTIME: RefCell<Option<Arc<RuntimeFlags>>> = RefCell::new(None);
+    /// §21: the system-shutdown signal channel (main selects on the receiver).
+    /// The window proc sends on it when the OS delivers WM_ENDSESSION, waking
+    /// main's graceful-shutdown path so the watchers close their open segments
+    /// and flush before the process is terminated.
+    static SHUTDOWN_TX: RefCell<Option<mpsc::Sender<()>>> = RefCell::new(None);
 }
 
 /// Start the hook thread. Returns a shutdown controller + the signal channel.
 /// The first message on the channel is `Installed` or `Failed(reason)`.
-pub fn start(runtime: Arc<RuntimeFlags>) -> (HookController, mpsc::Receiver<HookSignal>) {
+///
+/// `sys_shutdown_tx` is the §21 system-shutdown signal channel: the hidden
+/// window's proc sends on it when the OS delivers WM_ENDSESSION (shutdown /
+/// logoff / power-off), waking main's graceful-shutdown path so the window +
+/// idle watchers close their open segments (exact durations) and flush the queue
+/// before the process is terminated. A clone is moved into the hook thread; the
+/// caller keeps its own sender alive so the receiver never spuriously closes.
+pub fn start(runtime: Arc<RuntimeFlags>, sys_shutdown_tx: mpsc::Sender<()>) -> (HookController, mpsc::Receiver<HookSignal>) {
     let (tx, rx) = mpsc::channel::<HookSignal>(CHANNEL_CAPACITY);
 
     let shutdown_evt = unsafe { CreateEventW(std::ptr::null(), 0, 0, std::ptr::null()) };
@@ -133,9 +157,10 @@ pub fn start(runtime: Arc<RuntimeFlags>) -> (HookController, mpsc::Receiver<Hook
     // A15: the thread borrows it; the CONTROLLER owns it and closes it on drop.
     let evt_for_thread = shutdown_evt as isize;
     let tx_for_thread = tx.clone();
+    let shutdown_tx_for_thread = sys_shutdown_tx.clone();
     let spawned = std::thread::Builder::new()
         .name("agent-winevent".into())
-        .spawn(move || hook_thread(tx_for_thread, evt_for_thread, runtime));
+        .spawn(move || hook_thread(tx_for_thread, evt_for_thread, runtime, shutdown_tx_for_thread));
 
     if spawned.is_err() {
         let _ = tx.try_send(HookSignal::Failed("failed to spawn hook thread".to_string()));
@@ -148,12 +173,13 @@ pub fn start(runtime: Arc<RuntimeFlags>) -> (HookController, mpsc::Receiver<Hook
     (controller, rx)
 }
 
-fn hook_thread(tx: mpsc::Sender<HookSignal>, shutdown_evt_isize: isize, runtime: Arc<RuntimeFlags>) {
+fn hook_thread(tx: mpsc::Sender<HookSignal>, shutdown_evt_isize: isize, runtime: Arc<RuntimeFlags>, sys_shutdown_tx: mpsc::Sender<()>) {
     // A15: the event handle is BORROWED here — HookController owns it and closes
     // it on drop. This thread never calls CloseHandle on it.
     let shutdown_evt = shutdown_evt_isize as HANDLE;
     TOKEN_TX.with(|t| *t.borrow_mut() = Some(tx.clone()));
     RUNTIME.with(|r| *r.borrow_mut() = Some(runtime));
+    SHUTDOWN_TX.with(|t| *t.borrow_mut() = Some(sys_shutdown_tx));
 
     // 1. Hidden top-level window: WM_POWERBROADCAST is broadcast to top-level
     //    windows, and WTS session notifications are sent to the registered hwnd.
@@ -303,8 +329,8 @@ fn send_token(hwnd: isize) {
     });
 }
 
-/// Window proc for the hidden window: power + session messages handled here,
-/// everything else goes to DefWindowProcW.
+/// Window proc for the hidden window: power + session + shutdown messages handled
+/// here, everything else goes to DefWindowProcW.
 unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     match msg {
         WM_POWERBROADCAST => {
@@ -315,8 +341,41 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             handle_session(lparam as u32);
             1
         }
+        // §21: system shutdown / logoff / power-off. WM_QUERYENDSESSION is the
+        // "are you ready to end?" query — we ALLOW the shutdown (return TRUE) but
+        // do NOT tear down yet: a different app could still veto the whole
+        // shutdown, and closing segments on a vetoed query would truncate the
+        // current session. WM_ENDSESSION is the definitive "the session is ending
+        // and you are about to be terminated" signal — that is where we close the
+        // open segments (exact durations) and flush, before the OS kills us.
+        WM_QUERYENDSESSION => 1, // TRUE — never veto the shutdown
+        WM_ENDSESSION => {
+            signal_system_shutdown();
+            1
+        }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
     }
+}
+
+/// §21: handle a definitive system-shutdown signal (WM_ENDSESSION). Marks the
+/// runtime as shutting down (recording the shutdown onset) and wakes main's
+/// graceful-shutdown path via `SHUTDOWN_TX`, so the window + idle watchers close
+/// their open segments with exact durations and the forward queue is flushed —
+/// all before the OS terminates the process. This is what prevents a stale
+/// duration-0 open row from surviving the shutdown (the startup reconciliation
+/// can only ESTIMATE that row's end afterwards). Safe to call repeatedly.
+fn signal_system_shutdown() {
+    RUNTIME.with(|r| {
+        if let Some(rt) = r.borrow().as_ref() {
+            rt.set_system_shutdown();
+        }
+    });
+    SHUTDOWN_TX.with(|t| {
+        if let Some(tx) = t.borrow().as_ref() {
+            // Capacity-1 channel; one signal is enough (drop-on-full is fine).
+            let _ = tx.try_send(());
+        }
+    });
 }
 
 fn handle_power(wparam: u32) {
@@ -400,4 +459,93 @@ unsafe fn create_hidden_window() -> HWND {
         std::ptr::null_mut(),
         std::ptr::null(),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Install fresh thread-local state for a `signal_system_shutdown` test and
+    /// return the runtime + a receiver for the shutdown signal. Each cargo-test
+    /// runs on its own thread, so the thread-locals start empty; we still overwrite
+    /// them explicitly to be safe against thread reuse.
+    fn install_shutdown_thread_locals() -> (Arc<RuntimeFlags>, mpsc::Receiver<()>) {
+        let runtime = Arc::new(RuntimeFlags::new());
+        let (tx, rx) = mpsc::channel(1);
+        RUNTIME.with(|r| *r.borrow_mut() = Some(runtime.clone()));
+        SHUTDOWN_TX.with(|t| *t.borrow_mut() = Some(tx));
+        (runtime, rx)
+    }
+
+    #[test]
+    fn signal_system_shutdown_marks_runtime_and_signals_main() {
+        // §21: a simulated WM_ENDSESSION must (a) mark the runtime as shutting
+        // down with a recorded onset and (b) ping main's graceful-shutdown path.
+        let (runtime, mut rx) = install_shutdown_thread_locals();
+        assert!(!runtime.system_shutdown());
+
+        let before = crate::win32::now_ms();
+        signal_system_shutdown();
+
+        assert!(runtime.system_shutdown(), "WM_ENDSESSION must set the shutdown flag");
+        let onset = runtime.shutdown_onset_ms();
+        assert!(onset >= before && onset <= crate::win32::now_ms(), "shutdown onset recorded");
+        assert!(rx.try_recv().is_ok(), "main's graceful-shutdown path must be woken");
+    }
+
+    #[test]
+    fn signal_system_shutdown_is_idempotent() {
+        // A repeated WM_ENDSESSION must not move the recorded onset (the first
+        // false→true flip wins) — the open segments still close at the FIRST
+        // shutdown instant.
+        let (runtime, mut rx) = install_shutdown_thread_locals();
+        signal_system_shutdown();
+        assert!(runtime.system_shutdown());
+        let first_onset = runtime.shutdown_onset_ms();
+        assert!(first_onset > 0, "first signal records an onset");
+
+        // Move the onset to a sentinel, then signal again: a repeat must NOT
+        // overwrite the recorded onset.
+        runtime.set_shutdown_onset_ms_for_test(12_345);
+        signal_system_shutdown();
+        assert_eq!(runtime.shutdown_onset_ms(), 12_345, "repeat must not move the onset");
+        assert!(rx.try_recv().is_ok(), "each signal still pings main");
+    }
+
+    #[test]
+    fn shutdown_message_ids_match_win32_abi() {
+        // Guard the ABI constants the handler keys on (winuser.h): WM_QUERYENDSESSION
+        // = 0x11 (17), WM_ENDSESSION = 0x16 (22). A drift here would silently break
+        // the shutdown handler.
+        assert_eq!(WM_QUERYENDSESSION, 17);
+        assert_eq!(WM_ENDSESSION, 22);
+    }
+
+    #[test]
+    fn wnd_proc_wm_queryendsession_allows_shutdown_without_tearing_down() {
+        // §21: WM_QUERYENDSESSION is the "are you ready?" query. The handler must
+        // return TRUE (1) so the shutdown is NEVER vetoed, but must NOT tear down
+        // (no shutdown flag) — a later app could still cancel the whole shutdown,
+        // and closing segments on a vetoed query would truncate the session.
+        // (hwnd is unused on this branch, so null is safe here.)
+        let (runtime, mut rx) = install_shutdown_thread_locals();
+        let result = unsafe { wnd_proc(std::ptr::null_mut(), WM_QUERYENDSESSION, 0, 0) };
+        assert_eq!(result, 1, "WM_QUERYENDSESSION must return TRUE (allow shutdown)");
+        assert!(!runtime.system_shutdown(), "WM_QUERYENDSESSION must not tear down");
+        assert!(rx.try_recv().is_err(), "WM_QUERYENDSESSION must not signal main");
+    }
+
+    #[test]
+    fn wnd_proc_wm_endsession_signals_shutdown() {
+        // §21: WM_ENDSESSION is the definitive termination signal. The handler must
+        // mark the runtime (record onset) AND wake main's graceful-shutdown path so
+        // the watchers close their open segments + flush before the process dies.
+        // (hwnd is unused on this branch, so null is safe here.)
+        let (runtime, mut rx) = install_shutdown_thread_locals();
+        let result = unsafe { wnd_proc(std::ptr::null_mut(), WM_ENDSESSION, 0, 0) };
+        assert_eq!(result, 1, "WM_ENDSESSION processed");
+        assert!(runtime.system_shutdown(), "WM_ENDSESSION must set the shutdown flag");
+        assert!(runtime.shutdown_onset_ms() > 0, "WM_ENDSESSION must record the onset");
+        assert!(rx.try_recv().is_ok(), "WM_ENDSESSION must wake main's graceful shutdown");
+    }
 }

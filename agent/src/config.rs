@@ -362,6 +362,16 @@ pub struct RuntimeFlags {
     /// open segments AT this instant so sleep/lock time is never credited to
     /// the last app. Cleared on resume.
     suspend_onset_ms: AtomicI64,
+    /// §21: the system is shutting down / logging off / powering off (set by the
+    /// WinEvent message-loop thread on WM_ENDSESSION). Watchers close their open
+    /// segments AT the recorded shutdown onset (exact duration) and the queue is
+    /// flushed, so a stale duration-0 open row never survives the shutdown (the
+    /// startup reconciliation can only ESTIMATE that row's end afterwards).
+    system_shutdown: AtomicBool,
+    /// §21: epoch-ms timestamp of the shutdown onset (0 = none). Recorded when
+    /// `system_shutdown` flips false→true; the open segments close AT this
+    /// instant, not at watcher-exit time.
+    shutdown_onset_ms: AtomicI64,
     /// Sticky LOCAL pause toggled from the system tray (§17): survives the
     /// server pause poller until the user resumes here. A server-side pause
     /// still wins over a local resume (the poller re-asserts it).
@@ -446,6 +456,34 @@ impl RuntimeFlags {
         self.suspend_onset_ms.store(ms, Ordering::Relaxed);
     }
 
+    /// §21: mark the system as shutting down (WM_ENDSESSION). Idempotent — the
+    /// onset is recorded on the FIRST false→true flip only, so a repeated
+    /// WM_ENDSESSION can't move it. Only the hook thread calls this, so there is
+    /// no cross-thread onset race. Watchers close their open segments AT this
+    /// onset and the relay flushes, before the OS terminates the process.
+    pub fn set_system_shutdown(&self) {
+        if !self.system_shutdown.swap(true, Ordering::Relaxed) {
+            self.shutdown_onset_ms.store(crate::win32::now_ms(), Ordering::Relaxed);
+        }
+    }
+
+    /// §21: true once the system has signalled shutdown/logoff/power-off.
+    pub fn system_shutdown(&self) -> bool {
+        self.system_shutdown.load(Ordering::Relaxed)
+    }
+
+    /// §21: epoch-ms of the shutdown onset (0 = none recorded).
+    pub fn shutdown_onset_ms(&self) -> i64 {
+        self.shutdown_onset_ms.load(Ordering::Relaxed)
+    }
+
+    /// Test hook (§21): backdate the recorded shutdown onset to simulate a
+    /// shutdown that began before `now`. Production code never calls this.
+    #[cfg(test)]
+    pub fn set_shutdown_onset_ms_for_test(&self, ms: i64) {
+        self.shutdown_onset_ms.store(ms, Ordering::Relaxed);
+    }
+
     /// A13: note one failed local-cache write (DB writer send/commit failure).
     pub fn note_db_write_failure(&self) {
         self.db_write_failures.fetch_add(1, Ordering::Relaxed);
@@ -478,6 +516,19 @@ impl RuntimeFlags {
 /// pause. Pure — unit-tested.
 pub fn suspended_close_end_ms(suspended: bool, onset_ms: i64, now_ms: i64) -> i64 {
     if suspended && onset_ms > 0 {
+        onset_ms
+    } else {
+        now_ms
+    }
+}
+
+/// §21: end timestamp for closing an open segment at SYSTEM SHUTDOWN: the
+/// recorded shutdown onset (the instant the OS signalled shutdown), so the
+/// segment's duration is exact and never spans the off period. Falls back to
+/// `now_ms` when no onset was recorded or the system is not shutting down (a
+/// plain Ctrl+C / tray-quit graceful exit). Pure — unit-tested.
+pub fn shutdown_close_end_ms(system_shutdown: bool, onset_ms: i64, now_ms: i64) -> i64 {
+    if system_shutdown && onset_ms > 0 {
         onset_ms
     } else {
         now_ms
@@ -619,6 +670,31 @@ mod tests {
         assert_eq!(suspended_close_end_ms(true, 5_000, 9_000), 5_000);
         assert_eq!(suspended_close_end_ms(true, 0, 9_000), 9_000); // no onset → now
         assert_eq!(suspended_close_end_ms(false, 5_000, 9_000), 9_000); // plain pause → now
+    }
+
+    #[test]
+    fn system_shutdown_onset_is_recorded_once() {
+        // §21: the first set_system_shutdown records the onset; a repeat keeps it.
+        let rt = RuntimeFlags::new();
+        assert!(!rt.system_shutdown());
+        assert_eq!(rt.shutdown_onset_ms(), 0);
+        let before = crate::win32::now_ms();
+        rt.set_system_shutdown();
+        let onset = rt.shutdown_onset_ms();
+        assert!(rt.system_shutdown());
+        assert!(onset >= before && onset <= crate::win32::now_ms());
+        // A repeat must NOT move the onset (idempotent).
+        rt.set_system_shutdown();
+        assert_eq!(rt.shutdown_onset_ms(), onset);
+    }
+
+    #[test]
+    fn shutdown_close_end_uses_onset_when_present() {
+        // §21: at shutdown with a recorded onset, segments close AT the onset
+        // (exact duration, never spanning the off period); otherwise now.
+        assert_eq!(shutdown_close_end_ms(true, 5_000, 9_000), 5_000);
+        assert_eq!(shutdown_close_end_ms(true, 0, 9_000), 9_000); // no onset → now
+        assert_eq!(shutdown_close_end_ms(false, 5_000, 9_000), 9_000); // plain exit → now
     }
 
     #[test]
