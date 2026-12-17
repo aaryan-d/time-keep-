@@ -8,17 +8,24 @@
 //!                     successfully POSTs it to the main server (offline-safe).
 //! - `meta`           — key/value state (persisted auto-generated device_id).
 //!
-//! Heartbeat merge (pinned v1 semantics, plan §13): on ingest, if the bucket's
-//! last event has the same `timestamp_ms` AND the same `data` payload — compared
-//! as CANONICAL JSON (parsed + re-serialized with sorted keys, so re-emissions
-//! whose keys arrive in a DIFFERENT order still match) → extend it
-//! (`duration_ms = max(existing, incoming)`) and count as merged; otherwise
-//! insert a new row. A LATE-DETAIL arrival (same ts, data = the old data plus
-//! `detail`/`detail_kind`/`browser` keys — audit finding 5) also MERGES: the
-//! richer data wins and duration extends to max, instead of inserting a
-//! duplicate overlapping row. Cache writes and queue appends happen in ONE
-//! transaction per flush, so nothing is ever cached-but-not-queued (or vice
-//! versa).
+//! Heartbeat merge (pinned v1 semantics, plan §13): on ingest, the cache rows
+//! at the EXACT `timestamp_ms` of the incoming event (same bucket) are
+//! candidates — the first whose `data` is CANONICALLY equal (parsed +
+//! re-serialized with sorted keys, so re-emissions whose keys arrive in a
+//! DIFFERENT order still match) is extended (`duration_ms = max(existing,
+//! incoming)`) and counts as merged; the first whose data is stored-data-plus-
+//! enrichment-keys (a LATE-DETAIL arrival — audit finding 5) also MERGES: the
+//! richer data wins and duration extends to max. Nothing matching → insert a
+//! new row. Cache writes and queue appends happen in ONE transaction per
+//! flush, so nothing is ever cached-but-not-queued (or vice versa).
+//!
+//! CONCURRENT TABS (multi-tab web events): the extension emits web events for
+//! MULTIPLE concurrently-active tabs (focused + audible/playing), each with its
+//! own open/close segment and url/title/detail. Exact-ts candidates (NOT "the
+//! stream's last row" — the server's §20.1 S4 rule, mirrored here) keep the
+//! per-tab rows distinct: a heartbeat merges into ITS OWN tab's row even when
+//! another tab's row shares the timestamp, and rows of different tabs never
+//! collapse — only same (bucket, ts, data) or same-tab late-detail pairs merge.
 
 use std::fs;
 use std::path::Path;
@@ -101,7 +108,10 @@ enum WriteOp {
 /// Prepared statements owned by the writer thread (prepared once, reused).
 struct WriteStmts<'c> {
     event_insert: rusqlite::Statement<'c>,
-    last_event: rusqlite::Statement<'c>,
+    /// All cache rows at the EXACT timestamp of an incoming event (per bucket,
+    /// insertion order) — heartbeat merge targets the event's OWN row, so
+    /// concurrent per-tab web rows sharing a timestamp never collapse.
+    event_at_ts: rusqlite::Statement<'c>,
     event_extend: rusqlite::Statement<'c>,
     /// Late-detail merge: richer data wins + duration extends to max (audit finding 5).
     event_merge_detail: rusqlite::Statement<'c>,
@@ -593,9 +603,11 @@ fn prepare_writer_stmts<'c>(conn: &'c Connection) -> rusqlite::Result<WriteStmts
         event_insert: conn.prepare(
             "INSERT INTO events(bucket_id, timestamp_ms, duration_ms, data) VALUES(?1, ?2, ?3, ?4)",
         )?,
-        last_event: conn.prepare(
-            "SELECT id, timestamp_ms, duration_ms, data FROM events \
-             WHERE bucket_id = ?1 ORDER BY timestamp_ms DESC, id DESC LIMIT 1",
+        // Exact-starttime candidate lookup (server §20.1 S4 mirror): every
+        // cached row at this bucket's exact timestamp — concurrent per-tab
+        // web rows each get their own merge target instead of the "last row".
+        event_at_ts: conn.prepare(
+            "SELECT id, data FROM events WHERE bucket_id = ?1 AND timestamp_ms = ?2 ORDER BY id",
         )?,
         event_extend: conn.prepare("UPDATE events SET duration_ms = MAX(duration_ms, ?2) WHERE id = ?1")?,
         event_merge_detail: conn.prepare(
@@ -680,12 +692,17 @@ fn run_op<'c>(
 }
 
 /// Heartbeat-merge ingest into the cache + raw append to the forward queue:
-/// same bucket last event with identical timestamp_ms and identical data payload
-/// — compared as CANONICAL JSON (key-order-insensitive) → extend duration (max),
-/// count as merged; a late-detail arrival (same ts, data = old data PLUS
-/// detail/detail_kind/browser keys) → merge too (richer data wins, duration
-/// extends to max); otherwise insert. Every event also gets a queue row (the
-/// server re-merges on its side). Returns (inserted, merged).
+/// every cached row at the event's EXACT timestamp is a candidate (server
+/// §20.1 S4 mirror — concurrent per-tab web rows each own their row). The
+/// first candidate whose data is CANONICALLY equal (sorted-key JSON, so a
+/// re-emit with reordered keys still matches) extends duration (max) and
+/// counts as merged; the first whose data is stored-data-plus-enrichment-keys
+/// (late detail/browser arrival, audit finding 5) merges too (richer data
+/// wins, duration extends to max). Nothing matching → insert. Rows of
+/// DIFFERENT tabs (different url/title/detail) never collapse — only same
+/// (bucket, ts, data) or same-tab late-detail pairs merge. Every event also
+/// gets a queue row (the server re-merges on its side). Returns
+/// (inserted, merged).
 fn record_events<'c>(
     stmts: &mut WriteStmts<'c>,
     bucket_id: &str,
@@ -695,39 +712,44 @@ fn record_events<'c>(
     let mut merged = 0usize;
 
     for ev in events {
-        let last: Option<(i64, i64, String)> = stmts
-            .last_event
-            .query_row(params![bucket_id], |r| {
-                // Columns: id, timestamp_ms, duration_ms, data
-                Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, String>(3)?))
-            })
-            .optional()?;
+        // Candidate rows at the EXACT timestamp of this event (same bucket).
+        let candidates: Vec<(i64, String)> = stmts
+            .event_at_ts
+            .query_map(params![bucket_id, ev.timestamp_ms], |r| {
+                // Columns: id, data
+                Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
 
         let mut merged_this = false;
-        if let Some((last_id, last_ts, last_data)) = &last {
-            if *last_ts == ev.timestamp_ms {
-                if canonical_data(&last_data) == canonical_data(&ev.data) {
-                    // Heartbeat repeat — canonical (sorted-key) equality, so a
-                    // re-emit whose JSON keys arrive in a DIFFERENT order still
-                    // merges instead of inserting a duplicate row.
-                    stmts.event_extend.execute(params![last_id, ev.duration_ms])?;
-                    merged += 1;
-                    merged_this = true;
-                } else if is_late_detail_extension(last_data, &ev.data) {
-                    // Late-detail arrival (audit finding 5): same ts, incoming
-                    // data = the old data PLUS detail/detail_kind/browser keys →
-                    // MERGE into the existing row (richer data wins, duration
-                    // extends to max) instead of inserting a duplicate
-                    // overlapping row. Works regardless of key order (map
-                    // comparison) and regardless of enrichment keys already on
-                    // the stored row (e.g. `browser`).
-                    stmts.event_merge_detail.execute(params![last_id, ev.duration_ms, &ev.data])?;
-                    merged += 1;
-                    merged_this = true;
-                }
+        for (row_id, last_data) in &candidates {
+            if canonical_data(last_data) == canonical_data(&ev.data) {
+                // Heartbeat repeat — canonical (sorted-key) equality, so a
+                // re-emit whose JSON keys arrive in a DIFFERENT order still
+                // merges instead of inserting a duplicate row. This is the
+                // event's OWN tab row: a concurrent tab's row at the same ts
+                // never steals the merge (it has different data).
+                stmts.event_extend.execute(params![row_id, ev.duration_ms])?;
+                merged += 1;
+                merged_this = true;
+                break;
+            }
+            if is_late_detail_extension(last_data, &ev.data) {
+                // Late-detail arrival (audit finding 5): same ts, incoming
+                // data = the candidate's data PLUS detail/detail_kind/browser
+                // keys → MERGE into that row (richer data wins, duration
+                // extends to max). Map-based comparison is key-order
+                // insensitive and works when the stored row already carries
+                // enrichment keys (e.g. `browser`).
+                stmts.event_merge_detail.execute(params![row_id, ev.duration_ms, &ev.data])?;
+                merged += 1;
+                merged_this = true;
+                break;
             }
         }
         if !merged_this {
+            // No candidate matched — a genuinely different event (another tab's
+            // row, changed values, other extra keys) → its own new row.
             stmts.event_insert.execute(params![bucket_id, ev.timestamp_ms, ev.duration_ms, ev.data])?;
             inserted += 1;
         }
@@ -1039,6 +1061,99 @@ mod tests {
         assert_eq!(cached[0].duration_ms, 900);
         assert_eq!(cached[0].data.get("detail").and_then(Value::as_str), Some("LTT"));
         assert_eq!(cached[0].data.get("detail_kind").and_then(Value::as_str), Some("channel"));
+
+        drop(db);
+        let _ = handle.join();
+        remove_db_files(&path);
+    }
+
+    /// CONCURRENT MULTI-TAB web events: the extension emits web events for
+    /// multiple concurrently-active tabs (focused + audible/playing), each with
+    /// its own url/title/detail. Two tabs opening at the SAME timestamp own
+    /// separate cache rows; each tab's heartbeat merges into ITS OWN row even
+    /// though another tab's row shares the timestamp (the old "last row" merge
+    /// inserted a duplicate there); a late-detail arrival merges per tab. No
+    /// cross-tab collapse anywhere.
+    #[tokio::test]
+    async fn concurrent_tab_rows_stay_separate_and_merge_per_tab() {
+        let (db, handle, path) = test_db("concurrenttabs");
+
+        const TAB_A: &str = r#"{"browser":"Librewolf","domain":"twitter.com","site":"X","title":"Home","url":"https://twitter.com/home"}"#;
+        const TAB_B: &str = r#"{"browser":"Librewolf","domain":"youtube.com","site":"YouTube","title":"vid","url":"https://www.youtube.com/watch?v=x"}"#;
+        const TAB_B_RICH: &str = r#"{"browser":"Librewolf","detail":"LTT","detail_kind":"channel","domain":"youtube.com","site":"YouTube","title":"vid","url":"https://www.youtube.com/watch?v=x"}"#;
+
+        // Both tabs open at the SAME ts → two separate cache rows.
+        let (ins, mer) = db
+            .record("aw-watcher-web", vec![ev(1_000, 500, TAB_A), ev(1_000, 500, TAB_B)])
+            .await
+            .unwrap();
+        assert_eq!((ins, mer), (2, 0));
+
+        // Tab A heartbeat (same ts, same data, longer duration) → merges into
+        // TAB A's OWN row — even though TAB B's row is the bucket's last row at
+        // that ts (the old last-row merge would have inserted a duplicate).
+        let (ins, mer) = db.record("aw-watcher-web", vec![ev(1_000, 2_500, TAB_A)]).await.unwrap();
+        assert_eq!((ins, mer), (0, 1), "heartbeat merges into its own tab's row");
+
+        let cached = db.all_events_in_range(0, 10_000).unwrap();
+        assert_eq!(cached.len(), 2, "two concurrent tabs = two rows, no cross-tab collapse");
+        let a = cached
+            .iter()
+            .find(|r| r.data.get("url").and_then(Value::as_str) == Some("https://twitter.com/home"))
+            .expect("tab A row");
+        assert_eq!(a.duration_ms, 2_500, "tab A duration extended to max");
+
+        // Tab B late-detail arrival (same ts, TAB B data + detail keys) →
+        // merges into TAB B's row only (richer data wins), never into tab A's.
+        let (ins, mer) = db.record("aw-watcher-web", vec![ev(1_000, 3_000, TAB_B_RICH)]).await.unwrap();
+        assert_eq!((ins, mer), (0, 1), "late detail merges into its own tab's row");
+
+        let cached = db.all_events_in_range(0, 10_000).unwrap();
+        assert_eq!(cached.len(), 2, "still exactly two rows — per-tab, no duplicates");
+        let b = cached
+            .iter()
+            .find(|r| r.data.get("detail").and_then(Value::as_str) == Some("LTT"))
+            .expect("tab B row with detail");
+        assert_eq!(b.duration_ms, 3_000, "tab B duration extended to max");
+        assert_eq!(b.data.get("detail_kind").and_then(Value::as_str), Some("channel"));
+
+        // The forward queue carries EVERY raw row (the relay collapses
+        // same-tab repeats on ship; the server re-merges on its side).
+        assert_eq!(db.queue_count(), 4);
+
+        drop(db);
+        let _ = handle.join();
+        remove_db_files(&path);
+    }
+
+    /// Out-of-order concurrent tabs: a heartbeat for tab A arriving AFTER tab
+    /// B's row was inserted still merges into tab A's own row (exact-ts
+    /// candidates, not "stream last row" — the server's §20.1 S4 rule).
+    #[tokio::test]
+    async fn concurrent_tab_heartbeat_out_of_order_merges_own_row() {
+        let (db, handle, path) = test_db("concurrenttabs-ooo");
+
+        const TAB_A: &str = r#"{"domain":"twitter.com","site":"X","url":"https://twitter.com/home"}"#;
+        const TAB_B: &str = r#"{"domain":"github.com","site":"GitHub","url":"https://github.com/x"}"#;
+
+        // Tab A opens at ts=1_000 …
+        db.record("aw-watcher-web", vec![ev(1_000, 500, TAB_A)]).await.unwrap();
+        // … then tab B opens at ts=2_000 (later ts, queued/ingested between
+        // heartbeats so ordering can't be assumed).
+        db.record("aw-watcher-web", vec![ev(2_000, 500, TAB_B)]).await.unwrap();
+
+        // Tab A heartbeat at ts=1_000 (EARLIER than the newest row) → must
+        // merge into tab A's row, not insert a duplicate at ts=1_000.
+        let (ins, mer) = db.record("aw-watcher-web", vec![ev(1_000, 900, TAB_A)]).await.unwrap();
+        assert_eq!((ins, mer), (0, 1));
+
+        let cached = db.all_events_in_range(0, 10_000).unwrap();
+        assert_eq!(cached.len(), 2, "two tabs = two rows");
+        let a = cached
+            .iter()
+            .find(|r| r.data.get("url").and_then(Value::as_str) == Some("https://twitter.com/home"))
+            .expect("tab A row");
+        assert_eq!(a.duration_ms, 900);
 
         drop(db);
         let _ = handle.join();

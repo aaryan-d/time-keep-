@@ -2257,6 +2257,151 @@ async fn server_mode_extension_payload_shape_accepted() {
     assert_eq!(r.body["merged"], json!(1));
 }
 
+/// CONCURRENT MULTI-TAB web events: the extension emits web events for
+/// multiple concurrently-active tabs (focused tab + audible/playing tabs),
+/// each with its own open/close segment and url/title/detail. Server side:
+/// per-tab rows stay separate (no cross-tab collapse), a same-tab heartbeat
+/// merges into ONE row (no double-count), /summary by_site SUMS the
+/// concurrent tabs' time per site (X + YouTube both counted; the two X tabs
+/// summed), the daily totals include every tab's time, the timeline band
+/// folds overlapping same-site segments (no double-count), and /current
+/// reports the most-recently-started active web row.
+#[tokio::test]
+async fn concurrent_tabs_sum_per_site_and_daily_without_double_counting() {
+    let (mut app, _path) = test_app_seeded("concurrent-tabs", "admin", "admin-pass-1").await;
+
+    let r = call(
+        &mut app,
+        Method::POST,
+        "/api/v2/auth/login",
+        None,
+        Some(json!({ "username": "admin", "password": "admin-pass-1" })),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK);
+    let token = r.body["token"].as_str().unwrap().to_string();
+
+    let now = timeutil::now_ms();
+    let base = now - 600_000; // 10 min ago — all segments in the recent past
+    let range_end = now + 60_000;
+
+    // Three concurrent tabs on ONE device:
+    //   Tab A (focused): X home      [base, base+30s]
+    //   Tab B (audible): YouTube vid [base+10s, base+40s]
+    //   Tab C:           X explore   [base+5s, base+25s]
+    // (twitter.com/x.com reserved paths stay site-only — no detail split.)
+    let r = call(
+        &mut app,
+        Method::POST,
+        "/api/v2/ingest",
+        Some(&token),
+        Some(json!({
+            "device": { "id": "dev-tabs", "hostname": "pc", "os": "windows" },
+            "events": [
+                { "bucket": "aw-watcher-web", "timestamp_ms": base, "duration_ms": 30_000,
+                  "data": { "url": "https://twitter.com/home", "title": "Home", "browser": "Librewolf" } },
+                { "bucket": "aw-watcher-web", "timestamp_ms": base + 10_000, "duration_ms": 30_000,
+                  "data": { "url": "https://www.youtube.com/watch?v=x", "title": "vid", "browser": "Librewolf" } },
+                { "bucket": "aw-watcher-web", "timestamp_ms": base + 5_000, "duration_ms": 20_000,
+                  "data": { "url": "https://twitter.com/explore", "title": "Explore", "browser": "Librewolf" } },
+            ],
+        })),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert_eq!(r.body["inserted"], json!(3), "three concurrent tabs = three rows");
+    assert_eq!(r.body["merged"], json!(0));
+
+    // Same-tab heartbeat re-emit (tab A: same ts + same data, longer duration)
+    // → merges into tab A's ONE row: no duplicate, no double-count — even
+    // though the other tabs' rows share/overlap its timestamp.
+    let r = call(
+        &mut app,
+        Method::POST,
+        "/api/v2/ingest",
+        Some(&token),
+        Some(json!({
+            "device": { "id": "dev-tabs" },
+            "events": [
+                { "bucket": "aw-watcher-web", "timestamp_ms": base, "duration_ms": 45_000,
+                  "data": { "url": "https://twitter.com/home", "title": "Home", "browser": "Librewolf" } },
+            ],
+        })),
+    )
+    .await;
+    assert_eq!(r.body["inserted"], json!(0), "same-tab heartbeat must not insert a duplicate row");
+    assert_eq!(r.body["merged"], json!(1));
+
+    // ---- /summary: by_site SUMS concurrent tabs per site ------------------
+    let r = call(
+        &mut app,
+        Method::GET,
+        &format!("/api/v2/summary?start_ms=0&end_ms={range_end}"),
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK);
+    // X: tab A (extended to 45 s) + tab C (20 s) = 65 s; YouTube: 30 s;
+    // total: every concurrent tab counts (95 s).
+    assert_eq!(r.body["total_ms"].as_i64().unwrap(), 95_000, "concurrent tabs all count");
+    let by_site = r.body["by_site"].as_array().unwrap();
+    assert_eq!(by_site.len(), 2, "one row per site (X + YouTube)");
+    let x = by_site.iter().find(|s| s["name"] == json!("X")).expect("X site row");
+    assert_eq!(x["ms"].as_i64().unwrap(), 65_000, "two concurrent X tabs summed per site");
+    let yt = by_site.iter().find(|s| s["name"] == json!("YouTube")).expect("YouTube site row");
+    assert_eq!(yt["ms"].as_i64().unwrap(), 30_000);
+
+    // ---- daily totals: the day includes every concurrent tab ---------------
+    let r = call(
+        &mut app,
+        Method::GET,
+        &format!("/api/v2/analytics/daily?start_ms=0&end_ms={range_end}"),
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK);
+    let days = r.body["days"].as_array().unwrap();
+    let day_total: i64 = days.iter().map(|d| d["total_ms"].as_i64().unwrap()).sum();
+    assert_eq!(day_total, 95_000, "daily totals sum concurrent tabs' time");
+
+    // ---- timeline: overlapping same-site segments fold into ONE band
+    // segment (no double-count); YouTube renders its own segment.
+    let r = call(
+        &mut app,
+        Method::GET,
+        &format!("/api/v2/timeline?start_ms=0&end_ms={range_end}"),
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK);
+    let intervals = r.body["intervals"].as_array().unwrap();
+    let x_segs: Vec<&Value> = intervals
+        .iter()
+        .filter(|i| i["type"] == json!("browser") && i["name"] == json!("X"))
+        .collect();
+    assert_eq!(x_segs.len(), 1, "concurrent same-site tabs render as ONE band segment");
+    assert_eq!(x_segs[0]["start_ms"].as_i64().unwrap(), base);
+    assert_eq!(x_segs[0]["end_ms"].as_i64().unwrap(), base + 45_000);
+    let yt_segs: Vec<&Value> = intervals
+        .iter()
+        .filter(|i| i["type"] == json!("browser") && i["name"] == json!("YouTube"))
+        .collect();
+    assert_eq!(yt_segs.len(), 1);
+    assert_eq!(yt_segs[0]["start_ms"].as_i64().unwrap(), base + 10_000);
+    assert_eq!(yt_segs[0]["end_ms"].as_i64().unwrap(), base + 40_000);
+
+    // ---- /current: the MOST-RECENTLY-STARTED active web row wins -----------
+    // Tab B (base+10 s) started later than tab C (base+5 s) and tab A (base).
+    let r = call(&mut app, Method::GET, "/api/v2/current", Some(&token), None).await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert_eq!(r.body["type"], json!("browser"));
+    assert_eq!(r.body["url"], json!("https://www.youtube.com/watch?v=x"));
+    assert_eq!(r.body["since_ms"].as_i64().unwrap(), base + 10_000);
+}
+
 /// Audit finding 5: a late detail arrival (same ts, data = stored data PLUS
 /// detail/detail_kind) must MERGE into the existing row — NOT insert an
 /// overlapping duplicate (double-count + split by_site). The /watch URL stays

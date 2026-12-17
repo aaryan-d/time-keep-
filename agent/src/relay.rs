@@ -177,6 +177,12 @@ pub struct MergedEvent {
 ///    `max(duration_ms)`, first-seen position. The detail-bearing version is
 ///    never dropped on the way to the server.
 ///
+/// CONCURRENT TABS: rows of DIFFERENT tabs (different url/title/detail at the
+/// same ts) carry different canonical data, so they land under different
+/// collapse keys and ship as separate events — collapse happens ONLY for the
+/// same (bucket, ts, data) or a same-tab late-detail pair; two tabs' rows are
+/// never merged into one.
+///
 /// Genuinely different payloads at the same (bucket, ts) (changed values, other
 /// extra keys) stay SEPARATE — the cache keeps them as separate rows too, so
 /// the relay must not drop either. The server re-merges on its side; this only
@@ -839,6 +845,43 @@ mod tests {
         ];
         let merged2 = merge_batch(&rows2);
         assert_eq!(merged2.len(), 2, "non-detail extra key must not collapse");
+    }
+
+    /// CONCURRENT MULTI-TAB web events: rows of two different tabs (different
+    /// url/title at the SAME ts) ship as separate events — only a same-tab
+    /// heartbeat repeat collapses into its own row (canonical key), never a
+    /// different tab's row.
+    #[test]
+    fn merge_batch_keeps_concurrent_tab_rows_separate_and_collapses_same_tab_heartbeats() {
+        const TAB_A: &str = r#"{"browser":"Librewolf","domain":"twitter.com","site":"X","title":"Home","url":"https://twitter.com/home"}"#;
+        const TAB_B: &str = r#"{"browser":"Librewolf","domain":"youtube.com","site":"YouTube","title":"vid","url":"https://www.youtube.com/watch?v=x"}"#;
+        let rows = vec![
+            qrow(1, "aw-watcher-web", 1_000, 500, TAB_A),
+            qrow(2, "aw-watcher-web", 1_000, 500, TAB_B),
+            // Same-tab heartbeat of row 1, keys reordered → collapses into it.
+            qrow(3, "aw-watcher-web", 1_000, 900, r#"{"url":"https://twitter.com/home","title":"Home","site":"X","domain":"twitter.com","browser":"Librewolf"}"#),
+        ];
+        let merged = merge_batch(&rows);
+        assert_eq!(merged.len(), 2, "two concurrent tabs ship as two events");
+        assert_eq!(merged[0].duration_ms, 900, "same-tab heartbeat collapsed at max duration");
+        assert_eq!(merged[0].data.get("url").and_then(Value::as_str), Some("https://twitter.com/home"));
+        assert_eq!(merged[1].data.get("url").and_then(Value::as_str), Some("https://www.youtube.com/watch?v=x"), "tab B row untouched");
+    }
+
+    /// Guard: rows of DIFFERENT tabs at the same ts never collapse — even on
+    /// the same site where one payload happens to carry detail keys the other
+    /// lacks (different url → NOT a late-detail pair).
+    #[test]
+    fn merge_batch_never_collapses_rows_of_different_tabs() {
+        let rows = vec![
+            qrow(1, "aw-watcher-web", 1_000, 500, r#"{"domain":"youtube.com","site":"YouTube","url":"https://www.youtube.com/watch?v=a"}"#),
+            qrow(2, "aw-watcher-web", 1_000, 800, r#"{"detail":"LTT","detail_kind":"channel","domain":"youtube.com","site":"YouTube","url":"https://www.youtube.com/watch?v=b"}"#),
+        ];
+        let merged = merge_batch(&rows);
+        assert_eq!(merged.len(), 2, "different-tab rows must not collapse");
+        assert_eq!(merged[0].duration_ms, 500);
+        assert_eq!(merged[1].duration_ms, 800);
+        assert_eq!(merged[1].data.get("detail").and_then(Value::as_str), Some("LTT"));
     }
 
     /// Minimal canned server: every POST /api/v2/ingest answers 200 with the

@@ -1696,6 +1696,61 @@ mod tests {
         assert!(preferred_active(&rows, None).is_none());
     }
 
+    // --- concurrent multi-tab web events: per-site sums, no double-count ---
+
+    /// CONCURRENT MULTI-TAB web events: the extension emits web events for
+    /// multiple concurrently-active tabs (focused + audible/playing), each with
+    /// its own open/close segment. by_site SUMS the concurrent tabs' time per
+    /// site (two X tabs summed; YouTube counted separately) and the total
+    /// counts every tab's time.
+    #[test]
+    fn aggregate_rows_sums_concurrent_tabs_per_site() {
+        // Two X/Twitter tabs (different urls, same site) + one YouTube tab,
+        // all active concurrently and overlapping in time.
+        let rows = vec![
+            row_on(BUCKET_WEB, 10_000, 30_000, "dev", json!({"domain": "twitter.com", "site": "X", "url": "https://twitter.com/home"})),
+            row_on(BUCKET_WEB, 15_000, 20_000, "dev", json!({"domain": "twitter.com", "site": "X", "url": "https://twitter.com/explore"})),
+            row_on(BUCKET_WEB, 12_000, 40_000, "dev", json!({"domain": "youtube.com", "site": "YouTube", "url": "https://youtube.com/watch?v=x"})),
+        ];
+        let agg = aggregate_rows(&rows, &[], &[], &HashMap::new());
+        // Every concurrent tab's time counts: 30 + 20 + 40.
+        assert_eq!(agg.total_ms, 90_000);
+        assert_eq!(agg.by_site.len(), 2, "one row per site");
+        let x = agg.by_site.iter().find(|s| s.name == "X").expect("X site row");
+        assert_eq!(x.ms, 50_000, "two concurrent X tabs summed per site");
+        let yt = agg.by_site.iter().find(|s| s.name == "YouTube").expect("YouTube site row");
+        assert_eq!(yt.ms, 40_000);
+    }
+
+    /// Timeline/summary must not double-count: overlapping concurrent segments
+    /// of the SAME site fold into ONE timeline band segment (the band shows the
+    /// union), while by_site still sums both tabs' time.
+    #[test]
+    fn timeline_merges_concurrent_same_site_tabs_into_one_segment() {
+        let rows = vec![
+            row_on(BUCKET_WEB, 10_000, 30_000, "dev", json!({"domain": "twitter.com", "site": "X", "url": "https://twitter.com/home"})),
+            row_on(BUCKET_WEB, 15_000, 20_000, "dev", json!({"domain": "twitter.com", "site": "X", "url": "https://twitter.com/explore"})),
+        ];
+        let segs = build_timeline(&rows, &[], None, &[], &HashMap::new());
+        assert_eq!(segs.len(), 1, "overlapping same-site tabs render as ONE band segment");
+        assert_eq!(segs[0].kind, "browser");
+        assert_eq!(segs[0].name, "X");
+        assert_eq!(segs[0].start_ms, 10_000);
+        assert_eq!(segs[0].end_ms, 40_000);
+    }
+
+    /// A single tab's one merged row counts exactly ONCE in the summary —
+    /// heartbeat merge keeps the same tab as one row, so no double-count.
+    #[test]
+    fn single_tab_row_counts_once_in_summary() {
+        let rows = vec![
+            row_on(BUCKET_WEB, 10_000, 30_000, "dev", json!({"domain": "youtube.com", "site": "YouTube", "url": "https://youtube.com/watch?v=x"})),
+        ];
+        let agg = aggregate_rows(&rows, &[], &[], &HashMap::new());
+        assert_eq!(agg.total_ms, 30_000);
+        assert_eq!(agg.by_site[0].ms, 30_000);
+    }
+
     // --- display-level detail fallback (agent mirror): /current detail fill ---
 
     fn web_row(id: i64, start: i64, dur: i64, device: &str, data: Value) -> EventRow {

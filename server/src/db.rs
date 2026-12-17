@@ -2452,6 +2452,64 @@ mod tests {
         remove_db_files(&path);
     }
 
+    /// CONCURRENT MULTI-TAB web events: the extension emits web events for
+    /// multiple concurrently-active tabs (focused + audible/playing), each with
+    /// its own open/close segment and url/title/detail. Rows of different tabs
+    /// at the SAME starttime stay separate (exact-ts merge only collapses
+    /// same-data or same-tab late-detail rows); each tab's heartbeat merges
+    /// into ITS OWN row; a late-detail arrival merges per tab. No cross-tab
+    /// collapse anywhere.
+    #[tokio::test]
+    async fn concurrent_tab_rows_stay_separate_and_merge_per_tab() {
+        let (db, path) = test_db("concurrent-tabs");
+        db.create_user("u1", "hash", "user").await.unwrap();
+
+        const TAB_A: &str = r#"{"browser":"Librewolf","domain":"twitter.com","site":"X","title":"Home","url":"https://twitter.com/home"}"#;
+        const TAB_B: &str = r#"{"browser":"Librewolf","domain":"youtube.com","site":"YouTube","title":"vid","url":"https://www.youtube.com/watch?v=x"}"#;
+        const TAB_B_RICH: &str = r#"{"browser":"Librewolf","detail":"LTT","detail_kind":"channel","domain":"youtube.com","site":"YouTube","title":"vid","url":"https://www.youtube.com/watch?v=x"}"#;
+
+        // Both tabs open at the SAME ts → two separate rows.
+        let (ins, mer, _) = db
+            .ingest(
+                1,
+                dev("d1"),
+                vec![
+                    ev("aw-watcher-web", 1_000, 500, TAB_A),
+                    ev("aw-watcher-web", 1_000, 500, TAB_B),
+                ],
+            )
+            .await
+            .unwrap();
+        assert_eq!((ins, mer), (2, 0), "two concurrent tabs = two rows");
+
+        // Tab A heartbeat (same ts, same data, longer duration) → merges into
+        // A's OWN row even though tab B's row shares the timestamp.
+        let (ins, mer, _) = db
+            .ingest(1, dev("d1"), vec![ev("aw-watcher-web", 1_000, 2_500, TAB_A)])
+            .await
+            .unwrap();
+        assert_eq!((ins, mer), (0, 1));
+
+        // Tab B late-detail arrival (same ts, B data + detail keys) → merges
+        // into B's row only (richer data wins), never into tab A's.
+        let (ins, mer, _) = db
+            .ingest(1, dev("d1"), vec![ev("aw-watcher-web", 1_000, 3_000, TAB_B_RICH)])
+            .await
+            .unwrap();
+        assert_eq!((ins, mer), (0, 1));
+
+        let rows = db.events_in_range(1, 0, 10_000, None).unwrap();
+        assert_eq!(rows.len(), 2, "no cross-tab collapse");
+        let a = rows.iter().find(|r| r.data["url"].as_str() == Some("https://twitter.com/home")).unwrap();
+        assert_eq!(a.endtime_ms, 3_500, "tab A end extended to max(1500, 3500)");
+        assert!(a.data.get("detail").is_none(), "tab A row keeps its own data");
+        let b = rows.iter().find(|r| r.data.get("detail").and_then(Value::as_str) == Some("LTT")).unwrap();
+        assert_eq!(b.endtime_ms, 4_000, "tab B end extended to max(1500, 4000)");
+        assert_eq!(b.data["detail_kind"].as_str(), Some("channel"));
+
+        remove_db_files(&path);
+    }
+
     /// §20.1 S11: `browser` (and future enrichment keys) count as detail-like —
     /// a late browser arrival (stored WITHOUT browser, incoming WITH it) merges
     /// instead of inserting a duplicate.

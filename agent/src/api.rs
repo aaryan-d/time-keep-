@@ -1336,6 +1336,88 @@ mod tests {
         cleanup(&path);
     }
 
+    /// CONCURRENT MULTI-TAB web events: the extension emits web events for
+    /// multiple concurrently-active tabs (focused + audible/playing), each with
+    /// its own url/title/detail. The agent cache keeps per-tab rows (no
+    /// cross-tab collapse), /summary by_site SUMS the concurrent tabs' time per
+    /// site (X + YouTube both counted; the two X tabs summed), a same-tab
+    /// heartbeat re-emit merges into ONE row (no double-count), and /current
+    /// reports the most-recently-started tab.
+    #[tokio::test]
+    async fn concurrent_tabs_sum_in_summary_by_site_without_double_counting() {
+        let (state, handle, path) = test_state("concurrenttabs-api");
+        let app = router(state.clone());
+        let base = win32::now_ms() - 600_000; // 10 min ago — fully past
+
+        // Three concurrent tabs on the agent:
+        //   Tab A (focused): X home      [base, base+30s]
+        //   Tab B (audible): YouTube vid [base+10s, base+40s]
+        //   Tab C:           X explore   [base+5s, base+25s]
+        let req = post_events_req(
+            BUCKET_WEB,
+            json!({ "events": [
+                { "timestamp_ms": base, "duration_ms": 30_000,
+                  "data": { "url": "https://twitter.com/home", "title": "Home", "browser": "Librewolf" } },
+                { "timestamp_ms": base + 10_000, "duration_ms": 30_000,
+                  "data": { "url": "https://www.youtube.com/watch?v=x", "title": "vid", "browser": "Librewolf" } },
+                { "timestamp_ms": base + 5_000, "duration_ms": 20_000,
+                  "data": { "url": "https://twitter.com/explore", "title": "Explore", "browser": "Librewolf" } },
+            ] }),
+        );
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), 200);
+        let v = body_json(resp).await;
+        assert_eq!(v["inserted"].as_u64(), Some(3), "three concurrent tabs = three cache rows");
+        assert_eq!(v["merged"].as_u64(), Some(0));
+
+        // Same-tab heartbeat re-emit (tab A: same ts + same data, longer
+        // duration) → merges into tab A's ONE row: no duplicate, no
+        // double-count — even though another tab's row shares the timestamp.
+        let req = post_events_req(
+            BUCKET_WEB,
+            json!({ "events": [
+                { "timestamp_ms": base, "duration_ms": 45_000,
+                  "data": { "url": "https://twitter.com/home", "title": "Home", "browser": "Librewolf" } },
+            ] }),
+        );
+        let resp = app.clone().oneshot(req).await.unwrap();
+        let v = body_json(resp).await;
+        assert_eq!(v["inserted"].as_u64(), Some(0), "same-tab heartbeat must not insert a duplicate row");
+        assert_eq!(v["merged"].as_u64(), Some(1));
+
+        // Cache: exactly three rows — one per tab, no cross-tab collapse.
+        let cached = state.db.all_events_in_range(base - 60_000, base + 60_000).unwrap();
+        assert_eq!(cached.len(), 3, "per-tab rows, no cross-tab collapse");
+
+        // /summary: by_site SUMS the two X tabs (45 s + 20 s = 65 s) and keeps
+        // YouTube (30 s) as its own row; total counts every concurrent tab.
+        let s = body_json(
+            app.clone()
+                .oneshot(get_req(&format!("/api/v1/summary?start_ms={}&end_ms={}", base - 60_000, win32::now_ms())))
+                .await
+                .unwrap(),
+        ).await;
+        assert_eq!(s["total_ms"].as_i64(), Some(95_000), "concurrent tabs all count (45+30+20)");
+        let by_site = s["by_site"].as_array().unwrap();
+        assert_eq!(by_site.len(), 2, "one row per site (X + YouTube)");
+        let x = by_site.iter().find(|e| e["name"].as_str() == Some("X")).expect("X site row");
+        assert_eq!(x["ms"].as_i64(), Some(65_000), "two concurrent X tabs summed per site");
+        let yt = by_site.iter().find(|e| e["name"].as_str() == Some("YouTube")).expect("YouTube site row");
+        assert_eq!(yt["ms"].as_i64(), Some(30_000));
+
+        // /current: the MOST-RECENTLY-STARTED active web row wins — tab B
+        // (base+10 s) started later than tab C (base+5 s) and tab A (base).
+        let cur = body_json(app.clone().oneshot(get_req("/api/v1/current")).await.unwrap()).await;
+        assert_eq!(cur["type"].as_str(), Some("browser"));
+        assert_eq!(cur["url"].as_str(), Some("https://www.youtube.com/watch?v=x"));
+        assert_eq!(cur["since_ms"].as_i64(), Some(base + 10_000));
+
+        drop(app); // router holds a Db clone — drop before joining the writer
+        drop(state);
+        let _ = handle.join();
+        cleanup(&path);
+    }
+
     #[tokio::test]
     async fn web_events_endpoint_inspects_detail_storage() {
         // Diagnostic endpoint: the most recent aw-watcher-web cache rows, NEWEST
