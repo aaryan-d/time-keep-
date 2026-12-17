@@ -65,6 +65,20 @@
  *      and on the ~10 s pass / alarm; detail attaches when its url matches the open
  *      page (host+path+v=) even when the message path is stubbed to fail; a
  *      url-MISMATCH handoff (different video id) is ignored.
+ *  22. CONCURRENT MULTI-TAB TRACKING (FIX 2): the focused tab PLUS every AUDIBLE tab
+ *      (playing video) are tracked at the same time — each emits its own open/close
+ *      segment with its own url/title/detail/browser (the agent/server sums per site
+ *      across concurrent tabs). A tab that loses focus but STAYS AUDIBLE keeps its
+ *      segment open; a tab that loses both focus and audio closes; a background tab
+ *      that starts playing is discovered by the audible query on the next sync pass
+ *      (alarm / activation — no polling storms); a closed tab (tabs.onRemoved) closes
+ *      its segment; per-tab YouTube detail attaches on an UNFOCUSED audible tab.
+ *  23. OWNER-CHANNEL ONLY (FIX 1 — wrong-channel bug): the channel is the VIDEO'S OWN
+ *      OWNER (ytInitialData videoSecondaryInfoRenderer owner, freshness-gated, or the
+ *      owner-scoped DOM tiers). Sidebar / related-card / live-chat anchors are NEVER a
+ *      source: document-wide a[href*="/@"] / a[href*="/channel/"] scans are removed,
+ *      so a page with only sidebar anchors stays URL-only instead of stamping e.g.
+ *      "Remcosoys Perspective" onto an xQc video; live streams report the video owner.
  * No real network, no browser needed — pure Node.
  */
 
@@ -125,10 +139,10 @@ function check(name, cond, extra) {
  *  `initialTab` — the tab tabs.query reports (default: example.com/start, id 1). */
 function loadBackground({ health = null, dom = null, executeScriptResult = undefined, windowId = 1, initialTab = null } = {}) {
   const store = {}; // storage.local backing map
-  const st = { health, paused: false, deviceDisabled: false, dom, focused: true, ingestFail: false, executeScriptResult, windowId }; // mutable server behaviour; `dom` = what the stubbed page DOM yields (null → nothing found)
+  const st = { health, paused: false, deviceDisabled: false, dom, focused: true, ingestFail: false, executeScriptResult, windowId, audibleTabs: [] }; // mutable server behaviour; `dom` = what the stubbed page DOM yields (null → nothing found); `audibleTabs` = tabs the stubbed tabs.query({audible:true}) reports (FIX 2)
   const calls = { fetch: [], alarms: [], executeScript: [], query: [] };
   let currentTab = initialTab || { id: 1, url: "https://example.com/start", title: "Start" };
-  const listeners = { onChanged: [], onActivated: [], onUpdated: [], onAlarm: [], onFocusChanged: [], onMessage: [] };
+  const listeners = { onChanged: [], onActivated: [], onUpdated: [], onRemoved: [], onAlarm: [], onFocusChanged: [], onMessage: [] };
 
   // health: null → /health rejects (agent down); string → device_id returned.
   const responder = (url) => {
@@ -169,9 +183,18 @@ function loadBackground({ health = null, dom = null, executeScriptResult = undef
     },
     tabs: {
       // E7: record the query shape so windowId-driven queries can be asserted.
-      query: (q) => { calls.query.push(q); return Promise.resolve([currentTab]); },
+      // FIX 2: an {audible:true} query reports the stubbed audible tabs (playing
+      // video); any other query reports the focused tab. This lets the multi-tab
+      // scenarios drive the concurrent focused+audible set.
+      query: (q) => {
+        calls.query.push(q);
+        if (q && q.audible === true) return Promise.resolve(st.audibleTabs || []);
+        return Promise.resolve([currentTab]);
+      },
       onActivated: { addListener: (fn) => listeners.onActivated.push(fn) },
       onUpdated: { addListener: (fn) => listeners.onUpdated.push(fn) },
+      // FIX 2: a tab that closes (tabs.onRemoved) ends its segment.
+      onRemoved: { addListener: (fn) => listeners.onRemoved.push(fn) },
       // One-shot fallback DOM read (finding 4): resolves with st.executeScriptResult
       // when set, rejects otherwise. MUTABLE (st.executeScriptResult) so retry tests
       // can flip the result after the deadline read failed. Recorded so tests can
@@ -223,7 +246,11 @@ function loadBackground({ health = null, dom = null, executeScriptResult = undef
     st,
     calls,
     setTab: (t) => { currentTab = t; },
+    // FIX 2: set the audible (playing-video) tabs the stubbed query reports.
+    setAudibleTabs: (arr) => { st.audibleTabs = arr || []; },
     fireActivated: (info) => listeners.onActivated.forEach((fn) => fn(info)),
+    // FIX 2: a tab closes (tabs.onRemoved) — fires the removal listener.
+    fireRemoved: (tabId) => listeners.onRemoved.forEach((fn) => fn(tabId)),
     // Deliver a content-script channel message from the given tab (sender.tab.id).
     // `url` (optional) rides in the message — the background matches it against the
     // open page (finding 6 guard); omit it to test the openSeq fallback path.
@@ -497,15 +524,17 @@ console.log(`smoke: background.js target modes (brand=${EXPECTED_BRAND})`);
   const r1b = runContent({ "#owner a[href*=\"/@\"]": el("/@vlogbrothers", "vlogbrothers") });
   check("yt script: #owner anchor TEXT → channel name", r1b === "vlogbrothers", JSON.stringify(r1b));
 
-  // Tier 2: legacy /channel/ link — NAME text only; the UC… id in the href is never used.
-  const r2 = runContent({ "a[href*=\"/channel/\"]": el("/channel/UCX6OQ3DkcsbYNE6H8uQVVA", "Legacy Name") });
-  check("yt script: /channel/ anchor TEXT → name (not the UC… id)", r2 === "Legacy Name", JSON.stringify(r2));
-  const r2b = runContent({ "a[href*=\"/channel/\"]": el("/channel/UCX6OQ3DkcsbYNE6H8uQVVA", "") });
-  check("yt script: /channel/ with empty text → no ID leakage (null)", r2b === null, JSON.stringify(r2b));
+  // Tier 2: legacy /channel/ link WITHIN the owner area — NAME text only; the UC… id
+  // in the href is never used. (FIX 1: owner-scoped — a document-wide /channel/ scan
+  // would also match sidebar/related links, so it is no longer a source.)
+  const r2 = runContent({ "#owner a[href*=\"/channel/\"]": el("/channel/UCX6OQ3DkcsbYNE6H8uQVVA", "Legacy Name") });
+  check("yt script: owner /channel/ anchor TEXT → name (not the UC… id)", r2 === "Legacy Name", JSON.stringify(r2));
+  const r2b = runContent({ "#owner a[href*=\"/channel/\"]": el("/channel/UCX6OQ3DkcsbYNE6H8uQVVA", "") });
+  check("yt script: owner /channel/ with empty text → no ID leakage (null)", r2b === null, JSON.stringify(r2b));
 
-  // Tier 3: document-wide @ anchor — leading "@" stripped from the text.
-  const r3 = runContent({ "a[href*=\"/@\"]": el("/@SomeChannel", "@Some Channel") });
-  check("yt script: @ anchor TEXT with leading @ → stripped name", r3 === "Some Channel", JSON.stringify(r3));
+  // Tier 3: owner-area @ anchor — leading "@" stripped from the text.
+  const r3 = runContent({ "#channel-name a": el("/@SomeChannel", "@Some Channel") });
+  check("yt script: owner @ anchor TEXT with leading @ → stripped name", r3 === "Some Channel", JSON.stringify(r3));
 
   // Tiers 4/5: dedicated channel-name elements.
   const r4 = runContent({ "#channel-name": el(null, "  Display Name  ") });
@@ -520,14 +549,16 @@ console.log(`smoke: background.js target modes (brand=${EXPECTED_BRAND})`);
   check("yt script: 'YouTube' text rejected → null (URL-only fallback)", r5 === null, JSON.stringify(r5));
   const r6 = runContent({ "ytd-channel-name": el(null, "UCX6OQ3DkcsbYNE6H8uQVVA") });
   check("yt script: UC… ID text rejected → null (no ID leakage)", r6 === null, JSON.stringify(r6));
-  // ID text on an @ anchor → the href handle is used instead; the ID never leaks.
-  const r6b = runContent({ "a[href*=\"/@\"]": el("/@x", "UCX6OQ3DkcsbYNE6H8uQVVA") });
-  check("yt script: ID text + @ href → handle fallback, never the ID",
+  // ID text on an owner @ anchor → the href handle is used instead; the ID never leaks.
+  const r6b = runContent({ "#owner a[href*=\"/@\"]": el("/@x", "UCX6OQ3DkcsbYNE6H8uQVVA") });
+  check("yt script: ID text + owner @ href → handle fallback, never the ID",
     r6b === "x" && !/^UC/.test(String(r6b)), JSON.stringify(r6b));
 
-  // Tier 6 last resort: href @handle when no visible text exists anywhere.
-  const r7 = runContent({ "a[href*=\"/@\"]": el("/@vlogbrothers", "") });
-  check("yt script: empty-text @ anchor → href handle fallback (no '@')", r7 === "vlogbrothers", JSON.stringify(r7));
+  // Tier 6 last resort: href @handle from an OWNER-scoped anchor when no visible text
+  // exists anywhere. (FIX 1: a document-wide a[href*="/@"] is no longer a source —
+  // that scan matched sidebar/related/live-chat anchors and caused the wrong channel.)
+  const r7 = runContent({ "#owner a[href*=\"/@\"]": el("/@vlogbrothers", "") });
+  check("yt script: empty-text owner @ anchor → href handle fallback (no '@')", r7 === "vlogbrothers", JSON.stringify(r7));
 
   // Empty DOM → null.
   const r8 = runContent({});
@@ -539,17 +570,17 @@ console.log(`smoke: background.js target modes (brand=${EXPECTED_BRAND})`);
   // @handle-style channels) → the dashboard showed "YouTube — Videos".
   const r9 = runContent({ "ytd-channel-name a[href*=\"/@\"]": [el("/@jawed", ""), el("/@jawed", "jawed")] });
   check("yt script: avatar-first anchors → iterate to the name", r9 === "jawed", JSON.stringify(r9));
-  const r10 = runContent({ "a[href*=\"/channel/\"]": [el("/channel/UCx/videos", "Videos"), el("/channel/UCx", "Real Name")] });
-  check("yt script: 'Videos' tab link rejected → real /channel/ name", r10 === "Real Name", JSON.stringify(r10));
+  const r10 = runContent({ "#owner a[href*=\"/channel/\"]": [el("/channel/UCx/videos", "Videos"), el("/channel/UCx", "Real Name")] });
+  check("yt script: 'Videos' tab link rejected → real owner /channel/ name", r10 === "Real Name", JSON.stringify(r10));
   const r11 = runContent({ "#owner a[href*=\"/@\"]": el("/@rick", "Rick Astley 4.57m subscribers") });
   check("yt script: subscriber-count suffix stripped → 'Rick Astley'", r11 === "Rick Astley", JSON.stringify(r11));
   const r12 = runContent({ "#channel-name": el(null, "jawed jawed") });
   check("yt script: hidden-tooltip doubled phrase collapsed → single name", r12 === "jawed", JSON.stringify(r12));
-  const r13 = runContent({ "a[href*=\"/channel/\"]": el("/@analog", "/ @analogshiftofficial") });
+  const r13 = runContent({ "#owner a[href*=\"/channel/\"]": el("/@analog", "/ @analogshiftofficial") });
   check("yt script: '@'-containing share junk rejected", r13 === null, JSON.stringify(r13));
   const r14 = runContent({
     "ytd-channel-name a[href*=\"/@\"]": el("/@LTT", "Linus Tech Tips"),
-    "a[href*=\"/channel/\"]": el("/channel/UCx", "Videos"),
+    "#owner a[href*=\"/channel/\"]": el("/channel/UCx", "Videos"),
   });
   check("yt script: name-element inner anchor wins over tab-link junk", r14 === "Linus Tech Tips", JSON.stringify(r14));
 
@@ -970,8 +1001,8 @@ console.log(`smoke: background.js target modes (brand=${EXPECTED_BRAND})`);
     // Real-DOM mirror checks (same tiers as yt-channel.js, probed live 2026-12-16):
     check("fallback code: avatar-first anchors → iterate to the name",
       runFallback({ "ytd-channel-name a[href*=\"/@\"]": [el("/@jawed", ""), el("/@jawed", "jawed")] }) === "jawed");
-    check("fallback code: 'Videos' tab link rejected → real /channel/ name",
-      runFallback({ "a[href*=\"/channel/\"]": [el("/channel/UCx/videos", "Videos"), el("/channel/UCx", "Real Name")] }) === "Real Name");
+    check("fallback code: 'Videos' tab link rejected → real owner /channel/ name",
+      runFallback({ "#owner a[href*=\"/channel/\"]": [el("/channel/UCx/videos", "Videos"), el("/channel/UCx", "Real Name")] }) === "Real Name");
     check("fallback code: subscriber suffix stripped",
       runFallback({ "#owner a[href*=\"/@\"]": el("/@rick", "Rick Astley 4.57m subscribers") }) === "Rick Astley");
     check("fallback code: doubled phrase collapsed",
@@ -1191,22 +1222,30 @@ console.log(`smoke: background.js target modes (brand=${EXPECTED_BRAND})`);
     evs.length >= 1 && evs.every((e) => e.duration_ms >= 0), JSON.stringify(evs.map((e) => [e.timestamp_ms, e.duration_ms])));
 }
 
-// 17. E7 — windowId-driven tab queries once a window id is known ------------------------
+// 17. E7 — windowId-driven FOCUSED-tab queries once a window id is known -----------------
+// FIX 2: syncTabs now issues TWO queries per pass — an audible query (window-agnostic,
+// playing video can be in any window) and a focused-tab query (windowId-driven). The E7
+// guarantee is about the FOCUSED query, so we filter for it (q.active === true).
 {
   const env = loadBackground({ windowId: 3 });
   await sleep(150);
-  const q1 = env.calls.query[0];
-  check("query(E7): startup probe records the window id; first query is windowId-driven",
+  const focusedQs = () => env.calls.query.filter((q) => q && q.active === true);
+  const q1 = focusedQs()[0];
+  check("query(E7): startup probe records the window id; first FOCUSED query is windowId-driven",
     !!q1 && q1.windowId === 3 && q1.currentWindow === undefined, JSON.stringify(q1));
+  check("query(E7): an audible query is issued each pass (FIX 2 concurrent tracking)",
+    env.calls.query.some((q) => q && q.audible === true), JSON.stringify(env.calls.query));
   env.fireFocusChanged(7); // focus regained to another browser window
   await sleep(150);
-  const q2 = env.calls.query[env.calls.query.length - 1];
-  check("query(E7): focus-regain retargets queries to the new windowId",
+  const fq2 = focusedQs();
+  const q2 = fq2[fq2.length - 1];
+  check("query(E7): focus-regain retargets focused queries to the new windowId",
     !!q2 && q2.windowId === 7, JSON.stringify(q2));
   env.fireActivated({ tabId: 1, windowId: 9 }); // activation names its own window
   await sleep(150);
-  const q3 = env.calls.query[env.calls.query.length - 1];
-  check("query(E7): tab activation records its windowId → later queries target it",
+  const fq3 = focusedQs();
+  const q3 = fq3[fq3.length - 1];
+  check("query(E7): tab activation records its windowId → later focused queries target it",
     !!q3 && q3.windowId === 9, JSON.stringify(q3));
 }
 
@@ -1255,7 +1294,7 @@ console.log(`smoke: background.js target modes (brand=${EXPECTED_BRAND})`);
 //     detail_kind, ts} in `yt_channel` — even when runtime.sendMessage FAILS.
 {
   const url = "https://www.youtube.com/watch?v=dbg";
-  const dom = { 'a[href*="/@"]': el("/@scishow", "SciShow") };
+  const dom = { '#owner a[href*="/@"]': el("/@scishow", "SciShow") };
   const mkCtx = (href, send, selDom) => {
     const timers = [];
     const debugLogs = [];
@@ -1434,6 +1473,242 @@ console.log(`smoke: background.js target modes (brand=${EXPECTED_BRAND})`);
   const evs3 = allEvents(env3).filter((e) => e.data?.url === url);
   check("handoff: url-mismatch storage handoff ignored (no wrong channel stamped)",
     evs3.length === 1 && !evs3[0].data.detail, JSON.stringify(evs3.map((e) => e.data)));
+}
+
+// 22. CONCURRENT MULTI-TAB TRACKING (FIX 2) — the user watches a YouTube video in one
+//     tab AND scrolls Twitter/Reddit in another: BOTH must be counted (summed per day
+//     by the agent/server), not just the focused tab. The tracked set = focused tab +
+//     every AUDIBLE tab (playing video). Each concurrently-active tab emits its OWN
+//     open/close segment (own url/title/detail/browser). A tab that loses focus but
+//     STAYS AUDIBLE keeps its segment open; losing BOTH closes it; audible discovery
+//     happens on sync passes (activation / alarm) via tabs.query({audible:true}) — no
+//     polling storms; a closed tab (tabs.onRemoved) closes its segment; per-tab YouTube
+//     detail attaches on an UNFOCUSED audible tab.
+{
+  const allEvents = (env) => env.calls.fetch
+    .filter((c) => (c.opts?.method ?? "GET") === "POST")
+    .flatMap((c) => JSON.parse(c.opts.body).events || []);
+  const evsFor = (env, url) => allEvents(env).filter((e) => e.data?.url === url);
+
+  const TW = { id: 100, url: "https://x.com/user", title: "Twitter" };          // focused
+  const AUDIO = { id: 101, url: "https://example.com/stream", title: "Audio" }; // audible, unfocused
+
+  const env = loadBackground();
+  await sleep(150); // startup seeds the default tab
+  env.setTab(TW);
+  env.setAudibleTabs([AUDIO]);
+  env.fireActivated();
+  await sleep(300);
+
+  // a) BOTH concurrently-active tabs emit: the focused tab AND the audible tab.
+  check("multi: focused tab opens its own segment",
+    evsFor(env, TW.url).length === 1, JSON.stringify(evsFor(env, TW.url).map((e) => e.data)));
+  check("multi: audible (unfocused) tab opens its own segment — BOTH counted (summed per day)",
+    evsFor(env, AUDIO.url).length === 1, JSON.stringify(evsFor(env, AUDIO.url).map((e) => e.data)));
+
+  // b) A duplicate activation must not double-open either tab.
+  env.fireActivated();
+  await sleep(300);
+  check("multi: no duplicate opens across a duplicate activation",
+    evsFor(env, TW.url).length === 1 && evsFor(env, AUDIO.url).length === 1,
+    JSON.stringify([evsFor(env, TW.url).length, evsFor(env, AUDIO.url).length]));
+
+  // c) Focus moves to a third tab: the audible tab KEEPS its segment open (loses focus
+  //    but stays audible); the previously-focused (non-audible) tab closes.
+  const TW2 = { id: 102, url: "https://reddit.com/r/test", title: "Reddit" };
+  env.setTab(TW2);
+  env.fireActivated();
+  await sleep(300);
+  check("multi: tab that loses focus but STAYS AUDIBLE keeps its segment open",
+    evsFor(env, AUDIO.url).length === 1, JSON.stringify(evsFor(env, AUDIO.url).map((e) => [e.timestamp_ms, e.duration_ms])));
+  check("multi: new focused tab opens; old non-audible focused tab closes",
+    evsFor(env, TW2.url).length === 1 && evsFor(env, TW.url).length === 2,
+    JSON.stringify([evsFor(env, TW2.url).length, evsFor(env, TW.url).length]));
+  const twEvs = evsFor(env, TW.url);
+  check("multi: closing tab emits its close event with the SAME timestamp (merge-safe)",
+    twEvs.length === 2 && twEvs[1].timestamp_ms === twEvs[0].timestamp_ms,
+    JSON.stringify(twEvs.map((e) => [e.timestamp_ms, e.duration_ms])));
+
+  // d) The audible tab goes silent (and is unfocused) → its segment closes.
+  env.setAudibleTabs([]);
+  env.fireAlarm();
+  await sleep(300);
+  const audioEvs = evsFor(env, AUDIO.url);
+  check("multi: tab losing BOTH focus and audio closes its segment",
+    audioEvs.length === 2 && audioEvs[1].timestamp_ms === audioEvs[0].timestamp_ms,
+    JSON.stringify(audioEvs.map((e) => [e.timestamp_ms, e.duration_ms])));
+
+  // e) A background tab STARTS playing → discovered by the audible query on the alarm
+  //    pass (event-driven discovery; no polling storm).
+  const PLAY = { id: 103, url: "https://music.example/live", title: "Playing" };
+  env.setAudibleTabs([PLAY]);
+  env.fireAlarm();
+  await sleep(300);
+  check("multi: background tab that starts playing is discovered + opened (alarm pass)",
+    evsFor(env, PLAY.url).length === 1, JSON.stringify(evsFor(env, PLAY.url).map((e) => e.data)));
+
+  // f) A tab CLOSES (tabs.onRemoved) → its segment closes with its exact duration.
+  env.fireRemoved(PLAY.id);
+  await sleep(300);
+  const playEvs = evsFor(env, PLAY.url);
+  check("multi: closed tab closes its segment (tabs.onRemoved)",
+    playEvs.length === 2 && playEvs[1].timestamp_ms === playEvs[0].timestamp_ms,
+    JSON.stringify(playEvs.map((e) => [e.timestamp_ms, e.duration_ms])));
+
+  // g) Per-tab YouTube detail on an UNFOCUSED audible tab: the background tab's own
+  //    segment carries its own channel detail; the focused tab tracks independently.
+  const YT = { id: 104, url: "https://www.youtube.com/watch?v=multi", title: "yt" };
+  env.setAudibleTabs([YT]);
+  env.fireAlarm();
+  await sleep(300); // opens; first event HELD for detail (pendingDetail)
+  check("multi: background YouTube tab's first event is held for detail",
+    evsFor(env, YT.url).length === 0, JSON.stringify(evsFor(env, YT.url).map((e) => e.data)));
+  env.fireMessage("xQc", YT.id, YT.url);
+  await sleep(250);
+  const ytEvs = evsFor(env, YT.url);
+  check("multi: per-tab detail attaches on the UNFOCUSED audible tab (own segment)",
+    ytEvs.length === 1 && ytEvs[0].data.detail === "xQc" && ytEvs[0].data.detail_kind === "channel",
+    JSON.stringify(ytEvs.map((e) => e.data)));
+  check("multi: focused tab keeps its own independent segment alongside the audible one",
+    evsFor(env, TW2.url).length >= 1, JSON.stringify(evsFor(env, TW2.url).map((e) => e.data)));
+}
+
+// 23. OWNER-CHANNEL ONLY (FIX 1 — wrong-channel bug): the channel is the VIDEO'S OWN
+//     OWNER (ytInitialData videoSecondaryInfoRenderer owner, freshness-gated, or the
+//     owner-scoped DOM tiers). Sidebar / related-card / live-chat anchors are NEVER a
+//     source — document-wide a[href*="/@"] / a[href*="/channel/"] scans are removed, so
+//     a page with only sidebar anchors stays URL-only instead of stamping e.g.
+//     "Remcosoys Perspective" onto an xQc video; live streams report the video owner.
+{
+  // Self-contained owner-vs-sidebar probe (same shape as scenario 7's runContent):
+  // run the REAL yt-channel.js against a fake DOM + fake location; the reported channel
+  // is read from the message the script would send (null = nothing reported).
+  const runOwner = (selectors, href = "https://www.youtube.com/watch?v=x", opts = {}) => {
+    let sent = null;
+    const listOf = (sel) => {
+      const v = selectors[sel];
+      if (!v) return [];
+      return Array.isArray(v) ? v : [v];
+    };
+    const ctx = {
+      globalThis: {},
+      location: { href },
+      URL,
+      document: {
+        documentElement: {},
+        title: opts.docTitle || "",
+        querySelector: (sel) => listOf(sel)[0] || null,
+        querySelectorAll: (sel) => listOf(sel),
+      },
+      window: {
+        addEventListener: () => {},
+        history: { pushState: () => {}, replaceState: () => {} },
+        ytInitialData: opts.ytInitialData,
+      },
+      MutationObserver: class { constructor(cb) { this.cb = cb; } observe() {} disconnect() {} },
+      setTimeout: () => 0,
+      setInterval: () => 0,
+      clearTimeout: () => {},
+      console: { log() {}, warn() {}, debug() {}, error() {} },
+    };
+    ctx.globalThis.browser = { runtime: { sendMessage: (msg) => { sent = msg; } } };
+    vm.runInNewContext(CS_CODE, ctx);
+    return sent && sent.type === "yt-channel" ? sent.channel : null;
+  };
+  const ytFreshFor = (vid, name, canonical) => ({
+    currentVideoEndpoint: { watchEndpoint: { videoId: vid } },
+    contents: {
+      twoColumnWatchNextResults: {
+        results: {
+          results: {
+            contents: [
+              {
+                videoSecondaryInfoRenderer: {
+                  owner: {
+                    videoOwnerRenderer: {
+                      title: { runs: [{ text: name }] },
+                      navigationEndpoint: {
+                        commandMetadata: { webCommandMetadata: { url: canonical } },
+                      },
+                    },
+                  },
+                },
+              },
+            ],
+          },
+        },
+      },
+    },
+  });
+
+  const watch = "https://www.youtube.com/watch?v=xqclive";
+
+  // a) The wrong-channel bug regression: a page whose ONLY channel anchor is a
+  //    sidebar/related @ anchor (no owner area) must NOT report that sidebar channel.
+  const s1 = runOwner({ "a[href*=\"/@\"]": el("/@RemcosoysPerspective", "Remcosoys Perspective") }, watch);
+  check("owner: sidebar/related @ anchor alone → NO channel (URL-only, not the sidebar)",
+    s1 === null, JSON.stringify(s1));
+
+  // b) A live-chat user anchor is never a source either.
+  const s2 = runOwner({ "yt-live-chat-renderer a[href*=\"/@\"]": el("/@chatter", "Chatter") }, watch);
+  check("owner: live-chat anchor alone → NO channel (URL-only, not the chatter)",
+    s2 === null, JSON.stringify(s2));
+
+  // c) A related-card /channel/ anchor alone is never a source.
+  const s3 = runOwner({ "ytd-compact-video-renderer a[href*=\"/channel/\"]": el("/channel/UCsidebar", "Sidebar Channel") }, watch);
+  check("owner: related-card /channel/ anchor alone → NO channel (URL-only)",
+    s3 === null, JSON.stringify(s3));
+
+  // d) Owner area PRESENT alongside sidebar anchors → the OWNER wins (xQc, not sidebar).
+  const s4 = runOwner({
+    "ytd-video-owner-renderer a[href*=\"/@\"]": el("/@xQc", "xQc"),
+    "a[href*=\"/@\"]": el("/@RemcosoysPerspective", "Remcosoys Perspective"),
+  }, watch);
+  check("owner: owner anchor beats sidebar anchor → xQc (the video's owner)",
+    s4 === "xQc", JSON.stringify(s4));
+
+  // e) Fresh ytInitialData owner beats sidebar DOM anchors (primary is owner-only).
+  const s5 = runOwner(
+    { "a[href*=\"/@\"]": el("/@RemcosoysPerspective", "Remcosoys Perspective") },
+    watch,
+    { ytInitialData: ytFreshFor("xqclive", "xQc", "/@xQc") },
+  );
+  check("owner: fresh ytInitialData owner beats sidebar DOM anchor → xQc",
+    s5 === "xQc", JSON.stringify(s5));
+
+  // f) Stale ytInitialData + sidebar anchor → NO channel (no stale/sidebar leak).
+  const s6 = runOwner(
+    { "a[href*=\"/@\"]": el("/@RemcosoysPerspective", "Remcosoys Perspective") },
+    "https://www.youtube.com/watch?v=NEWVID",
+    { ytInitialData: ytFreshFor("OLDVID", "Stale Channel", "/@stale") },
+  );
+  check("owner: stale ytInitialData + sidebar anchor → NO channel (no leak)",
+    s6 === null, JSON.stringify(s6));
+
+  // g) LIVE stream: the video owner is reported (ytInitialData owner), chat/sidebar
+  //    anchors ignored — for LIVE use the video owner, not the streamer's sidebar.
+  const s7 = runOwner(
+    {
+      "ytd-video-owner-renderer a[href*=\"/@\"]": el("/@xQc", "xQc"),
+      "yt-live-chat-renderer a[href*=\"/@\"]": el("/@chatter", "Chatter"),
+      "a[href*=\"/@\"]": el("/@RemcosoysPerspective", "Remcosoys Perspective"),
+    },
+    "https://www.youtube.com/watch?v=livestream",
+    { ytInitialData: ytFreshFor("livestream", "xQc", "/@xQc") },
+  );
+  check("owner: LIVE stream reports the video owner (xQc), never chat/sidebar",
+    s7 === "xQc", JSON.stringify(s7));
+
+  // h) Live stream with NO ytInitialData but an owner-scoped DOM anchor → owner reported.
+  const s8 = runOwner(
+    {
+      "ytd-video-owner-renderer a[href*=\"/@\"]": el("/@lofigirl", "Lofi Girl"),
+      "yt-live-chat-renderer a[href*=\"/@\"]": el("/@chatter", "Chatter"),
+    },
+    "https://www.youtube.com/watch?v=jfKfPfyJRdk",
+  );
+  check("owner: LIVE stream owner-scoped DOM anchor → owner (no ytInitialData needed)",
+    s8 === "Lofi Girl", JSON.stringify(s8));
 }
 
 console.log(failures === 0 ? "\nsmoke: ALL PASS" : `\nsmoke: ${failures} FAILURE(S)`);

@@ -13,11 +13,15 @@
  *   script lives in the page, re-checks on SPA navigation, and retries as the page
  *   fills in — it lands on real YouTube reliably.
  *
- * SOURCE TIERS (probed LIVE on real youtube.com /watch pages, 2026-12-16):
+ * SOURCE TIERS (probed LIVE on real youtube.com /watch pages, 2026-12-16;
+ * owner-only restriction added 2026-12-17 — see WRONG-CHANNEL BUG below):
  *   0) ytInitialData — PRIMARY (read-only: no network calls, no hooks, no mutation):
  *        contents.twoColumnWatchNextResults.results.results.contents[]
  *          .videoSecondaryInfoRenderer.owner.videoOwnerRenderer.title.runs[].text
- *      → the exact channel NAME ("Rick Astley"). Verified facts on the real page:
+ *      → the VIDEO'S OWN OWNER channel NAME ("Rick Astley", "xQc"). This renderer
+ *      is the primary video's owner card — the sidebar/related rail lives under
+ *      secondaryResults and live chat under its own renderer, so neither can
+ *      supply a name through this path. Verified facts on the real page:
  *        - /watch ytInitialData has NO top-level channelMetadataRenderer / videoDetails
  *          (channelMetadataRenderer.title lives under `metadata` on CHANNEL pages such
  *          as /@RickAstleyYT — NOT on /watch; videoPrimaryInfoRenderer.title.runs is
@@ -34,16 +38,34 @@
  *      On the real page the avatar anchor and the "Videos"/"About" tab links live
  *      OUTSIDE ytd-channel-name, and the hidden tooltip duplicate is NOT inside the
  *      anchor — so this yields the exact NAME ("Rick Astley", "jawed").
- *   2) owner-area @ anchors, ITERATED (#owner / ytd-watch-metadata / document-wide
- *      a[href*="/@"]): the first anchor is the avatar (EMPTY text) — iterate and
- *      take the first with usable text; the subscriber-count suffix is stripped.
- *   3) legacy /channel/ link NAME text, ITERATED — tab links ("Videos", "About")
- *      are rejected by clean().
- *   4) dedicated name elements (#owner-channel-name, #channel-name, ytd-channel-name,
- *      .channel-name) whole text — last resort (doubled phrase collapsed in clean()).
- *   5) the @handle from an anchor's href (no visible text anywhere).
+ *   2) owner-CARD @ anchors, ITERATED (ytd-video-owner-renderer / #owner /
+ *      ytd-watch-metadata — all owner-area containers): the first anchor is the
+ *      avatar (EMPTY text) — iterate and take the first with usable text; the
+ *      subscriber-count suffix is stripped.
+ *   3) legacy /channel/ link NAME text WITHIN the owner containers, ITERATED —
+ *      tab links ("Videos", "About") are rejected by clean().
+ *   4) dedicated owner name elements (#owner-channel-name, #channel-name,
+ *      ytd-channel-name) whole text — last resort (doubled phrase collapsed).
+ *   5) the @handle from an OWNER-scoped anchor's href (no visible text anywhere).
  *   6) the ytInitialData canonical handle (webCommandMetadata.url) — final last
- *      resort when the DOM has no @ anchor at all (freshness-gated like tier 0).
+ *      resort when the DOM has no owner @ anchor at all (freshness-gated like tier 0).
+ *
+ * WRONG-CHANNEL BUG — OWNER ONLY, NEVER SIDEBAR/RELATED/CHAT (verified 2026-12-17):
+ *   a user page showed an xQc video but the tracker stamped a SIDEBAR channel
+ *   ("Remcosoys Perspective"). The only code paths that could read outside the
+ *   video's owner area were the old DOCUMENT-WIDE fallbacks (tier 2's bare
+ *   a[href*="/@"] and tier 3's bare a[href*="/channel/"] scans): on a real
+ *   /watch page those match sidebar/related/live-chat anchors (chat user chips
+ *   link to /@handles, related cards and merchandising shelves carry channel
+ *   links), and the first usable one won whenever the owner area was empty or
+ *   unrendered. FIX: every DOM tier is now OWNER-SCOPED (ytd-video-owner-renderer,
+ *   #owner, ytd-watch-metadata, ytd-channel-name, #channel-name, #owner-channel-name);
+ *   document-wide scans are REMOVED — a page whose owner area yields nothing stays
+ *   URL-only (later re-checks retry) instead of leaking a sidebar channel. The
+ *   primary tier (ytInitialData videoSecondaryInfoRenderer owner) is inherently
+ *   owner-only, and for LIVE streams the video owner is reported (the live chat
+ *   / sidebar can never supply it). The background's executeScript fallback read
+ *   (YT_FALLBACK_READ_CODE) mirrors this restriction exactly.
  *
  * CLEANING (the gate): candidates that are empty, "YouTube", a legacy UC… channel
  * ID, generic tab/site labels ("Videos", "About", "Home", "Live", …), "@"/"-leading
@@ -232,7 +254,14 @@
     ]);
   }
 
-  /** DOM tiers (1–5) — used when ytInitialData is absent/stale or yields nothing. */
+  /** DOM tiers (1–5) — used when ytInitialData is absent/stale or yields nothing.
+   *  OWNER-SCOPED ONLY: every selector is restricted to the video's owner area
+   *  (ytd-video-owner-renderer / #owner / ytd-watch-metadata / ytd-channel-name /
+   *  #channel-name / #owner-channel-name). Document-wide scans are FORBIDDEN —
+   *  on real /watch pages bare a[href*="/@"] / a[href*="/channel/"] also match
+   *  sidebar, related-card and live-chat anchors, and the wrong-channel bug
+   *  ("Remcosoys Perspective" stamped onto an xQc video, 2026-12-17) came from
+   *  exactly those. If the owner area yields nothing the page stays URL-only. */
   function extractDomChannel() {
     // 1) name-element INNER anchor / name string — the exact NAME. The avatar
     //    anchor and the "Videos"/"About" tab links live outside ytd-channel-name,
@@ -244,27 +273,39 @@
       "#channel-name yt-formatted-string",
     ]);
     if (t) return t;
-    // 2) owner-area @ anchors (iterated — skip the empty avatar; subscriber
-    //    count stripped in clean()).
-    t = firstAnchorName(['#owner a[href*="/@"]', 'ytd-watch-metadata a[href*="/@"]', 'a[href*="/@"]']);
+    // 2) owner-card @ anchors (iterated — skip the empty avatar; subscriber
+    //    count stripped in clean()). All containers are owner-area elements.
+    t = firstAnchorName([
+      'ytd-video-owner-renderer a[href*="/@"]',
+      '#owner a[href*="/@"]',
+      'ytd-watch-metadata a[href*="/@"]',
+    ]);
     if (t) return t;
-    // 3) legacy /channel/ link NAME text (iterated — "Videos"/"About" rejected).
-    for (const a of qAll('a[href*="/channel/"]')) {
-      const ct = clean(text(a));
-      if (ct) return ct;
+    // 3) legacy /channel/ link NAME text WITHIN the owner containers (iterated —
+    //    "Videos"/"About" rejected). Never document-wide (sidebar/related leak).
+    for (const sel of [
+      'ytd-video-owner-renderer a[href*="/channel/"]',
+      '#owner a[href*="/channel/"]',
+    ]) {
+      for (const a of qAll(sel)) {
+        const ct = clean(text(a));
+        if (ct) return ct;
+      }
     }
-    // 4) dedicated name elements — whole text, last resort.
-    for (const sel of ["#owner-channel-name", "#channel-name", "ytd-channel-name", ".channel-name"]) {
+    // 4) dedicated owner name elements — whole text, last resort.
+    for (const sel of ["#owner-channel-name", "#channel-name", "ytd-channel-name"]) {
       const nt = clean(text(q(sel)));
       if (nt) return nt;
     }
-    // 5) last resort: the @handle from an anchor's href — still name-like.
+    // 5) last resort: the @handle from an OWNER-scoped anchor's href — still
+    //    name-like. (The old document-wide a[href*="/@"] entry is removed: it is
+    //    the sidebar/related/chat leak.)
     const hrefSels = [
       'ytd-channel-name a[href*="/@"]',
       "#channel-name a",
+      'ytd-video-owner-renderer a[href*="/@"]',
       '#owner a[href*="/@"]',
       'ytd-watch-metadata a[href*="/@"]',
-      'a[href*="/@"]',
     ];
     for (const sel of hrefSels) {
       const a = q(sel);

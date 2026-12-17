@@ -7,17 +7,40 @@
  * `api = globalThis.browser ?? globalThis.chrome` picks the right namespace.
  *
  * Tracking model (ActivityWatch aw-watcher-web style, plan.md §3.3):
- *   - Event-driven: tabs.onActivated + tabs.onUpdated (active tab only), plus a
- *     60 s alarm that re-checks the active tab and retries buffered events. Tab
- *     activation also records the window id it happened in (E7 hardening) so
- *     every re-check queries THAT window's active tab — never a stale window.
- *   - Per-tab "current page" state: when the active tab or its URL changes, the
- *     previous event is closed (duration = now - start) and a new one opens.
+ *   - Event-driven: tabs.onActivated + tabs.onUpdated (tracked tabs only), plus a
+ *     60 s alarm that re-checks and retries buffered events. Tab activation also
+ *     records the window id it happened in (E7 hardening) so every re-check queries
+ *     THAT window's active tab — never a stale window.
+ *   - CONCURRENT MULTI-TAB TRACKING (FIX 2 — verified scenario: a YouTube video
+ *     playing in one tab WHILE Twitter/Reddit is scrolled in another): the tracked
+ *     set is the FOCUSED TAB PLUS EVERY TAB WITH AUDIBLE AUDIO (playing video).
+ *     Both count — summed per day by the agent/server, which aggregates the events
+ *     per site. Mechanism (efficient, no polling storms):
+ *       - syncTabs() (the single sync pass, run on activation / focus change /
+ *         URL-title change / the 30 s heartbeat timer / the 60 s alarm) computes
+ *         the desired set = {active tab} ∪ {tabs.query({audible:true})} and
+ *         reconciles per-tab state against it: tabs that lost BOTH focus and
+ *         audio close their segment; new tabs open one; url/title changes close +
+ *         reopen; unchanged tabs heartbeat when due. A tab that LOSES FOCUS BUT
+ *         STAYS AUDIBLE keeps its segment OPEN; when it CLOSES (tabs.onRemoved)
+ *         its segment closes with its exact duration.
+ *       - Audible state is NOT reported by tabs.onUpdated, so audible tabs are
+ *         DISCOVERED by tabs.query({audible:true}) inside every sync pass — event
+ *         driven (activation/focus/URL changes) + the 30 s timer + the 60 s alarm.
+ *         Worst-case discovery latency for a background tab that starts playing is
+ *         ≤60 s; tab switches discover it immediately. No polling storms: one
+ *         cheap query pair per sync, heartbeats gated at 30 s.
+ *       - Every concurrently-active tab emits its OWN web events (its own
+ *         url/title/detail/browser + its own open/close segment with its own
+ *         timestamp), so the agent/server sums per-site across concurrent tabs.
+ *   - Per-tab "current page" state: when a tracked tab opens or its URL changes,
+ *     its previous event is closed (duration = now - start) and a new one opens.
  *     URL changes are debounced ~500 ms to absorb URL-bar typing churn.
  *   - Heartbeats re-send {timestamp_ms: page_start, duration_ms: elapsed,
  *     data:{url,title,browser}} with the SAME timestamp+data, so the agent's
- *     merge-on-ingest folds them into ONE growing event instead of spamming rows. Sent on
- *     state change, on the 60 s alarm, and at most every 30 s while active.
+ *     merge-on-ingest folds them into ONE growing event instead of spamming rows.
+ *     Sent on state change, on the 30 s pass and on the 60 s alarm — for EVERY
+ *     tracked tab (focused + audible), each at most every 30 s.
  *   - DETAIL EXTRACTION (content script): youtube.com/watch URLs carry no channel
  *     handle, so server-side URL enrichment yields site-only there. A CONTENT SCRIPT
  *     (yt-channel.js, registered in both manifests for youtube.com/*) reads the channel
@@ -43,7 +66,7 @@
  *     recover detail for a /watch page whose open event still lacks detail:
  *     (a) the content-script message, (b) MESSAGE-INDEPENDENT STORAGE HANDOFF — the
  *     content script writes {url, channel, detail_kind, ts} to storage.local
- *     `yt_channel`; this is read at openPage, on the ~10 s pass and on the 60 s
+ *     `yt_channel`; this is read at openTab, on the ~10 s pass and on the 60 s
  *     alarm, and attached when its url matches the open page (host+path+v=) — so
  *     attachment works even when runtime.sendMessage fails (Firefox/Librewolf), and
  *     (c) the executeScript fallback read, retried by a DEDICATED ~10 s timer
@@ -132,7 +155,14 @@ const DETAIL_RETRY_INTERVAL_MS = 10_000; // fallback/handoff retry cadence until
 const DEVICE_ALIGN_INTERVAL_MS = 300_000; // generated device-id re-check cadence: every few minutes
 
 // --- persistent state (survives MV3 service-worker termination) -------------
-let state = null;      // { tabId, url, title, startMs, lastSentAt, detail?, detailKind?, pendingDetail?, openSeq? } | null
+// Per-tab state map (FIX 2 — concurrent tracking): tabId -> open page state for
+// EVERY concurrently-active tab (the focused tab PLUS any tab with audible audio).
+// Each entry carries its own url/title/detail + open segment (startMs), so
+// concurrent tabs emit independent event streams that the agent/server sums per
+// site. Persisted as {states:{tabId:state}, queue}; the legacy single-`state`
+// shape is migrated on load (see loadState).
+// state shape: { tabId, url, title, startMs, lastSentAt, detail?, detailKind?, pendingDetail?, openSeq? }
+let states = {};     // tabId -> open page state (concurrent: focused + audible tabs)
 let queue = [];        // events awaiting delivery, oldest first
 let sendChain = Promise.resolve(); // serialized POST chain -> order preserved
 let workChain = Promise.resolve(); // serializes event handling (no state races)
@@ -142,8 +172,9 @@ let backoffMs = 1_000;
 let debounceTimer = null;
 let heartbeatTimer = null;
 let focused = true; // browser-window focus: assumed until a blur event / startup probe proves otherwise
-let forceFirstEmit = false; // E5: worker restarted while a detail-hold was pending — the
-                           // page's FIRST event must be emitted at once, not heartbeat-gated
+// E5 (per-tab): a worker restart can leave several tabs' detail-holds pending at once,
+// so each cleared state carries its OWN forceFirst flag (set at startup, consumed in
+// syncTabs) - every held page's first event emits immediately, not just one tab's.
 let lastFocusedWindowId = null; // E7: windowId-driven tab queries — `currentWindow` in a
                                // background/service-worker context is flaky across browsers
                                // (no caller window; resolves to "last focused" inconsistently),
@@ -359,7 +390,7 @@ function ingestRequest(batch) {
 
 function saveState() {
   try {
-    api.storage.local.set({ timeTrackerState: JSON.stringify({ state, queue }) });
+    api.storage.local.set({ timeTrackerState: JSON.stringify({ states, queue }) });
   } catch (err) {
     console.warn("time-tracker: storage write failed", err);
   }
@@ -373,8 +404,13 @@ function loadState() {
         try {
           const parsed = JSON.parse(raw);
           if (parsed && typeof parsed === "object") {
-            state = parsed.state || null;
             queue = Array.isArray(parsed.queue) ? parsed.queue : [];
+            if (parsed.states && typeof parsed.states === "object") {
+              states = parsed.states; // FIX 2: per-tab map (focused + audible tabs)
+            } else if (parsed.state && typeof parsed.state === "object") {
+              // Legacy single-tab persistence (older version) → migrate into the map.
+              states = { [parsed.state.tabId]: parsed.state };
+            }
           }
         } catch (err) {
           console.warn("time-tracker: corrupt storage, resetting");
@@ -485,7 +521,7 @@ function flushQueue() {
 // duplicate). At the deadline a one-shot tabs.executeScript fallback read recovers detail
 // on re-opens (finding 4); attach is guarded against late messages from older pages
 // (finding 6 — url match, openSeq fallback). A MESSAGE-INDEPENDENT storage handoff
-// (storage.local `yt_channel` written by the content script) is read at openPage and on
+// (storage.local `yt_channel` written by the content script) is read at openTab and on
 // every ~10 s pass / alarm — attachment does not depend on runtime.sendMessage.
 
 // Table-driven: an entry fires only when its host matches AND needsDetail(pathname).
@@ -557,8 +593,11 @@ function detailMessageMatches(msgUrl, stateUrl) {
 
 /** Attach a channel detail supplied by the yt-channel.js content script (or the
  *  background's fallback read) to the CURRENT open web event for that tab —
- *  merge-safe. The hold-first-event logic in openPage() keeps the page's FIRST event
- *  pending until detail arrives (or times out), so every event of the page carries
+ *  merge-safe. FIX 2: the open event lives in the PER-TAB states map (focused +
+ *  audible tabs tracked concurrently), so the lookup is by tabId — a background
+ *  (audible, unfocused) YouTube tab attaches detail exactly like a focused one.
+ *  The hold-first-event logic in openTab() keeps each page's FIRST event pending
+ *  until detail arrives (or times out), so every event of the page carries
  *  identical data and merge-on-ingest folds them into ONE row.
  *  Guarded (finding 6) so a LATE message from an older video can't stamp the wrong
  *  channel onto a newer page — but RELAXED so legitimate messages aren't dropped:
@@ -579,28 +618,30 @@ function detailMessageMatches(msgUrl, stateUrl) {
  *     no longer held — heartbeats resume and the release timer becomes a no-op. */
 function attachChannelDetail(tabId, channel, msgUrl, seqAtReceipt) {
   const detail = typeof channel === "string" ? channel.trim() : "";
-  if (!detail || !state || state.tabId !== tabId) return;
+  if (!detail) return;
+  const st = states[tabId]; // FIX 2: per-tab state (focused or audible tab)
+  if (!st) return;
   if (msgUrl) {
-    if (!detailMessageMatches(msgUrl, state.url)) return; // genuinely cross-page — skip
+    if (!detailMessageMatches(msgUrl, st.url)) return; // genuinely cross-page — skip
   } else if (seqAtReceipt === null) {
     // E4: NO state existed at receipt — the message predates any open page; it must
     // never stamp a page opened afterwards.
     return;
-  } else if (state.openSeq != null && state.openSeq !== seqAtReceipt) {
+  } else if (st.openSeq != null && st.openSeq !== seqAtReceipt) {
     // Newer page opened since receipt → stale. (state.openSeq == null: rehydrated
     // state without openSeq — the seq check can't run → accept, see above.)
     return;
   }
-  if (state.detail) return; // already attached — keep the first clean value
-  if (!isYouTubeWatch(state.url)) return; // only YouTube /watch pages carry a channel here
-  state.detail = detail;
-  state.detailKind = "channel";
-  state.pendingDetail = false; // first event no longer held — heartbeats resume
+  if (st.detail) return; // already attached — keep the first clean value
+  if (!isYouTubeWatch(st.url)) return; // only YouTube /watch pages carry a channel here
+  st.detail = detail;
+  st.detailKind = "channel";
+  st.pendingDetail = false; // first event no longer held — heartbeats resume
   saveState();
   // Re-emit the open event WITH detail so the row ends up carrying it. Same timestamp +
   // now-complete data: heartbeats/enqueues for this page coalesce on identical data, and
   // merge-on-ingest folds the re-emitted event into the existing row (no duplicate).
-  enqueueEvent({ timestamp_ms: state.startMs, duration_ms: Math.max(0, Date.now() - state.startMs), data: eventData(state) });
+  enqueueEvent({ timestamp_ms: st.startMs, duration_ms: Math.max(0, Date.now() - st.startMs), data: eventData(st) });
 }
 
 // --- page state transitions --------------------------------------------------
@@ -620,9 +661,14 @@ function eventData(state) {
   return data;
 }
 
-function closeCurrent(now) {
-  if (!state || state.startMs == null) return;
-  const { startMs, lastSentAt } = state;
+/** Close ONE tab's open segment (FIX 2: per-tab). Called when the tab lost BOTH
+ *  focus and audio (no longer concurrently active), when its URL/title changed
+ *  (close + reopen), when its tab was removed, or when the browser lost focus
+ *  (all segments close — the away time isn't counted). */
+function closeTab(tabId, now) {
+  const st = states[tabId];
+  if (!st || st.startMs == null) return;
+  const { startMs, lastSentAt } = st;
   let end = now;
   // If heartbeats stopped a while ago (worker killed / browser closed), don't
   // claim time beyond the last known-alive moment + a small tail.
@@ -630,8 +676,9 @@ function closeCurrent(now) {
   if (now - lastAlive > STALE_GAP_MS) {
     end = Math.min(end, lastAlive + STALE_TAIL_MS);
   }
-  const data = eventData(state); // carries detail when the page had one
-  state = null;
+  const data = eventData(st); // carries detail when the page had one
+  delete states[tabId];
+  detailObtained.delete(tabId); // a re-open of this tab starts a fresh detail budget
   saveState();
   enqueueEvent({ timestamp_ms: startMs, duration_ms: Math.max(0, end - startMs), data });
 }
@@ -641,13 +688,18 @@ function closeCurrent(now) {
 // This recovers detail on RE-OPENS (focus-regain / title-change / worker-restart) where
 // the content script won't re-report for an already-reported URL, and on first opens
 // whose DOM wasn't ready by the deadline. MIRRORS yt-channel.js's tiers EXACTLY
-// (verified on real /watch pages, 2026-12-16):
+// (verified on real /watch pages, 2026-12-16; owner-only restriction 2026-12-17):
 //   0) ytInitialData PRIMARY — videoSecondaryInfoRenderer.owner.videoOwnerRenderer.title
-//      (the exact channel name; /watch ytInitialData has NO top-level channelMetadataRenderer
+//      (the VIDEO'S OWN OWNER name; /watch ytInitialData has NO top-level channelMetadataRenderer
 //      / videoDetails). FRESHNESS-GATED: ytInitialData is FROZEN on SPA navigation, so it
 //      is trusted only when currentVideoEndpoint.watchEndpoint.videoId === the URL's v=.
-//   1-5) DOM tiers: name-element INNER anchor, iterated owner/@ anchors (first is the EMPTY
-//      avatar), legacy /channel/ NAME text, dedicated name elements, href @handle.
+//   1-5) DOM tiers — OWNER-SCOPED ONLY (ytd-video-owner-renderer / #owner /
+//      ytd-watch-metadata / ytd-channel-name / #channel-name / #owner-channel-name):
+//      name-element INNER anchor, iterated owner-card @ anchors (first is the EMPTY
+//      avatar), owner-container /channel/ NAME text, dedicated name elements, href
+//      @handle. Document-wide scans are REMOVED here too — they match sidebar/
+//      related/live-chat anchors and caused the wrong-channel bug (2026-12-17);
+//      a page with no usable owner area stays URL-only.
 //   6) ytInitialData canonical handle — final last resort.
 // Cleaning gate unchanged: generic-label ("Videos", "About", "Home", "Live", …), "YouTube",
 // UC…-ID and "@"/"/"-junk rejected; subscriber-count suffix and exact doubled-phrase stripped.
@@ -705,16 +757,20 @@ const YT_FALLBACK_READ_CODE = `(() => {
   let t = "";
   if (ytFresh) { const o = ytOwner(); if (o) t = clean(o.title); }
   if (t) return t;
+  // DOM tiers — OWNER-SCOPED ONLY (no document-wide scans: sidebar/related/chat
+  // anchors must never supply the channel; mirrors yt-channel.js exactly).
   t = firstAnchorName(['ytd-channel-name a[href*="/@"]', "#channel-name a", "ytd-channel-name yt-formatted-string", "#channel-name yt-formatted-string"]);
   if (t) return t;
-  t = firstAnchorName(['#owner a[href*="/@"]', 'ytd-watch-metadata a[href*="/@"]', 'a[href*="/@"]']);
+  t = firstAnchorName(['ytd-video-owner-renderer a[href*="/@"]', '#owner a[href*="/@"]', 'ytd-watch-metadata a[href*="/@"]']);
   if (t) return t;
-  for (const a of qAll('a[href*="/channel/"]')) { const ct = clean(text(a)); if (ct) return ct; }
-  for (const sel of ["#owner-channel-name", "#channel-name", "ytd-channel-name", ".channel-name"]) {
+  for (const sel of ['ytd-video-owner-renderer a[href*="/channel/"]', '#owner a[href*="/channel/"]']) {
+    for (const a of qAll(sel)) { const ct = clean(text(a)); if (ct) return ct; }
+  }
+  for (const sel of ["#owner-channel-name", "#channel-name", "ytd-channel-name"]) {
     const nt = clean(text(q(sel)));
     if (nt) return nt;
   }
-  const hrefSels = ['ytd-channel-name a[href*="/@"]', "#channel-name a", '#owner a[href*="/@"]', 'ytd-watch-metadata a[href*="/@"]', 'a[href*="/@"]'];
+  const hrefSels = ['ytd-channel-name a[href*="/@"]', "#channel-name a", 'ytd-video-owner-renderer a[href*="/@"]', '#owner a[href*="/@"]', 'ytd-watch-metadata a[href*="/@"]'];
   for (const sel of hrefSels) {
     const a = q(sel);
     const m = a ? /\\/@([^/?#]+)/.exec(a.getAttribute("href") || "") : null;
@@ -803,41 +859,55 @@ const detailObtained = new Map(); // tabId -> openSeq of the page whose read yie
 let detailReadInFlight = false;   // one read at a time — timer pass and alarm don't stack
 
 async function maybeRetryDetailRead() {
-  if (!state || !isYouTubeWatch(state.url)) return;
-  if (state.detail || state.pendingDetail) return; // detail present, or the hold owns the read
-  const seq = state.openSeq;
-  if (detailObtained.get(state.tabId) === seq) return; // this page already yielded a channel
-  const tabId = state.tabId;
-  const url = state.url;
-  // Path (b): the storage handoff — message-independent.
-  const handoff = await readChannelHandoff();
-  if (handoff) {
-    attachChannelDetail(tabId, handoff.channel, handoff.url, seq);
-    if (state && state.tabId === tabId && state.detail) {
-      detailObtained.set(tabId, seq); // attached → stop retrying for this page
-      return;
+  // FIX 2: retry EVERY tracked /watch tab (focused or audible background tab) —
+  // each tab's recovery is independent (per-tab executeScript read, per-tab
+  // detailObtained). The storage handoff is a single slot: its url-match guard
+  // attaches only to the tab whose page matches, so a handoff from another video
+  // never stamps the wrong tab.
+  for (const key of Object.keys(states)) {
+    const tabId = Number(key);
+    const st = states[tabId];
+    if (!st || !isYouTubeWatch(st.url)) continue;
+    if (st.detail || st.pendingDetail) continue; // detail present, or the hold owns the read
+    const seq = st.openSeq;
+    if (detailObtained.get(tabId) === seq) continue; // this page already yielded a channel
+    const url = st.url;
+    // Path (b): the storage handoff — message-independent.
+    const handoff = await readChannelHandoff();
+    if (handoff) {
+      attachChannelDetail(tabId, handoff.channel, handoff.url, seq);
+      if (states[tabId] && states[tabId].detail) {
+        detailObtained.set(tabId, seq); // attached → stop retrying for this page
+        continue;
+      }
     }
+    // Path (c): the executeScript fallback read (per-tab).
+    if (detailReadInFlight) continue;
+    detailReadInFlight = true;
+    let channel = null;
+    try {
+      channel = await readDetailFallback(tabId, url);
+    } finally {
+      detailReadInFlight = false;
+    }
+    if (!channel) continue; // nothing readable yet — a later pass retries
+    // A channel was obtained: attach it to the open event (guard: same tab + same page →
+    // accepted; a mid-read navigation makes the guard reject the stamp) and stop retrying
+    // for THIS page instance. attachChannelDetail re-emits same timestamp + data+detail.
+    attachChannelDetail(tabId, channel, url, seq);
+    detailObtained.set(tabId, seq);
   }
-  // Path (c): the executeScript fallback read.
-  if (detailReadInFlight) return;
-  detailReadInFlight = true;
-  let channel = null;
-  try {
-    channel = await readDetailFallback(tabId, url);
-  } finally {
-    detailReadInFlight = false;
-  }
-  if (!channel) return; // nothing readable yet — a later pass retries
-  // A channel was obtained: attach it to the open event (guard: same tab + same page →
-  // accepted; a mid-read navigation makes the guard reject the stamp) and stop retrying
-  // for THIS page instance. attachChannelDetail re-emits same timestamp + data+detail.
-  attachChannelDetail(tabId, channel, url, seq);
-  detailObtained.set(tabId, seq);
 }
 
 // Dedicated ~10 s retry driver: the 30 s heartbeat pass / 60 s alarm are too slow for
 // the Librewolf attach failure — a detail-less /watch page recovers within ~10 s once
 // a path starts succeeding. maybeRetryDetailRead's guards make idle passes cheap.
+// FIX 2: EVERY tracked /watch tab is retried (focused or audible background tab);
+// each tab's read is its own executeScript (per-tab), so concurrent YouTube tabs
+// each recover their own detail. NOTE: the storage handoff (`yt_channel`) is a
+// single slot (last write wins) — with several /watch tabs open its url-match guard
+// ensures only the MATCHING tab attaches; the per-tab executeScript read is the
+// reliable per-tab path for the others.
 let detailRetryTimer = null;
 function startDetailRetryTimer() {
   if (detailRetryTimer) clearTimeout(detailRetryTimer);
@@ -850,25 +920,27 @@ function startDetailRetryTimer() {
 
 let openSeq = 0; // monotonic guard — stale async detail reads can't touch newer state
 
-function openPage(tab, now) {
+/** Open ONE tab's page segment (FIX 2: per-tab, concurrent with other tracked tabs). */
+function openTab(tab, now) {
   const seq = ++openSeq;
-  forceFirstEmit = false; // a fresh open emits its own first event — the restart flag is moot
-  state = {
+  // A fresh open emits its own first event (immediately, or when its detail arrives) —
+  // no forced-emit flag needed; the per-state forceFirst (E5 restart) starts unset.
+  states[tab.id] = {
     tabId: tab.id, url: tab.url, title: tab.title || "", startMs: now, lastSentAt: now,
     detail: null, detailKind: null, pendingDetail: false, openSeq: seq,
   };
   const site = domDetailFor(tab.url);
   if (!site) {
     saveState();
-    enqueueEvent({ timestamp_ms: now, duration_ms: 0, data: eventData(state) });
+    enqueueEvent({ timestamp_ms: now, duration_ms: 0, data: eventData(states[tab.id]) });
     return;
   }
   // Detail comes from the yt-channel.js CONTENT SCRIPT (it reads the page DOM and sends
   // {type:"yt-channel", channel, url}). Hold the FIRST event until detail arrives or times
   // out so every event of this page carries identical data and merge-on-ingest folds them
   // into one row. Heartbeats are suppressed while held; if the worker dies mid-hold,
-  // startup clears pendingDetail and handleActiveTab emits the first event URL-only.
-  state.pendingDetail = true;
+  // startup clears pendingDetail and syncTabs emits the first event URL-only.
+  states[tab.id].pendingDetail = true;
   saveState();
   // Path (b) at OPEN: the content script may have already written the channel to
   // storage.local `yt_channel` (message-independent) — read it now and attach when
@@ -878,81 +950,119 @@ function openPage(tab, now) {
     if (h) attachChannelDetail(tab.id, h.channel, h.url, seq);
   });
   setTimeout(async () => {
-    if (!state || state.tabId !== tab.id || state.url !== tab.url || state.openSeq !== seq || !state.pendingDetail) return;
+    const st = states[tab.id];
+    if (!st || st.url !== tab.url || st.openSeq !== seq || !st.pendingDetail) return;
     // Deadline reached with no content-script message yet. Before releasing URL-only,
     // one-shot fallback DOM read (finding 4) — recovers detail on re-opens (focus-regain
     // / title-change / worker-restart) where the content script won't re-report for an
     // already-reported URL, and on slow first renders.
     const detail = isYouTubeWatch(tab.url) ? await readDetailFallback(tab.id, tab.url) : null;
-    if (!state || state.tabId !== tab.id || state.url !== tab.url || state.openSeq !== seq || !state.pendingDetail) return;
+    const st2 = states[tab.id];
+    if (!st2 || st2.url !== tab.url || st2.openSeq !== seq || !st2.pendingDetail) return;
     if (detail) {
-      state.detail = detail;
-      state.detailKind = "channel";
+      st2.detail = detail;
+      st2.detailKind = "channel";
     }
     // Release the first event (with detail when the fallback found one, else URL-only)
     // so the row still lands.
-    state.pendingDetail = false;
+    st2.pendingDetail = false;
     saveState();
-    enqueueEvent({ timestamp_ms: now, duration_ms: Math.max(0, Date.now() - now), data: eventData(state) });
+    enqueueEvent({ timestamp_ms: now, duration_ms: Math.max(0, Date.now() - now), data: eventData(st2) });
   }, DETAIL_EXTRACT_TIMEOUT_MS);
 }
 
-/** Heartbeat for the open page. force=true bypasses the 30 s gate (E5: the forced
- *  first emit after a worker restart). Returns true when an event was enqueued.
+/** Heartbeat for ONE tracked tab's open page (FIX 2: called for every concurrently-
+ *  active tab — focused + audible). force=true bypasses the 30 s gate (E5: the
+ *  forced first emit after a worker restart). Returns true when an event was enqueued.
  *  E3: never emit a negative duration — skip when now < startMs, clamp to 0. */
-function maybeHeartbeat(now, force) {
-  if (!state || state.startMs == null) return false;
-  if (state.pendingDetail) return false; // first event still held for the content-script detail
-  if (!force && now - state.lastSentAt < HEARTBEAT_MIN_INTERVAL_MS) return false; // at most every 30 s
-  if (now < state.startMs) return false; // clock skew / stale state — skip, never a negative-duration 400 loop
-  state.lastSentAt = now;
+function maybeHeartbeat(st, now, force) {
+  if (!st || st.startMs == null) return false;
+  if (st.pendingDetail) return false; // first event still held for the content-script detail
+  if (!force && now - st.lastSentAt < HEARTBEAT_MIN_INTERVAL_MS) return false; // at most every 30 s
+  if (now < st.startMs) return false; // clock skew / stale state — skip, never a negative-duration 400 loop
+  st.lastSentAt = now;
   saveState();
-  enqueueEvent({ timestamp_ms: state.startMs, duration_ms: Math.max(0, now - state.startMs), data: eventData(state) });
+  enqueueEvent({ timestamp_ms: st.startMs, duration_ms: Math.max(0, now - st.startMs), data: eventData(st) });
   return true;
 }
 
-/** Single source of truth for "what is the active tab right now".
- *  E7: query by the last-known window id when we have one (deterministic across
- *  Firefox/Gecko + Chromium background/service-worker contexts); `currentWindow`
- *  is only the fallback for when no window id is known (no windows API). */
-async function handleActiveTab() {
-  if (!focused) return; // browser unfocused (user away): no (re)opening until focus returns
+/** Single source of truth for "what is concurrently active right now" (FIX 2):
+ *  the FOCUSED TAB PLUS EVERY TAB WITH AUDIBLE AUDIO (playing video). Both count —
+ *  the agent/server sums the per-tab event streams per site, so a YouTube video
+ *  playing in one tab while Twitter/Reddit is scrolled in another yields BOTH
+ *  rows for the day.
+ *  Reconciliation per sync pass:
+ *   - tabs that lost BOTH focus and audio → their segment CLOSES (exact duration);
+ *   - a tab that lost focus but STAYS AUDIBLE → its segment stays OPEN;
+ *   - new concurrent tabs → open a segment; url/title changes → close + reopen;
+ *   - unchanged tabs → heartbeat when due (30 s gate, every tracked tab).
+ *  Efficiency: tabs.onUpdated does NOT report audible changes, so audible tabs are
+ *  discovered by tabs.query({audible:true}) inside this pass — which runs on
+ *  activation / focus change / tracked-tab URL-title change (debounced) / the 30 s
+ *  heartbeat timer / the 60 s alarm. Two cheap queries per pass, heartbeats gated:
+ *  no polling storms.
+ *  E7: the focused-tab query targets the last-known window id when we have one
+ *  (deterministic across Firefox/Gecko + Chromium background/service-worker
+ *  contexts); `currentWindow` is only the fallback for when no window id is known
+ *  (no windows API). The audible query is window-agnostic — audio is being
+ *  consumed regardless of which window has focus. */
+async function syncTabs() {
+  if (!focused) return; // browser unfocused (user away): segments closed on blur, nothing to sync
   const now = Date.now();
+  // Audible tabs first (window-agnostic), focused tab last so the last recorded
+  // query stays windowId-driven (E7 observability).
+  let audibleTabs = [];
+  try {
+    audibleTabs = (await api.tabs.query({ audible: true })) || [];
+  } catch (err) {
+    audibleTabs = []; // query failure → focused-tab tracking still works
+  }
   const query = lastFocusedWindowId != null
     ? { active: true, windowId: lastFocusedWindowId }
     : { active: true, currentWindow: true };
-  const tabs = await api.tabs.query(query);
-  const tab = tabs && tabs[0];
-  if (!tab || !isTrackable(tab.url)) {
-    closeCurrent(now); // internal page / no window -> stop tracking
-    return;
+  const focusedTabs = await api.tabs.query(query);
+  const focusedTab = focusedTabs && focusedTabs[0];
+  // Desired concurrent set: focused tab ∪ audible tabs (deduped — a focused tab
+  // that plays audio appears once). Internal pages (about:/chrome:…) never enter.
+  const desired = new Map();
+  if (focusedTab && isTrackable(focusedTab.url)) desired.set(focusedTab.id, focusedTab);
+  for (const t of audibleTabs) {
+    if (t && isTrackable(t.url)) desired.set(t.id, t);
   }
-  const title = tab.title || "";
-  if (state && state.tabId === tab.id && state.url === tab.url) {
-    if (state.title !== title) {
-      // Title changed: close + reopen so heartbeat-merge data stays consistent.
-      closeCurrent(now);
-      openPage(tab, now);
+  // Close segments for tabs no longer concurrently active (lost focus AND audio,
+  // or became internal pages / closed).
+  for (const key of Object.keys(states)) {
+    const id = Number(key);
+    if (!desired.has(id)) closeTab(id, now);
+  }
+  // Open / advance segments for the desired set.
+  for (const [tabId, tab] of desired) {
+    const st = states[tabId];
+    const title = tab.title || "";
+    if (!st) {
+      openTab(tab, now);
+    } else if (st.url !== tab.url || st.title !== title) {
+      // URL or title changed: close + reopen so heartbeat-merge data stays consistent.
+      closeTab(tabId, now);
+      openTab(tab, now);
     } else {
-      // Same page: extend the growing event if due. E5 — the forced first emit
-      // after a worker restart bypasses the 30 s gate; the flag survives until an
-      // emit actually happens.
-      if (maybeHeartbeat(now, forceFirstEmit)) forceFirstEmit = false;
+      // Same page: extend the growing event if due. E5 (per-tab) — a forced first emit
+      // after a worker restart bypasses the 30 s gate for THIS tab; the per-state flag
+      // survives until this tab's emit actually happens (other tabs keep their own).
+      if (maybeHeartbeat(st, now, st.forceFirst)) st.forceFirst = false;
     }
-  } else {
-    closeCurrent(now);
-    openPage(tab, now);
   }
 }
 
 // --- window-focus tracking (leave/return precision) -----------------------------
 // tabs.onActivated only fires for tab changes INSIDE browser windows — switching to a
-// desktop app and back can fire NOTHING, so the row would keep heartbeating across the
+// desktop app and back can fire NOTHING, so the rows would keep heartbeating across the
 // excursion and never resume on return. windows.onFocusChanged fires in both browsers
-// (Firefox/Gecko and Chromium): on LOSS (windowId -1) the current row closes with its
-// exact duration and (re)opening is suppressed until focus returns; on REGAIN
-// (windowId >= 0, also window-to-window switches inside the browser) the active tab's
-// page reopens as a fresh event. handleActiveTab reconciles against existing state, so
+// (Firefox/Gecko and Chromium): on LOSS (windowId -1) ALL open segments close with
+// their exact durations (the away time isn't counted — including audible background
+// tabs) and (re)opening is suppressed until focus returns; on REGAIN (windowId >= 0,
+// also window-to-window switches inside the browser) syncTabs reopens the focused tab
+// AND any audible tab as fresh events. syncTabs reconciles against existing state, so
 // duplicate focus/activation events never double-open. The agent side already closes its
 // app row on leaving the browser (event-driven foreground capture) and cancel-out
 // dedupes any residual overlap — leave/return is precise end-to-end.
@@ -972,16 +1082,20 @@ function seedFocus() {
 
 function handleWindowFocusChanged(windowId) {
   if (windowId == null || windowId < 0) {
-    // Browser LOST focus (user switched to another app/window): close the row now so
-    // the away time isn't counted; suppress (re)opening until focus returns.
+    // Browser LOST focus (user switched to another app/window): close ALL open
+    // segments now (focused + audible) so the away time isn't counted; suppress
+    // (re)opening until focus returns.
     focused = false;
-    schedule(() => closeCurrent(Date.now()));
+    schedule(() => {
+      const now = Date.now();
+      for (const key of Object.keys(states)) closeTab(Number(key), now);
+    });
   } else {
-    // Focus REGAINED (or moved between browser windows): reopen for the active tab —
-    // a fresh event (duration 0); reconciliation prevents duplicate opens.
+    // Focus REGAINED (or moved between browser windows): reopen the focused tab AND
+    // any audible tab — fresh events (duration 0); reconciliation prevents duplicates.
     focused = true;
     if (typeof windowId === "number" && windowId >= 0) lastFocusedWindowId = windowId; // E7
-    schedule(handleActiveTab);
+    schedule(syncTabs);
   }
 }
 
@@ -1004,7 +1118,7 @@ function scheduleRecheck() {
   if (debounceTimer) clearTimeout(debounceTimer);
   debounceTimer = setTimeout(() => {
     debounceTimer = null;
-    schedule(handleActiveTab);
+    schedule(syncTabs);
   }, URL_DEBOUNCE_MS);
 }
 
@@ -1012,13 +1126,15 @@ function startHeartbeatTimer() {
   // Best-effort 30 s cadence while this context stays alive (reliable in the
   // Firefox background script; in Chromium the service worker may be killed —
   // the 60 s alarm then guarantees at least one heartbeat per minute).
-  // Each pass ALSO retries the detail read for a detail-less /watch page (the
-  // intermittent-missing-detail fix): heartbeat + alarm are the retry drivers.
+  // Each pass is a full syncTabs: heartbeats for EVERY concurrently-active tab
+  // (focused + audible) + an audible re-check (a background tab that started
+  // playing is discovered here within ≤30 s) + the detail retry for detail-less
+  // /watch pages. One cheap query pair per pass — no polling storms.
   if (heartbeatTimer) clearTimeout(heartbeatTimer);
   heartbeatTimer = setTimeout(async () => {
     heartbeatTimer = null;
     schedule(async () => {
-      maybeHeartbeat(Date.now());
+      await syncTabs();
       await maybeRetryDetailRead();
     });
     startHeartbeatTimer();
@@ -1027,10 +1143,10 @@ function startHeartbeatTimer() {
 
 function onAlarm() {
   schedule(async () => {
-    await handleActiveTab(); // re-check active tab + heartbeat if due
-    pump();                  // retry buffered events (backoff may have expired)
+    await syncTabs();              // re-check concurrent tabs (focused + audible) + heartbeat if due
+    pump();                        // retry buffered events (backoff may have expired)
     await maybeRealignDeviceId(false); // periodic device-id re-check (finding 10, rate-limited)
-    await maybeRetryDetailRead(); // 60 s alarm: retry detail read for detail-less /watch pages
+    await maybeRetryDetailRead();  // 60 s alarm: retry detail read for detail-less /watch pages
   });
 }
 
@@ -1044,28 +1160,39 @@ api.tabs.onActivated.addListener((activeInfo) => schedule(async () => {
   if (activeInfo && typeof activeInfo.windowId === "number" && activeInfo.windowId >= 0) {
     lastFocusedWindowId = activeInfo.windowId;
   }
-  await handleActiveTab();
+  await syncTabs(); // reconcile the concurrent set (focused tab + audible tabs)
 }));
 
 api.tabs.onUpdated.addListener((tabId, changeInfo) => {
-  if (!state || tabId !== state.tabId) return; // only the tracked (active) tab
+  // FIX 2: any TRACKED tab (focused OR audible background) — a URL/title change on
+  // an audible tab must close + reopen its segment just like the focused tab's.
+  if (!states[tabId]) return;
   const urlChanged = typeof changeInfo.url === "string";
   const titleSettled = changeInfo.status === "complete" && typeof changeInfo.title === "string";
   if (urlChanged || titleSettled) scheduleRecheck();
 });
 
+// FIX 2: a tab that CLOSES ends its segment with its exact duration (its audio
+// stops with it). Registered synchronously at top level (MV3 wake-up).
+if (api.tabs && api.tabs.onRemoved && typeof api.tabs.onRemoved.addListener === "function") {
+  api.tabs.onRemoved.addListener((tabId) => {
+    schedule(() => closeTab(tabId, Date.now()));
+  });
+}
+
 // YouTube channel detail: the yt-channel.js content script reads the page DOM and sends
 // {type:"yt-channel", channel, url}. Attach it to the CURRENT open web event for that tab
-// (merge-safe + guarded — see attachChannelDetail). Registered synchronously at top level
-// so a message still wakes a killed Chromium service worker.
+// (merge-safe + guarded — see attachChannelDetail). FIX 2: works for ANY tracked tab —
+// a background (audible) YouTube tab attaches its own detail. Registered synchronously at
+// top level so a message still wakes a killed Chromium service worker.
 if (api.runtime && api.runtime.onMessage && typeof api.runtime.onMessage.addListener === "function") {
   api.runtime.onMessage.addListener((msg, sender) => {
     if (!msg || msg.type !== "yt-channel") return;
     const tabId = sender && sender.tab ? sender.tab.id : null;
     if (tabId == null) return; // only page-originated messages carry a tab
-    // Capture the receipt-time openSeq: attachChannelDetail uses it to reject messages
-    // that were read against an older page (finding 6).
-    const seqAtReceipt = state ? state.openSeq : null;
+    // Capture the receipt-time openSeq for THIS tab: attachChannelDetail uses it to
+    // reject messages that were read against an older page (finding 6).
+    const seqAtReceipt = states[tabId] ? states[tabId].openSeq : null;
     schedule(() => attachChannelDetail(tabId, msg.channel, msg.url, seqAtReceipt));
   });
 }
@@ -1103,22 +1230,28 @@ loaded = loadTarget()
   })
   .then(() => loadState())
   .then(() => {
-    // A worker killed mid detail-hold leaves `pendingDetail` persisted: clear it so
-    // handleActiveTab emits the page's first event right away (URL-only fallback; the
-    // content script may still attach detail later via attachChannelDetail). E5: the
-    // emit is FORCED (bypasses the 30 s heartbeat gate) — a fast worker restart must
-    // not leave the held first event unemitted until the next gate opens.
-    if (state && state.pendingDetail) {
-      state.pendingDetail = false;
-      forceFirstEmit = true;
-      saveState();
+    // A worker killed mid detail-hold leaves `pendingDetail` persisted: clear it for
+    // EVERY tracked tab so syncTabs emits each page's first event right away (URL-only
+    // fallback; the content script may still attach detail later via attachChannelDetail).
+    // E5 (per-tab): each cleared state gets its OWN forceFirst flag so EVERY held page's
+    // first event emits immediately (bypassing the 30 s heartbeat gate) — a fast worker
+    // restart must not leave any held first event unemitted until the next gate opens.
+    let cleared = false;
+    for (const key of Object.keys(states)) {
+      const st = states[key];
+      if (st && st.pendingDetail) {
+        st.pendingDetail = false;
+        st.forceFirst = true;
+        cleared = true;
+      }
     }
+    if (cleared) saveState();
     return seedFocus(); // best-effort: don't open rows if the browser starts unfocused
   })
   .then(() => {
     api.alarms.create(ALARM_NAME, { periodInMinutes: ALARM_PERIOD_MINUTES });
     startHeartbeatTimer();
     startDetailRetryTimer(); // ~10 s detail-recovery driver (Librewolf attach robustness)
-    schedule(handleActiveTab); // seed state (or re-sync after worker restart)
-    pump();                    // flush anything buffered while the target was down
+    schedule(syncTabs); // seed concurrent-tab state (or re-sync after worker restart)
+    pump();              // flush anything buffered while the target was down
   });

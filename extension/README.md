@@ -218,6 +218,17 @@ node extension\smoke-test.mjs   # stubbed-runtime target-mode + channel-extracti
 - **Heartbeat merge:** heartbeats re-send the same `timestamp_ms` + `data` with a growing
   `duration_ms`, so merge-on-ingest folds them into ONE growing event (no row spam) — in both modes.
   Sent on state change, on the 60 s alarm, and at most every 30 s while active.
+- **Concurrent multi-tab tracking:** the tracked set is the FOCUSED tab PLUS every tab with
+  AUDIBLE audio (playing video) — discovered via `tabs.query({audible:true})` inside every sync pass
+  (tab activation / focus change / tracked-tab URL-title change / the 30 s timer / the 60 s alarm).
+  `tabs.onUpdated` does NOT report audible changes, so audible tabs are found by query rather than by
+  polling — one cheap query pair per sync, heartbeats gated at 30 s (no polling storms). Each
+  concurrently-active tab keeps its OWN per-tab state and emits its OWN open/close event stream (own
+  url/title/detail/browser), so a video playing in one tab while a second site is scrolled in another
+  are BOTH counted — the agent/server sums per-site across concurrent tabs. A tab that loses focus but
+  STAYS audible keeps its segment open; losing both focus and audio (or closing the tab via
+  `tabs.onRemoved`) closes its segment with its exact duration. Browser-window blur closes ALL open
+  segments (away time isn't counted) and focus-regain reopens the focused + audible tabs.
 - **Filtering:** only `http`/`https` URLs are tracked; `about:`, `moz-extension:`, `chrome:`,
   `file:` etc. are skipped. URL → channel/subreddit/account enrichment is SERVER-SIDE (§19.4) for
   URL-parseable sites, so the known-site list grows without an extension update — with one exception,
@@ -236,9 +247,14 @@ node extension\smoke-test.mjs   # stubbed-runtime target-mode + channel-extracti
   (no longer disconnects after reporting; throttled) catches late DOM fills. `reportedUrl` resets on every
   URL change, so EVERY video re-reports once per page URL — previously the channel was lost on the second+
   video. The PRIMARY source is `window.ytInitialData` (`videoSecondaryInfoRenderer.owner.videoOwnerRenderer.title`), freshness-gated to the URL's `v=` (it is frozen on SPA navigation); DOM candidates are then collected in priority order and prefer the VISIBLE channel NAME text over href
-  handles: owner-area anchor text (`ytd-watch-metadata` / `#owner`) → `a[href*="/channel/"]` text → any
-  `a[href*="/@"]` text (leading "@" stripped) → `#channel-name` / `ytd-channel-name` / `.channel-name` →
-  `#owner-channel-name`; the @handle from an anchor's href is only a last resort when no visible text
+  handles — ALL OWNER-SCOPED to the video's own owner area: name-element inner anchor (`ytd-channel-name`
+  / `#channel-name`) → owner-card `@` anchors (`ytd-video-owner-renderer` / `#owner` / `ytd-watch-metadata`)
+  → owner-container `/channel/` link text → dedicated owner name elements (`#owner-channel-name`).
+  DOCUMENT-WIDE scans are deliberately NOT used: a bare `a[href*="/@"]` / `a[href*="/channel/"]` also
+  matches sidebar / related-card / live-chat anchors, which caused the wrong-channel bug (a sidebar
+  channel stamped onto a video it doesn't belong to — e.g. a live stream's chat users); a page whose
+  owner area yields nothing stays URL-only, and LIVE streams report the video owner, never the sidebar.
+  The @handle from an OWNER-scoped anchor's href is only a last resort when no visible text
   exists. Candidates that are empty, `"YouTube"`, or a legacy `UC…` channel ID are rejected, so the
   stamped value is always a clean NAME (e.g. `"vlogbrothers"` — never `"@vlogbrothers"` or `"UCh…"`).
   The background holds the page's FIRST event until detail arrives or a 2.5 s deadline passes, so all
@@ -265,8 +281,9 @@ node extension\smoke-test.mjs   # stubbed-runtime target-mode + channel-extracti
   INSIDE browser windows — switching to a desktop app and back can fire nothing, which would leave the
   web row heartbeating across the excursion and never resuming. The background also listens on
   `windows.onFocusChanged` (supported by both Firefox/Gecko and Chromium): when the browser window
-  LOSES focus the current row closes with its EXACT duration; when it REGAINS focus the active tab's
-  page reopens as a fresh event (duration 0). State reconciliation prevents duplicate opens, and the
+  LOSES focus ALL open rows close (the focused tab AND every audible tab) with their EXACT durations;
+  when it REGAINS focus the focused tab's and any audible tab's pages reopen as fresh events (duration
+  0). State reconciliation prevents duplicate opens, and the
   60 s alarm won't reopen rows while the browser stays unfocused. The agent side already closes its app
   row on leaving the browser (event-driven foreground capture) and cancel-out dedupes any residual
   overlap — leave/return is precise end-to-end with no double-counting.
