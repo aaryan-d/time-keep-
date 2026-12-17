@@ -1,15 +1,31 @@
 //! System-tray icon via raw Shell_NotifyIcon FFI (no extra crates — plan §17).
 //!
-//! A dedicated OS thread owns a hidden message-only window (HWND_MESSAGE parent)
-//! and pumps its messages; the tray callback arrives on that thread. Minimal
-//! context menu: Open status page / Pause–Resume tracking / Quit. Overhead is
-//! zero when idle — the thread blocks in GetMessageW until a real event.
+//! A dedicated OS thread owns a hidden top-level window and pumps its messages;
+//! the tray callback arrives on that thread. Minimal context menu: Open status
+//! page / Pause–Resume tracking / Quit. Overhead is zero when idle — the thread
+//! blocks in GetMessageW until a real event.
+//!
+//! §21.3 tray-menu fix: the window is a HIDDEN TOP-LEVEL tool window
+//! (`WS_EX_TOOLWINDOW`, never shown), NOT a message-only window (`HWND_MESSAGE`).
+//! A message-only window can never become the foreground window, so the
+//! `SetForegroundWindow` that MSDN requires before `TrackPopupMenu` for a
+//! notification-icon menu silently fails — on Windows 11 that renders the popup
+//! as an empty white bar and leaves it un-clickable. A real (invisible) top-level
+//! window can be foregrounded, so the menu renders and dismisses correctly.
+//!
+//! The menu is also hardened against the other empty-bar causes:
+//! - the tray callback is filtered to right-click / `WM_CONTEXTMENU` only (a
+//!   right-click delivers BOTH a DOWN and an UP callback; showing the menu on
+//!   both re-enters `TrackPopupMenu`'s modal loop → nested/empty menu),
+//! - a re-entrancy guard refuses to track a menu while one is already open,
+//! - `TPM_RETURNCMD` returns the chosen id directly (no WM_COMMAND routing),
+//! - the menu is verified NON-EMPTY (`GetMenuItemCount`) before it is tracked.
 //!
 //! Quit signals the async side over an mpsc channel (main.rs selects it next to
 //! Ctrl+C) and ends this thread's message loop; `TrayHandle::stop()` does the
 //! same from the shutdown path so the icon is always removed cleanly.
 
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
 
 use tokio::sync::mpsc;
@@ -20,11 +36,12 @@ use windows_sys::Win32::UI::Shell::{
     NOTIFYICONDATAW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, Shell_NotifyIconW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreateMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow, DispatchMessageW,
-    GWLP_USERDATA, GetCursorPos, GetMessageW, GetWindowLongPtrW, HWND_MESSAGE, IDI_APPLICATION, LoadIconW,
+    AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow, DispatchMessageW,
+    GWLP_USERDATA, GetCursorPos, GetMenuItemCount, GetMessageW, GetWindowLongPtrW, HMENU, IDI_APPLICATION, LoadIconW,
     MF_GRAYED, MF_SEPARATOR, MF_STRING, MSG, PostMessageW, PostQuitMessage, PostThreadMessageW, RegisterClassExW,
-    SetForegroundWindow, SetWindowLongPtrW, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TrackPopupMenu, TranslateMessage,
-    UnregisterClassW, WNDCLASSEXW, WM_APP, WM_NULL, WM_QUIT, WS_OVERLAPPED,
+    SetForegroundWindow, SetWindowLongPtrW, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD, TrackPopupMenu,
+    TranslateMessage, UnregisterClassW, WNDCLASSEXW, WM_APP, WM_CONTEXTMENU, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_NULL,
+    WM_QUIT, WM_RBUTTONUP, WS_EX_TOOLWINDOW, WS_OVERLAPPED,
 };
 
 use crate::config::RuntimeFlags;
@@ -35,6 +52,10 @@ struct TrayCtx {
     port: u16,
     runtime: Arc<RuntimeFlags>,
     quit_tx: mpsc::Sender<()>,
+    /// §21.3 re-entrancy guard: true while a popup menu is being tracked, so a
+    /// second tray callback (a right-click fires DOWN + UP) can't nest another
+    /// `TrackPopupMenu` and render an empty bar.
+    menu_open: AtomicBool,
 }
 
 /// Tray callback message id (WM_APP-based; never collides with window messages).
@@ -42,7 +63,7 @@ const TRAY_CALLBACK: u32 = WM_APP + 1;
 /// The single tray icon's id.
 const TRAY_ID: usize = 1;
 
-// Menu item ids (TrackPopupMenu returns the chosen id as i32).
+// Menu item ids (TrackPopupMenu with TPM_RETURNCMD returns the chosen id).
 const ID_OPEN: i32 = 101;
 const ID_PAUSE: i32 = 102;
 const ID_QUIT: i32 = 103;
@@ -99,13 +120,17 @@ unsafe fn tray_main(port: u16, runtime: Arc<RuntimeFlags>, quit_tx: mpsc::Sender
         return; // registration failed — run headless without a tray icon
     }
 
+    // §21.3: a hidden TOP-LEVEL tool window, not a message-only window. It is
+    // never shown (no WS_VISIBLE) and WS_EX_TOOLWINDOW keeps it out of the
+    // taskbar and Alt-Tab, but unlike HWND_MESSAGE it CAN become the foreground
+    // window — which TrackPopupMenu requires for a notification-icon menu.
     let hwnd = CreateWindowExW(
-        0,
+        WS_EX_TOOLWINDOW,
         class_w.as_ptr(),
         std::ptr::null(),
         WS_OVERLAPPED,
         0, 0, 0, 0,
-        HWND_MESSAGE, // message-only parent → invisible window
+        std::ptr::null_mut(), // top-level window (foreground-able)
         std::ptr::null_mut(),
         hinst,
         std::ptr::null(),
@@ -116,8 +141,13 @@ unsafe fn tray_main(port: u16, runtime: Arc<RuntimeFlags>, quit_tx: mpsc::Sender
         return;
     }
 
-    // Attach the context (port + runtime + quit channel) to the window.
-    let ctx = Box::into_raw(Box::new(TrayCtx { port, runtime, quit_tx }));
+    // Attach the context (port + runtime + quit channel + menu guard) to the window.
+    let ctx = Box::into_raw(Box::new(TrayCtx {
+        port,
+        runtime,
+        quit_tx,
+        menu_open: AtomicBool::new(false),
+    }));
     SetWindowLongPtrW(hwnd, GWLP_USERDATA, ctx as *mut std::ffi::c_void as isize);
 
     // Publish the real OS thread id so TrayHandle::stop() can wake this loop.
@@ -159,17 +189,61 @@ unsafe fn tray_main(port: u16, runtime: Arc<RuntimeFlags>, quit_tx: mpsc::Sender
     UnregisterClassW(class_w.as_ptr(), hinst);
 }
 
-/// Window procedure: handles the tray callback (menu) + default processing.
+/// Window procedure: dispatches the tray callback (§21.3 filters it by the mouse
+/// event carried in lParam) + default processing.
 unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
-    if msg == TRAY_CALLBACK && wparam == TRAY_ID as usize {
-        show_menu(hwnd);
+    if msg == TRAY_CALLBACK {
+        handle_tray_callback(hwnd, lparam);
         return 0;
     }
     DefWindowProcW(hwnd, msg, wparam, lparam)
 }
 
-/// Build the context menu at the cursor and run the chosen action. Rebuilt per
-/// click so the Pause/Resume label always reflects current state.
+/// §21.3: dispatch ONE tray callback. The callback's lParam carries the mouse
+/// event (low word). Right-click / context-menu events open the popup menu;
+/// left-click / double-click opens the status page directly. Filtering to the UP
+/// / context events is what stops a single right-click — which delivers BOTH a
+/// WM_RBUTTONDOWN and a WM_RBUTTONUP callback — from showing the menu twice and
+/// re-entering `TrackPopupMenu`'s modal loop (the empty-bar bug).
+unsafe fn handle_tray_callback(hwnd: HWND, lparam: LPARAM) {
+    let event = (lparam as u32) & 0xFFFF;
+    match event {
+        WM_RBUTTONUP | WM_CONTEXTMENU => show_menu(hwnd),
+        WM_LBUTTONUP | WM_LBUTTONDBLCLK => open_status_page(hwnd),
+        _ => {} // DOWN / other events: no action
+    }
+}
+
+/// Build the tray popup menu (Open status / Pause–Resume / Quit, plus a grayed
+/// cache-failure notice when the DB writer is failing). Returns the HMENU — the
+/// caller destroys it. Kept separate from tracking so it is unit-testable
+/// (§21.3 "verify the menu is not empty").
+unsafe fn build_menu(paused: bool, db_write_failures: u64) -> HMENU {
+    let menu = CreatePopupMenu();
+    if menu.is_null() {
+        return menu;
+    }
+
+    // A13: surface local-cache write failures (DB writer gone) — a grayed info
+    // item so the user sees events are being dropped and should restart.
+    if db_write_failures > 0 {
+        AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, wide("Cache writes failing — restart agent").as_ptr());
+        AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
+    }
+
+    AppendMenuW(menu, MF_STRING, ID_OPEN as usize, wide("Open status page").as_ptr());
+    AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
+    let pause_label = if paused { "Resume tracking" } else { "Pause tracking" };
+    AppendMenuW(menu, MF_STRING, ID_PAUSE as usize, wide(pause_label).as_ptr());
+    AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
+    AppendMenuW(menu, MF_STRING, ID_QUIT as usize, wide("Quit").as_ptr());
+
+    menu
+}
+
+/// Build the context menu at the cursor, track it, and run the chosen action.
+/// Rebuilt per click so the Pause/Resume label always reflects current state.
+/// §21.3: re-entrancy-guarded, verified non-empty, tracked with TPM_RETURNCMD.
 unsafe fn show_menu(hwnd: HWND) {
     let ctx_ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA);
     if ctx_ptr == 0 {
@@ -177,36 +251,38 @@ unsafe fn show_menu(hwnd: HWND) {
     }
     let ctx: &TrayCtx = unsafe { &*(ctx_ptr as *const TrayCtx) };
 
-    let menu = CreateMenu();
-    if menu.is_null() {
+    // §21.3 re-entrancy guard: never track a menu while one is already open —
+    // TrackPopupMenu runs a nested modal loop that can re-dispatch a queued tray
+    // callback. `swap` returns the previous value; bail if a menu is open.
+    if ctx.menu_open.swap(true, Ordering::SeqCst) {
         return;
     }
 
-    // A13: surface local-cache write failures (DB writer gone) — a grayed info
-    // item so the user sees events are being dropped and should restart.
-    if ctx.runtime.db_write_failures() > 0 {
-        AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, wide("Cache writes failing — restart agent").as_ptr());
-        AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
+    let menu = build_menu(ctx.runtime.paused(), ctx.runtime.db_write_failures());
+    // §21.3: never track an EMPTY menu — that is the "empty white bar" symptom.
+    if menu.is_null() || GetMenuItemCount(menu) <= 0 {
+        if !menu.is_null() {
+            DestroyMenu(menu);
+        }
+        ctx.menu_open.store(false, Ordering::SeqCst);
+        return;
     }
-
-    AppendMenuW(menu, MF_STRING, ID_OPEN as usize, wide("Open status page").as_ptr());
-    AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
-    let pause_label = if ctx.runtime.paused() { "Resume tracking" } else { "Pause tracking" };
-    AppendMenuW(menu, MF_STRING, ID_PAUSE as usize, wide(pause_label).as_ptr());
-    AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
-    AppendMenuW(menu, MF_STRING, ID_QUIT as usize, wide("Quit").as_ptr());
 
     let mut pt: POINT = std::mem::zeroed();
     if GetCursorPos(&mut pt) == 0 {
         DestroyMenu(menu);
+        ctx.menu_open.store(false, Ordering::SeqCst);
         return;
     }
-    // Foreground + WM_NULL dance so the menu dismisses when clicking elsewhere.
+
+    // MSDN: the owner window must be foreground before TrackPopupMenu, or the
+    // menu won't dismiss on an outside click (and on Windows 11 renders blank).
+    // The §21.3 top-level window makes this SetForegroundWindow succeed.
     SetForegroundWindow(hwnd);
 
     let chosen = TrackPopupMenu(
         menu,
-        TPM_LEFTALIGN | TPM_BOTTOMALIGN,
+        TPM_RETURNCMD | TPM_LEFTALIGN | TPM_BOTTOMALIGN,
         pt.x,
         pt.y,
         0,
@@ -214,7 +290,10 @@ unsafe fn show_menu(hwnd: HWND) {
         std::ptr::null(),
     );
     DestroyMenu(menu);
+    // Second half of the MSDN dance: post a benign message so the task switch is
+    // finalized and the menu dismisses when the user clicks elsewhere.
     PostMessageW(hwnd, WM_NULL, 0, 0);
+    ctx.menu_open.store(false, Ordering::SeqCst);
 
     match chosen {
         ID_OPEN => setup::open_browser(&format!("http://127.0.0.1:{}/status", ctx.port)),
@@ -232,6 +311,16 @@ unsafe fn show_menu(hwnd: HWND) {
     }
 }
 
+/// Open the local status page (left-click / double-click on the tray icon).
+unsafe fn open_status_page(hwnd: HWND) {
+    let ctx_ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA);
+    if ctx_ptr == 0 {
+        return;
+    }
+    let ctx: &TrayCtx = unsafe { &*(ctx_ptr as *const TrayCtx) };
+    setup::open_browser(&format!("http://127.0.0.1:{}/status", ctx.port));
+}
+
 fn fill_tip(buf: &mut [u16], text: &str) {
     for (slot, ch) in buf.iter_mut().zip(text.encode_utf16()) {
         *slot = ch;
@@ -241,4 +330,34 @@ fn fill_tip(buf: &mut [u16], text: &str) {
 
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tray_menu_is_not_empty() {
+        // §21.3: the popup menu must actually contain items — an empty menu is
+        // the "empty white bar" bug. Base menu = Open + separator + Pause +
+        // separator + Quit = 5 items.
+        unsafe {
+            let menu = build_menu(false, 0);
+            assert!(!menu.is_null(), "CreatePopupMenu must succeed");
+            assert_eq!(GetMenuItemCount(menu), 5, "tray menu must not be empty");
+            DestroyMenu(menu);
+        }
+    }
+
+    #[test]
+    fn tray_menu_resumes_label_and_cache_notice() {
+        // Paused → the item is still present (label flips to Resume); a cache
+        // write failure adds a grayed notice + separator (5 + 2 = 7).
+        unsafe {
+            let menu = build_menu(true, 3);
+            assert!(!menu.is_null());
+            assert_eq!(GetMenuItemCount(menu), 7);
+            DestroyMenu(menu);
+        }
+    }
 }

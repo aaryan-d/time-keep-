@@ -181,6 +181,19 @@ async fn main() {
     let setup_notify_tx = notify_tx.clone();
     let sink = Sink::new(db.clone(), notify_tx, runtime.clone());
 
+    // §21.2: reconcile an off→on gap BEFORE the watchers start. If the PC was off
+    // (or absent) longer than the idle threshold since the last recorded event,
+    // close any open segment at the gap start (it never spans the off period) and
+    // record the gap as IDLE, so the server never shows a stale multi-hour app or
+    // an unaccounted gap. The idle watcher seeds from these cached events right
+    // after (its `prior` clamp lands at the gap-idle end → no double-count).
+    if let Some(gap) = watchers::idle::reconcile_startup_gap(&sink, &cfg).await {
+        println!(
+            "[startup] off→on gap of {}s recorded as idle",
+            (gap.end_ms - gap.start_ms) / 1000
+        );
+    }
+
     // Watchers (§16 rework): event-driven window capture (WinEventHook thread +
     // debounced worker + slow safety poll; 1 s polling fallback if hooks fail) and
     // adaptive-cadence idle detection. Both silent while paused or session-suspended;

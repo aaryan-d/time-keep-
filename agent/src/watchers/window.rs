@@ -15,6 +15,10 @@
 //! - Browser foreground (a known browser exe) closes the open segment and emits
 //!   NOTHING — unconditionally, regardless of the extension's state: browser
 //!   time comes SOLELY from the extension's `aw-watcher-web` events (§18).
+//! - Windows shell/system hosts (§21.1 — StartMenuExperienceHost, SearchHost,
+//!   Conhost, LockApp, LogonUI, …) are NON-activity: they close the open
+//!   segment and emit NOTHING, so boot/lock/Start-menu chrome never becomes a
+//!   bogus multi-hour app row.
 //! - While paused or session-suspended: emit nothing; the open segment is closed
 //!   with its exact duration at onset so pause/lock gaps are never merged into
 //!   prior activity nor counted as active time. Suspend closes AT the recorded
@@ -311,6 +315,17 @@ fn apply_read(sink: &Sink, read: ForegroundRead, current: &mut Option<CurrentSta
             close_segment(sink, &prev);
         }
         return; // browser time comes solely from the extension's web events
+    }
+
+    // §21.1: Windows shell/system hosts (StartMenuExperienceHost, SearchHost,
+    // Conhost, LockApp, LogonUI, …) are NON-activity — close the open segment
+    // and emit NOTHING, so boot/lock/Start-menu chrome never becomes a bogus
+    // multi-hour app row.
+    if names::is_shell_system_exe(&snapshot.exe) {
+        if let Some(prev) = current.take() {
+            close_segment(sink, &prev);
+        }
+        return;
     }
 
     let now = win32::now_ms();
@@ -775,6 +790,95 @@ mod tests {
         db.sync().await.unwrap();
         let rows = db.all_events_in_range(0, i64::MAX).unwrap();
         assert_eq!(rows.len(), 2);
+
+        drop(sink);
+        drop(db);
+        let _ = handle.join();
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(format!("{}-wal", path.display()));
+        let _ = std::fs::remove_file(format!("{}-shm", path.display()));
+    }
+
+    // -----------------------------------------------------------------------
+    // §21.1 shell/system exe cancel-out (NON-activity: close open segment,
+    // emit nothing — the bogus "StartMenuExperienceHost 9h" rows never appear)
+    // -----------------------------------------------------------------------
+
+    #[tokio::test]
+    async fn shell_system_exe_foreground_never_emits_a_row() {
+        // Every shell/system host on the skip list must be treated as
+        // non-activity: no window app row is EVER emitted for it.
+        let path = std::env::temp_dir().join(format!(
+            "activity-timer-agent-window-shell-{}-{}.db",
+            std::process::id(),
+            COUNTER.fetch_add(1, AtomicOrdering::Relaxed)
+        ));
+        let _ = std::fs::remove_file(&path);
+        let (db, handle) = Db::open(&path).expect("open test db");
+        let (notify_tx, notify_rx) = tokio::sync::mpsc::channel(1);
+        drop(notify_rx);
+        let runtime = Arc::new(RuntimeFlags::new());
+        let sink = Sink::new(db.clone(), notify_tx, runtime.clone());
+
+        let mut current: Option<CurrentState> = None;
+        for exe in [
+            "StartMenuExperienceHost.exe",
+            "ShellExperienceHost.exe",
+            "SearchHost.exe",
+            "StartMenuHost.exe",
+            "ShellHost.exe",
+            "RuntimeBroker.exe",
+            "TextInputHost.exe",
+            "SearchProtocolHost.exe",
+            "SearchFilterHost.exe",
+            "Conhost.exe",
+            "LockApp.exe",
+            "LogonUI.exe",
+        ] {
+            apply_read(&sink, snapshot("Shell", "t", exe), &mut current);
+        }
+        db.sync().await.unwrap();
+        assert!(db.last_event(BUCKET_ID).unwrap().is_none(), "shell/system foreground must never emit");
+        assert!(current.is_none());
+
+        drop(sink);
+        drop(db);
+        let _ = handle.join();
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(format!("{}-wal", path.display()));
+        let _ = std::fs::remove_file(format!("{}-shm", path.display()));
+    }
+
+    #[tokio::test]
+    async fn shell_system_exe_closes_open_segment_without_emitting() {
+        // A real app segment is open; a shell/system host takes the foreground →
+        // the app segment closes with its exact duration and NO shell row opens
+        // (the off/lock/Start-menu gap is never credited to the last app).
+        let path = std::env::temp_dir().join(format!(
+            "activity-timer-agent-window-shellclose-{}-{}.db",
+            std::process::id(),
+            COUNTER.fetch_add(1, AtomicOrdering::Relaxed)
+        ));
+        let _ = std::fs::remove_file(&path);
+        let (db, handle) = Db::open(&path).expect("open test db");
+        let (notify_tx, notify_rx) = tokio::sync::mpsc::channel(1);
+        drop(notify_rx);
+        let runtime = Arc::new(RuntimeFlags::new());
+        let sink = Sink::new(db.clone(), notify_tx, runtime.clone());
+
+        let mut current: Option<CurrentState> = None;
+        apply_read(&sink, snapshot("Word", "doc", "winword.exe"), &mut current);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        // Lock screen / Start menu chrome takes over → Word closes, no shell row.
+        apply_read(&sink, snapshot("LockApp", "Lock", "LockApp.exe"), &mut current);
+        db.sync().await.unwrap();
+
+        let rows = db.all_events_in_range(0, i64::MAX).unwrap();
+        assert_eq!(rows.len(), 1, "only the closed Word segment exists — no shell/system row");
+        let word = &rows[0];
+        assert_eq!(word.data.get("app").and_then(Value::as_str), Some("Word"));
+        assert!(word.duration_ms >= 20, "Word segment closed with its exact duration");
+        assert!(current.is_none(), "no open shell/system segment either");
 
         drop(sink);
         drop(db);

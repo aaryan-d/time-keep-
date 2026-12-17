@@ -284,6 +284,19 @@ impl Db {
         })
     }
 
+    /// §21.2: end timestamp of the MOST RECENT event across every bucket —
+    /// `MAX(timestamp_ms + duration_ms)`. This is the agent's "last recorded
+    /// activity" point, used at startup to detect an off→on gap (shutdown /
+    /// long absence): `gap = now − last_activity_end_ms`. An OPEN (duration-0)
+    /// row contributes its start timestamp (the best available estimate of when
+    /// activity last reached the cache). None when the cache is empty.
+    pub fn last_activity_end_ms(&self) -> Result<Option<i64>, String> {
+        self.with_reader(|conn| {
+            let mut stmt = conn.prepare("SELECT MAX(timestamp_ms + duration_ms) FROM events")?;
+            stmt.query_row([], |r| r.get::<_, Option<i64>>(0))
+        })
+    }
+
     /// Most recent events of a bucket, NEWEST FIRST (`timestamp_ms DESC, id DESC`).
     /// Powers the `/api/v1/web-events` inspection endpoint so a user can verify
     /// ON THEIR MACHINE what detail is stored per row (diagnose whether detail
@@ -1147,6 +1160,26 @@ mod tests {
         // Overwrite (upsert) works.
         db.set_meta("device_id", "dev-xyz789").await.unwrap();
         assert_eq!(db.get_meta("device_id").unwrap().as_deref(), Some("dev-xyz789"));
+
+        drop(db);
+        let _ = handle.join();
+        remove_db_files(&path);
+    }
+
+    #[tokio::test]
+    async fn last_activity_end_ms_is_the_max_event_end() {
+        // §21.2 startup-gap source: MAX(timestamp_ms + duration_ms) across all
+        // buckets; an open (duration-0) row contributes its start.
+        let (db, handle, path) = test_db("lastactivity");
+
+        // Empty cache → None (nothing to reconcile on a first run).
+        assert_eq!(db.last_activity_end_ms().unwrap(), None);
+
+        db.record("aw-watcher-window", vec![ev(1_000, 500, r#"{"app":"Word"}"#)]).await.unwrap();
+        db.record("aw-watcher-afk", vec![ev(2_000, 0, r#"{"status":"not-idle"}"#)]).await.unwrap();
+        db.record("aw-watcher-web", vec![ev(500, 1_000, r#"{"url":"https://x.com"}"#)]).await.unwrap();
+        // Ends: window 1_500, afk 2_000 (open), web 1_500 → max 2_000.
+        assert_eq!(db.last_activity_end_ms().unwrap(), Some(2_000));
 
         drop(db);
         let _ = handle.join();

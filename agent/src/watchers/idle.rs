@@ -38,6 +38,9 @@ use crate::relay::Sink;
 use crate::win32;
 
 const BUCKET_ID: &str = "aw-watcher-afk";
+/// Window bucket — the other agent-owned bucket whose open segment §21.2 closes
+/// so it never spans an off→on gap.
+const BUCKET_WINDOW: &str = "aw-watcher-window";
 /// Floor for the one-shot deadline so a zero/negative remainder can't spin.
 const MIN_WAIT: Duration = Duration::from_millis(50);
 
@@ -96,6 +99,94 @@ fn seed_state(sink: &Sink, config: &Config) -> (Status, i64) {
         .flatten()
         .map(|e| (e.timestamp_ms, e.duration_ms));
     compute_seed(idle_ms, threshold_ms, now, prior)
+}
+
+// ---------------------------------------------------------------------------
+// §21.2 — off→on gap recorded as IDLE (shutdown / long absence)
+// ---------------------------------------------------------------------------
+
+/// The idle interval recorded for an off→on gap: `[start_ms, end_ms]`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GapIdle {
+    pub start_ms: i64,
+    pub end_ms: i64,
+}
+
+/// Pure gap decision (unit-tested). `last_event_ts` is the end of the most
+/// recent recorded activity, `now_ms` is startup time. When the gap
+/// (`now − last_event_ts`) EXCEEDS the idle threshold, the machine was off/absent
+/// for longer than the idle window → record the gap as IDLE:
+/// `Some((gap_start, gap_end))` with gap_start = last_event_ts, gap_end = now_ms.
+/// A gap at or below the threshold is continuous activity → `None`.
+pub fn gap_idle_window(last_event_ts: i64, now_ms: i64, threshold_ms: i64) -> Option<(i64, i64)> {
+    let gap_ms = now_ms.saturating_sub(last_event_ts);
+    if gap_ms > threshold_ms {
+        Some((last_event_ts, now_ms))
+    } else {
+        None
+    }
+}
+
+/// Pure close decision (unit-tested). Duration to CLOSE an open (duration-0)
+/// segment so it ends at `close_at` without spanning the off period:
+/// `Some(dur)` when the segment is open and `close_at` is strictly after its
+/// start; `None` when it is already closed (duration > 0) or `close_at` is not
+/// after the start (an open segment that IS the most recent activity cannot gain
+/// duration — it stays open and the gap-idle event covers from its start).
+pub fn close_open_segment_duration(start_ms: i64, duration_ms: i64, close_at: i64) -> Option<i64> {
+    if duration_ms == 0 && close_at > start_ms {
+        Some(close_at - start_ms)
+    } else {
+        None
+    }
+}
+
+/// §21.2: reconcile an off→on gap at agent startup.
+///
+/// When the gap between the last recorded activity and now exceeds the idle
+/// threshold, the machine was off/absent for that span. This function:
+///  1. closes any OPEN agent-bucket segment so it ends at the gap start (it never
+///     spans the off period), and
+///  2. emits a closed IDLE event covering `[gap_start, gap_end]` so the in-between
+///     time is recorded as idle on the server (not active, not a mystery gap).
+///
+/// `main.rs` calls this BEFORE spawning the watchers, so the idle watcher seeds
+/// from the cached events afterwards: its `prior` clamp lands exactly at the
+/// gap-idle event's end and the gap is never double-counted.
+///
+/// Returns `Some(GapIdle)` when a gap was recorded; `None` when the cache is
+/// empty (first run) or the gap is at/below the threshold (continuous activity).
+pub async fn reconcile_startup_gap(sink: &Sink, config: &Config) -> Option<GapIdle> {
+    let now_ms = win32::now_ms();
+    let last_event_ts = sink.last_activity_end_ms().ok().flatten()?;
+    let threshold_ms = (config.idle_threshold_secs() * 1000) as i64;
+    let (gap_start, gap_end) = gap_idle_window(last_event_ts, now_ms, threshold_ms)?;
+
+    // 1. Close open agent-bucket segments so they never span the off period.
+    for bucket in [BUCKET_WINDOW, BUCKET_ID] {
+        if let Ok(Some(last)) = sink.last_event(bucket) {
+            if let Some(dur) = close_open_segment_duration(last.timestamp_ms, last.duration_ms, gap_start) {
+                let close = RawEvent {
+                    timestamp_ms: last.timestamp_ms,
+                    duration_ms: dur,
+                    // Same ts + canonically-equal data as the open row → the
+                    // heartbeat merge EXTENDS it to `dur` instead of inserting.
+                    data: last.data.to_string(),
+                };
+                let _ = sink.emit_batch(bucket, vec![close]).await;
+            }
+        }
+    }
+
+    // 2. Emit the gap-idle event covering [gap_start, gap_end].
+    let gap_idle = RawEvent {
+        timestamp_ms: gap_start,
+        duration_ms: gap_end - gap_start,
+        data: json!({ "status": Status::Idle.as_str() }).to_string(),
+    };
+    let _ = sink.emit_batch(BUCKET_ID, vec![gap_idle]).await;
+
+    Some(GapIdle { start_ms: gap_start, end_ms: gap_end })
 }
 
 /// Adaptive wait before the next idle check. Pure — unit-tested.
@@ -320,6 +411,179 @@ mod tests {
         let (status, ts) = compute_seed(600_000, 180_000, 1_000_000, Some((400_000, 600_500)));
         assert_eq!(status, Status::Idle);
         assert_eq!(ts, 1_000_500); // prior end wins (strictly increasing ts)
+    }
+
+    // -----------------------------------------------------------------------
+    // §21.2 — off→on gap recorded as IDLE (pure decision functions)
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn gap_idle_only_when_gap_exceeds_threshold() {
+        const THRESHOLD: i64 = 180_000; // 3 min
+        // Gap well over the threshold → idle window [last_event_ts, now].
+        assert_eq!(gap_idle_window(1_000_000, 1_000_000 + 10 * THRESHOLD, THRESHOLD), Some((1_000_000, 1_000_000 + 10 * THRESHOLD)));
+        // Gap exactly at the threshold → continuous activity (no idle).
+        assert_eq!(gap_idle_window(1_000_000, 1_000_000 + THRESHOLD, THRESHOLD), None);
+        // Gap just over the threshold → idle.
+        assert_eq!(gap_idle_window(1_000_000, 1_000_000 + THRESHOLD + 1, THRESHOLD), Some((1_000_000, 1_000_000 + THRESHOLD + 1)));
+        // Tiny gap (quick restart) → no idle.
+        assert_eq!(gap_idle_window(1_000_000, 1_005_000, THRESHOLD), None);
+    }
+
+    #[test]
+    fn close_open_segment_only_closes_open_segments_with_positive_gain() {
+        // Open segment (duration 0) closed later → positive duration.
+        assert_eq!(close_open_segment_duration(1_000, 0, 5_000), Some(4_000));
+        // Already-closed segment → never re-closed.
+        assert_eq!(close_open_segment_duration(1_000, 900, 5_000), None);
+        // Close point at or before the start → no gain (segment stays open; the
+        // gap-idle event covers from its start).
+        assert_eq!(close_open_segment_duration(5_000, 0, 5_000), None);
+        assert_eq!(close_open_segment_duration(5_000, 0, 1_000), None);
+    }
+
+    #[tokio::test]
+    async fn startup_gap_records_idle_and_closes_open_segments() {
+        // §21.2 end-to-end: an open window segment from before a long off period
+        // is CLOSED at the gap start (never spanning the gap), and the gap itself
+        // is recorded as an IDLE event covering [gap_start, now].
+        use crate::db::Db;
+        use std::sync::atomic::{AtomicU32, Ordering as AtomicOrdering};
+        static COUNTER: AtomicU32 = AtomicU32::new(0);
+
+        let path = std::env::temp_dir().join(format!(
+            "activity-timer-agent-idle-gap-{}-{}.db",
+            std::process::id(),
+            COUNTER.fetch_add(1, AtomicOrdering::Relaxed)
+        ));
+        let _ = std::fs::remove_file(&path);
+        let (db, handle) = Db::open(&path).expect("open test db");
+        let (notify_tx, notify_rx) = mpsc::channel(1);
+        drop(notify_rx);
+        let runtime = Arc::new(RuntimeFlags::new());
+        let sink = Sink::new(db.clone(), notify_tx, runtime.clone());
+        let config = crate::config::unit_test_config(); // idle threshold 180 s
+
+        const HOUR: i64 = 3_600_000;
+        let t0 = win32::now_ms();
+        // Last app before shutdown: an OPEN window segment 10 h ago (duration 0).
+        db.record(
+            BUCKET_WINDOW,
+            vec![RawEvent {
+                timestamp_ms: t0 - 10 * HOUR,
+                duration_ms: 0,
+                data: r#"{"app":"Word","title":"doc","exe":"winword.exe"}"#.to_string(),
+            }],
+        )
+        .await
+        .unwrap();
+        // A later closed afk event pins last_event_ts at t0 - 4 h.
+        db.record(
+            BUCKET_ID,
+            vec![RawEvent {
+                timestamp_ms: t0 - 5 * HOUR,
+                duration_ms: HOUR,
+                data: r#"{"status":"not-idle"}"#.to_string(),
+            }],
+        )
+        .await
+        .unwrap();
+
+        let gap = reconcile_startup_gap(&sink, &config).await.expect("a gap should be recorded");
+
+        // The gap-idle covers [t0-4h, ~t0]: ~4 h of idle, status "idle".
+        assert!(gap.end_ms - gap.start_ms >= 4 * HOUR - 5_000, "gap span ≈ 4 h");
+        db.sync().await.unwrap();
+        let afk_last = db.last_event(BUCKET_ID).unwrap().unwrap();
+        assert_eq!(afk_last.data.get("status").and_then(|v| v.as_str()), Some("idle"));
+        assert!(afk_last.duration_ms >= 4 * HOUR - 5_000, "gap-idle duration ≈ 4 h, got {}", afk_last.duration_ms);
+
+        // The open window segment is CLOSED at the gap start (~6 h) — it no
+        // longer spans the off period.
+        let win_last = db.last_event(BUCKET_WINDOW).unwrap().unwrap();
+        assert!(win_last.duration_ms > 0, "open window segment must be closed");
+        assert!(
+            (6 * HOUR - 5_000..=6 * HOUR + 5_000).contains(&win_last.duration_ms),
+            "window segment closed at gap start (~6 h), got {}",
+            win_last.duration_ms
+        );
+
+        drop(sink);
+        drop(db);
+        let _ = handle.join();
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(format!("{}-wal", path.display()));
+        let _ = std::fs::remove_file(format!("{}-shm", path.display()));
+    }
+
+    #[test]
+    fn gap_idle_merges_with_ongoing_idle_without_double_count() {
+        // §21.4: after the gap-idle is recorded, the idle watcher seeds from it
+        // (its `prior` clamp). Two cases must both avoid overlap / double-count:
+        const THRESHOLD: i64 = 180_000; // 3 min
+        let gap_start = 1_000_000;
+        let gap_dur = 10 * THRESHOLD;
+        let gap_end = gap_start + gap_dur;
+        let prior = Some((gap_start, gap_dur)); // the gap-idle event (ts, dur)
+
+        // (a) User STILL idle after the gap → the ongoing idle segment starts at
+        // the gap-idle end (idle time is continuous, never backdated into the gap).
+        let now = gap_end + 1_000;
+        let (status, ts) = compute_seed(500_000, THRESHOLD as u64, now, prior);
+        assert_eq!(status, Status::Idle);
+        assert!(ts >= gap_end, "ongoing idle must start at/after the gap-idle end, got {ts}");
+
+        // (b) User is ACTIVE after the gap → not-idle starts at `now` (after the
+        // gap-idle), so the gap stays idle and the active time is not merged in.
+        let (status, ts) = compute_seed(1_000, THRESHOLD as u64, now, prior);
+        assert_eq!(status, Status::NotIdle);
+        assert!(ts >= gap_end, "not-idle must start at/after the gap-idle end, got {ts}");
+    }
+
+    #[tokio::test]
+    async fn no_gap_action_for_small_gaps_or_empty_cache() {
+        // §21.2: a quick restart (gap ≤ threshold) and an empty cache (first run)
+        // must NOT emit a gap-idle event.
+        use crate::db::Db;
+        use std::sync::atomic::{AtomicU32, Ordering as AtomicOrdering};
+        static COUNTER: AtomicU32 = AtomicU32::new(0);
+
+        let path = std::env::temp_dir().join(format!(
+            "activity-timer-agent-idle-nogap-{}-{}.db",
+            std::process::id(),
+            COUNTER.fetch_add(1, AtomicOrdering::Relaxed)
+        ));
+        let _ = std::fs::remove_file(&path);
+        let (db, handle) = Db::open(&path).expect("open test db");
+        let (notify_tx, notify_rx) = mpsc::channel(1);
+        drop(notify_rx);
+        let runtime = Arc::new(RuntimeFlags::new());
+        let sink = Sink::new(db.clone(), notify_tx, runtime.clone());
+        let config = crate::config::unit_test_config();
+
+        // Empty cache → no reconciliation.
+        assert!(reconcile_startup_gap(&sink, &config).await.is_none());
+
+        // Recent activity (gap ~0) → no reconciliation.
+        let now = win32::now_ms();
+        db.record(
+            BUCKET_WINDOW,
+            vec![RawEvent { timestamp_ms: now, duration_ms: 0, data: r#"{"app":"Word"}"#.to_string() }],
+        )
+        .await
+        .unwrap();
+        assert!(reconcile_startup_gap(&sink, &config).await.is_none());
+        db.sync().await.unwrap();
+        // Only the seeded row exists — no gap-idle was emitted.
+        let rows = db.all_events_in_range(0, i64::MAX).unwrap();
+        assert_eq!(rows.len(), 1);
+
+        drop(sink);
+        drop(db);
+        let _ = handle.join();
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(format!("{}-wal", path.display()));
+        let _ = std::fs::remove_file(format!("{}-shm", path.display()));
     }
 
     // -----------------------------------------------------------------------

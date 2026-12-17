@@ -123,6 +123,12 @@ impl Sink {
         self.db.last_event(bucket)
     }
 
+    /// §21.2: end timestamp of the most recent event across every bucket — the
+    /// "last recorded activity" point used at startup to detect an off→on gap.
+    pub fn last_activity_end_ms(&self) -> Result<Option<i64>, String> {
+        self.db.last_activity_end_ms()
+    }
+
     fn note_pending(&self, n: usize) {
         let total = self.pending.fetch_add(n, Ordering::Relaxed) + n;
         if total >= FLUSH_ROW_TRIGGER && !self.notify.is_closed() {

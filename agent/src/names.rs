@@ -66,6 +66,36 @@ pub fn is_browser_exe(exe: &str) -> bool {
     BROWSER_EXES.contains(&base.as_str())
 }
 
+/// Windows shell / system hosts that are NEVER real user activity (§21.1).
+/// These hosts (Start menu, search, text input, console, lock/logon screens)
+/// sit in the foreground at boot, lock, and Start-menu/Search usage — tracking
+/// them produced bogus multi-hour rows like "StartMenuExperienceHost 9h".
+/// The window watcher treats a foreground in one of these as NON-activity:
+/// it closes any open segment and emits NOTHING (same cancel-out as browsers).
+/// Case-insensitive basename match.
+const SHELL_SYSTEM_EXES: &[&str] = &[
+    "startmenuexperiencehost.exe", // Win10/11 Start menu + taskbar experience
+    "shellexperiencehost.exe",     // shell flyouts / notifications
+    "searchhost.exe",              // Win11 search host
+    "startmenuhost.exe",           // Start menu host
+    "shellhost.exe",               // shell host
+    "runtimebroker.exe",           // UWP runtime broker (foreground during app churn)
+    "textinputhost.exe",           // touch keyboard / text input
+    "searchprotocolhost.exe",      // search indexer
+    "searchfilterhost.exe",         // search indexer
+    "conhost.exe",                 // console host (console windows)
+    "lockapp.exe",                 // session lock screen (Win10/11)
+    "logonui.exe",                 // logon UI (legacy)
+];
+
+/// True when the exe basename is a Windows shell/system host → never activity
+/// (§21.1). The window watcher cancels these out exactly like browsers: close
+/// the open segment, emit no row.
+pub fn is_shell_system_exe(exe: &str) -> bool {
+    let base = exe_rsplit_basename(exe).to_ascii_lowercase();
+    SHELL_SYSTEM_EXES.contains(&base.as_str())
+}
+
 fn domain_map() -> &'static HashMap<&'static str, &'static str> {
     static MAP: OnceLock<HashMap<&'static str, &'static str>> = OnceLock::new();
     MAP.get_or_init(|| {
@@ -244,6 +274,39 @@ mod tests {
         assert!(!is_browser_exe("taskmgr.exe"));
         assert!(!is_browser_exe("code.exe"));
         assert!(!is_browser_exe("chrome_proxy.exe"));
+    }
+
+    #[test]
+    fn shell_system_exes_are_recognized_case_insensitively() {
+        // §21.1: every shell/system host on the skip list must be recognized —
+        // these produced the bogus "StartMenuExperienceHost 9h" rows.
+        for exe in [
+            "StartMenuExperienceHost.exe",
+            "ShellExperienceHost.exe",
+            "SearchHost.exe",
+            "StartMenuHost.exe",
+            "ShellHost.exe",
+            "RuntimeBroker.exe",
+            "TextInputHost.exe",
+            "SearchProtocolHost.exe",
+            "SearchFilterHost.exe",
+            "Conhost.exe",
+            "LockApp.exe",
+            "LogonUI.exe",
+        ] {
+            assert!(is_shell_system_exe(exe), "{exe} should be skipped as shell/system");
+        }
+        // Case-insensitive + full paths (the watcher resolves full exe paths).
+        assert!(is_shell_system_exe("STARTMENUEXPERIENCEHOST.EXE"));
+        assert!(is_shell_system_exe(r"C:\Windows\SystemApps\Microsoft.Windows.StartMenuExperienceHost_cw5n1h2txyewy\StartMenuExperienceHost.exe"));
+        assert!(is_shell_system_exe(r"C:\Windows\System32\Conhost.exe"));
+        // Real apps are NOT shell/system — they stay tracked.
+        assert!(!is_shell_system_exe("winword.exe"));
+        assert!(!is_shell_system_exe("code.exe"));
+        assert!(!is_shell_system_exe("chrome.exe"));
+        // Shell-ish names that are NOT on the list must not be skipped.
+        assert!(!is_shell_system_exe("explorer.exe"));
+        assert!(!is_shell_system_exe("taskmgr.exe"));
     }
 
     #[test]
