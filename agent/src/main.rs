@@ -138,17 +138,61 @@ async fn main() {
     let shared_cfg = SharedConfig::new(cfg.clone());
     let cfg = Arc::new(cfg);
 
-    // Data dir: --data-dir flag → <config dir>/db → <exe dir>/db.
-    let data_dir = match args.data_dir {
+    // Data dir: --data-dir flag → <config dir>/db → <exe dir>/db. §21.7: an
+    // unwritable location (e.g. a Program Files install running unelevated —
+    // the "broken after reboot" failure, where the DB writer could not commit
+    // and every event was silently dropped while /health still looked alive)
+    // falls back to the per-user %LOCALAPPDATA%\ActivityTimer\db so events are
+    // NEVER lost. If neither location is writable, fail loudly (a MessageBox in
+    // GUI mode) instead of running blind.
+    let requested_data_dir = match args.data_dir {
         Some(dir) => dir,
         None => config::default_data_dir(config_dir.as_deref()),
     };
+    let fallback_data_dir = config::fallback_data_dir();
+    let data_dir = match config::resolve_writable_data_dir(&requested_data_dir, fallback_data_dir.as_deref()) {
+        Some(dir) => dir,
+        None => fatal_startup_error(&format!(
+            "no writable data directory: {} is not writable{} — move the agent (exe + config) to a writable folder such as per-user AppData",
+            requested_data_dir.display(),
+            fallback_data_dir
+                .as_ref()
+                .map(|f| format!(" and fallback {} is not writable", f.display()))
+                .unwrap_or_default()
+        )),
+    };
+    let fell_back = data_dir != requested_data_dir;
+    if fell_back {
+        println!(
+            "[data-dir] {} is not writable — using {} instead (events are preserved there)",
+            requested_data_dir.display(),
+            data_dir.display()
+        );
+    }
     let db_path = data_dir.join("agent.db");
 
     let (db, writer_handle) = match Db::open(&db_path) {
         Ok(pair) => pair,
         Err(e) => fatal_startup_error(&format!("failed to open database {}: {e}", db_path.display())),
     };
+
+    // §21.7: the data dir fell back → import the legacy DB (meta/device_id,
+    // forward queue, cache ring) from the unwritable location so nothing is
+    // lost and the startup gap reconciliation below sees the imported history.
+    // Best-effort: a failure here just means starting with a fresh database.
+    if fell_back {
+        let legacy_db = requested_data_dir.join("agent.db");
+        match db.import_legacy_data(&legacy_db).await {
+            Ok(stats) => println!(
+                "[data-dir] imported legacy data from {}: {} meta / {} queued / {} cached events",
+                legacy_db.display(),
+                stats.meta,
+                stats.queued,
+                stats.events
+            ),
+            Err(e) => eprintln!("[data-dir] legacy import skipped ({e}) — starting with a fresh database"),
+        }
+    }
 
     // device_id: explicit from config, or auto-generated once + persisted.
     let device_id = match cfg.device_id.clone() {

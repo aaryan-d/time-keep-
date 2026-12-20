@@ -344,6 +344,77 @@ pub fn default_data_dir(config_dir: Option<&Path>) -> PathBuf {
 }
 
 // ---------------------------------------------------------------------------
+// §21.7 — writable data-dir resolution (unwritable-install hardening)
+// ---------------------------------------------------------------------------
+
+/// Probe file used to verify a data dir is actually writable. The name carries
+/// the pid so two agents starting simultaneously can't delete each other's
+/// probe (a shared name would race: A writes, B writes, A deletes, B's delete
+/// fails → B wrongly concludes the dir is unwritable).
+fn write_probe_path(dir: &Path) -> PathBuf {
+    dir.join(format!(".agent-write-probe-{}", std::process::id()))
+}
+
+/// True when `dir` can serve as the agent's data dir (§21.7):
+///  1. it exists or can be created (a path whose parent is a file fails here),
+///  2. a probe file can be written there and deleted again,
+///  3. any existing `agent.db` / `agent.db-wal` / `agent.db-shm` is openable
+///     for writing — WAL-mode SQLite needs write access to those to record
+///     anything, even when the directory itself is writable.
+///
+/// This catches the Program-Files install case (db/ created by an elevated
+/// process; standard users get read-only access) BEFORE the DB opens: without
+/// the probe the agent runs with a dead DB writer and silently loses every
+/// event (the "broken after reboot" failure — observed in the field: the
+/// writer thread could not commit to a read-only `db/`, `/health` counted the
+/// dropped writes, and GUI-mode stderr hid the error).
+pub fn dir_is_writable(dir: &Path) -> bool {
+    // 1. The dir must exist or be creatable.
+    if !dir.is_dir() && std::fs::create_dir_all(dir).is_err() {
+        return false;
+    }
+    // 2. Probe file: create + write + delete.
+    let probe = write_probe_path(dir);
+    if std::fs::write(&probe, b"probe").is_err() || std::fs::remove_file(&probe).is_err() {
+        return false;
+    }
+    // 3. Existing DB files must be openable read-write (no bytes are written —
+    //    this only checks the access permission).
+    for name in ["agent.db", "agent.db-wal", "agent.db-shm"] {
+        let file = dir.join(name);
+        if file.is_file() && std::fs::OpenOptions::new().write(true).open(&file).is_err() {
+            return false;
+        }
+    }
+    true
+}
+
+/// Fallback data dir: `%LOCALAPPDATA%\ActivityTimer\db` — the standard
+/// per-user location, writable for the interactive user even when the exe
+/// lives in a read-only folder (Program Files). None when LOCALAPPDATA is not
+/// set (then there is nothing to fall back to and the caller must fail loudly).
+pub fn fallback_data_dir() -> Option<PathBuf> {
+    std::env::var_os("LOCALAPPDATA")
+        .filter(|v| !v.is_empty())
+        .map(|v| PathBuf::from(v).join("ActivityTimer").join("db"))
+}
+
+/// Resolve a WRITABLE data dir (§21.7): `requested` when it is writable, else
+/// `fallback` when that is writable, else `None` — the caller must then fail
+/// LOUDLY (a fatal, visible error), never run with a data dir that silently
+/// drops writes.
+pub fn resolve_writable_data_dir(requested: &Path, fallback: Option<&Path>) -> Option<PathBuf> {
+    if dir_is_writable(requested) {
+        return Some(requested.to_path_buf());
+    }
+    let fb = fallback?;
+    if dir_is_writable(fb) {
+        return Some(fb.to_path_buf());
+    }
+    None
+}
+
+// ---------------------------------------------------------------------------
 // Runtime flags (shared with handlers + background loops)
 // ---------------------------------------------------------------------------
 
@@ -741,6 +812,87 @@ mod tests {
         assert!(resolve_device_id(&file).is_none());
         let explicit = FileConfig { device_id: Some("  my-dev  ".into()), ..Default::default() };
         assert_eq!(resolve_device_id(&explicit).as_deref(), Some("my-dev"));
+    }
+
+    // -----------------------------------------------------------------------
+    // §21.7 — writable data-dir resolution
+    // -----------------------------------------------------------------------
+
+    fn temp_base(name: &str) -> std::path::PathBuf {
+        use std::time::{SystemTime, UNIX_EPOCH};
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+        std::env::temp_dir().join(format!("activity-timer-agent-cfg-{}-{}-{}", name, std::process::id(), nanos))
+    }
+
+    #[test]
+    fn writable_dir_is_accepted_and_probe_cleaned_up() {
+        let dir = temp_base("writable");
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(dir_is_writable(&dir), "a fresh temp dir must be writable");
+        // The probe file must not linger.
+        assert!(!write_probe_path(&dir).exists(), "probe file must be deleted");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn unwritable_requested_dir_falls_back() {
+        // A requested path whose PARENT is a file → create_dir_all fails.
+        let base = temp_base("fallback");
+        std::fs::create_dir_all(&base).unwrap();
+        let blocker = base.join("blocker");
+        std::fs::write(&blocker, b"x").unwrap();
+        let requested = blocker.join("db");
+        let fallback = base.join("fallback-db");
+        let resolved = resolve_writable_data_dir(&requested, Some(&fallback));
+        assert_eq!(resolved, Some(fallback.clone()), "must fall back to the writable location");
+        assert!(fallback.is_dir(), "the fallback dir must be created");
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    #[test]
+    fn no_writable_location_returns_none() {
+        let base = temp_base("none");
+        std::fs::create_dir_all(&base).unwrap();
+        let blocker = base.join("blocker");
+        std::fs::write(&blocker, b"x").unwrap();
+        // No fallback offered …
+        assert!(resolve_writable_data_dir(&blocker.join("db"), None).is_none());
+        // … and a fallback that is itself unwritable.
+        assert!(resolve_writable_data_dir(&blocker.join("db"), Some(&blocker.join("also-bad"))).is_none());
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    #[test]
+    fn writable_dir_with_read_only_db_file_is_rejected() {
+        // The dir is writable, but an existing agent.db is read-only (e.g.
+        // created by another user / an elevated process) → SQLite could not
+        // record anything, so the dir must be rejected (§21.7 step 3).
+        let dir = temp_base("rofile");
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_file = dir.join("agent.db");
+        std::fs::write(&db_file, b"SQLite format 3\0").unwrap();
+        // Mark read-only (Windows FILE_ATTRIBUTE_READONLY → write-opens denied).
+        let wide: Vec<u16> = db_file.to_string_lossy().encode_utf16().chain(std::iter::once(0)).collect();
+        unsafe {
+            use windows_sys::Win32::Storage::FileSystem::{SetFileAttributesW, FILE_ATTRIBUTE_READONLY};
+            assert_ne!(SetFileAttributesW(wide.as_ptr(), FILE_ATTRIBUTE_READONLY), 0);
+        }
+        assert!(!dir_is_writable(&dir), "a read-only agent.db must make the dir unwritable");
+        // Restore the attribute so cleanup can delete the file.
+        unsafe {
+            use windows_sys::Win32::Storage::FileSystem::{SetFileAttributesW, FILE_ATTRIBUTE_NORMAL};
+            let _ = SetFileAttributesW(wide.as_ptr(), FILE_ATTRIBUTE_NORMAL);
+        }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn fallback_data_dir_is_under_localappdata() {
+        // LOCALAPPDATA is set in every interactive Windows session; the shape
+        // is what matters (per-user location, ActivityTimer subdir).
+        if let Some(dir) = fallback_data_dir() {
+            assert!(dir.ends_with("ActivityTimer/db") || dir.display().to_string().contains("ActivityTimer"), "unexpected fallback: {dir:?}");
+        }
     }
 
     #[test]

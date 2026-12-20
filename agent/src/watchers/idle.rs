@@ -41,6 +41,10 @@ const BUCKET_ID: &str = "aw-watcher-afk";
 /// Window bucket — the other agent-owned bucket whose open segment §21.2 closes
 /// so it never spans an off→on gap.
 const BUCKET_WINDOW: &str = "aw-watcher-window";
+/// Web bucket — extension-fed, but its open segment is closed by §21.2 too: a
+/// browser left open at shutdown would otherwise span the whole off period as
+/// "active" web time on the server.
+const BUCKET_WEB: &str = "aw-watcher-web";
 /// Floor for the one-shot deadline so a zero/negative remainder can't spin.
 const MIN_WAIT: Duration = Duration::from_millis(50);
 
@@ -145,8 +149,8 @@ pub fn close_open_segment_duration(start_ms: i64, duration_ms: i64, close_at: i6
 ///
 /// When the gap between the last recorded activity and now exceeds the idle
 /// threshold, the machine was off/absent for that span. This function:
-///  1. closes any OPEN agent-bucket segment so it ends at the gap start (it never
-///     spans the off period), and
+///  1. closes any OPEN segment in the window / afk / web buckets so it ends at
+///     the gap start (it never spans the off period), and
 ///  2. emits a closed IDLE event covering `[gap_start, gap_end]` so the in-between
 ///     time is recorded as idle on the server (not active, not a mystery gap).
 ///
@@ -162,8 +166,10 @@ pub async fn reconcile_startup_gap(sink: &Sink, config: &Config) -> Option<GapId
     let threshold_ms = (config.idle_threshold_secs() * 1000) as i64;
     let (gap_start, gap_end) = gap_idle_window(last_event_ts, now_ms, threshold_ms)?;
 
-    // 1. Close open agent-bucket segments so they never span the off period.
-    for bucket in [BUCKET_WINDOW, BUCKET_ID] {
+    // 1. Close open segments in every bucket so none spans the off period
+    //    (window + afk are agent-owned; web is extension-fed but its open
+    //    segment must not span the gap either).
+    for bucket in [BUCKET_WINDOW, BUCKET_ID, BUCKET_WEB] {
         if let Ok(Some(last)) = sink.last_event(bucket) {
             if let Some(dur) = close_open_segment_duration(last.timestamp_ms, last.duration_ms, gap_start) {
                 let close = RawEvent {
@@ -510,6 +516,135 @@ mod tests {
             "window segment closed at gap start (~6 h), got {}",
             win_last.duration_ms
         );
+
+        drop(sink);
+        drop(db);
+        let _ = handle.join();
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(format!("{}-wal", path.display()));
+        let _ = std::fs::remove_file(format!("{}-shm", path.display()));
+    }
+
+    #[tokio::test]
+    async fn startup_gap_closes_open_web_segment_too() {
+        // §21.2: an OPEN web segment (browser left open at shutdown) must not
+        // span the off period either — it is closed at the gap start exactly
+        // like the window/afk segments.
+        use crate::db::Db;
+        use std::sync::atomic::{AtomicU32, Ordering as AtomicOrdering};
+        static COUNTER: AtomicU32 = AtomicU32::new(0);
+
+        let path = std::env::temp_dir().join(format!(
+            "activity-timer-agent-idle-webgap-{}-{}.db",
+            std::process::id(),
+            COUNTER.fetch_add(1, AtomicOrdering::Relaxed)
+        ));
+        let _ = std::fs::remove_file(&path);
+        let (db, handle) = Db::open(&path).expect("open test db");
+        let (notify_tx, notify_rx) = mpsc::channel(1);
+        drop(notify_rx);
+        let runtime = Arc::new(RuntimeFlags::new());
+        let sink = Sink::new(db.clone(), notify_tx, runtime.clone());
+        let config = crate::config::unit_test_config(); // idle threshold 180 s
+
+        const HOUR: i64 = 3_600_000;
+        let t0 = win32::now_ms();
+        // Last recorded activity: an afk not-idle segment ending 4 h ago (closed).
+        db.record(
+            BUCKET_ID,
+            vec![RawEvent {
+                timestamp_ms: t0 - 5 * HOUR,
+                duration_ms: HOUR,
+                data: r#"{"status":"not-idle"}"#.to_string(),
+            }],
+        )
+        .await
+        .unwrap();
+        // An OPEN web segment from 6 h ago (browser still open at shutdown).
+        db.record(
+            BUCKET_WEB,
+            vec![RawEvent {
+                timestamp_ms: t0 - 6 * HOUR,
+                duration_ms: 0,
+                data: r#"{"url":"https://youtube.com/watch","domain":"youtube.com"}"#.to_string(),
+            }],
+        )
+        .await
+        .unwrap();
+
+        let gap = reconcile_startup_gap(&sink, &config).await.expect("a gap should be recorded");
+        // gap_start = last activity end = t0 - 4 h.
+        assert!((gap.start_ms - (t0 - 4 * HOUR)).abs() < 5_000, "gap starts at last activity end");
+
+        db.sync().await.unwrap();
+        let web_last = db.last_event(BUCKET_WEB).unwrap().expect("web row present");
+        assert!(web_last.duration_ms > 0, "open web segment must be closed, not left duration-0");
+        // Closed at gap start (t0 - 4 h): duration ≈ 2 h (from t0 - 6 h).
+        assert!(
+            (2 * HOUR - 5_000..=2 * HOUR + 5_000).contains(&web_last.duration_ms),
+            "web segment closed at gap start (~2 h), got {}",
+            web_last.duration_ms
+        );
+
+        drop(sink);
+        drop(db);
+        let _ = handle.join();
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(format!("{}-wal", path.display()));
+        let _ = std::fs::remove_file(format!("{}-shm", path.display()));
+    }
+
+    #[tokio::test]
+    async fn startup_gap_survives_cache_purge_via_forward_queue() {
+        // §21.2 robustness: the events ring is purged after the retention
+        // window, but the forward queue is NEVER purged. When the ring is gone
+        // (agent offline longer than the retention window) the gap detection
+        // must still see the last recorded activity via the queue and record
+        // the gap as idle.
+        use crate::db::Db;
+        use std::sync::atomic::{AtomicU32, Ordering as AtomicOrdering};
+        static COUNTER: AtomicU32 = AtomicU32::new(0);
+
+        let path = std::env::temp_dir().join(format!(
+            "activity-timer-agent-idle-queuegap-{}-{}.db",
+            std::process::id(),
+            COUNTER.fetch_add(1, AtomicOrdering::Relaxed)
+        ));
+        let _ = std::fs::remove_file(&path);
+        let (db, handle) = Db::open(&path).expect("open test db");
+        let (notify_tx, notify_rx) = mpsc::channel(1);
+        drop(notify_rx);
+        let runtime = Arc::new(RuntimeFlags::new());
+        let sink = Sink::new(db.clone(), notify_tx, runtime.clone());
+        let config = crate::config::unit_test_config();
+
+        const HOUR: i64 = 3_600_000;
+        let t0 = win32::now_ms();
+        // A closed afk event 4 h ago (lands in BOTH the ring and the queue).
+        db.record(
+            BUCKET_ID,
+            vec![RawEvent {
+                timestamp_ms: t0 - 5 * HOUR,
+                duration_ms: HOUR,
+                data: r#"{"status":"not-idle"}"#.to_string(),
+            }],
+        )
+        .await
+        .unwrap();
+        // Simulate the retention purge wiping the ring (queue untouched).
+        let purged = db.purge(t0).await.unwrap();
+        assert_eq!(purged, 1, "the ring row should be purged");
+        assert_eq!(db.queue_count(), 1, "the queue must survive the purge");
+        assert!(db.last_event(BUCKET_ID).unwrap().is_none(), "ring is empty");
+
+        // Gap detection must still find the last activity via the queue.
+        let gap = reconcile_startup_gap(&sink, &config).await.expect("gap detected via forward queue");
+        assert!((gap.start_ms - (t0 - 4 * HOUR)).abs() < 5_000, "gap starts at queued last-activity end");
+
+        db.sync().await.unwrap();
+        let afk_last = db.last_event(BUCKET_ID).unwrap().expect("gap-idle recorded");
+        assert_eq!(afk_last.data.get("status").and_then(|v| v.as_str()), Some("idle"));
+        assert!(afk_last.duration_ms >= 4 * HOUR - 5_000, "gap-idle spans ~4 h, got {}", afk_last.duration_ms);
 
         drop(sink);
         drop(db);

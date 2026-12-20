@@ -28,7 +28,7 @@
 //! collapse — only same (bucket, ts, data) or same-tab late-detail pairs merge.
 
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
 use std::sync::Mutex;
@@ -73,6 +73,15 @@ pub struct QueuedEvent {
     pub data: String,
 }
 
+/// Result of a §21.7 legacy-data import: how many rows were copied from the
+/// legacy `agent.db` (meta / forward queue / cache ring).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ImportStats {
+    pub meta: usize,
+    pub queued: usize,
+    pub events: usize,
+}
+
 /// Messages sent to the writer thread. Ops that carry a reply channel let the
 /// caller get exact counts (or an error) once its work is committed; watcher
 /// emits pass `None` and are fire-and-forget.
@@ -102,6 +111,14 @@ enum WriteOp {
     /// row (no residue left behind between cycles).
     Sync {
         reply: oneshot::Sender<Result<(), String>>,
+    },
+    /// §21.7: one-shot import of a legacy `agent.db` (from an unwritable data
+    /// dir that the agent had to fall back from) into this DB — meta rows, the
+    /// whole forward queue, and the cache ring. Awaited (forces an immediate
+    /// flush) so the caller knows the import landed before starting reconcile.
+    ImportLegacy {
+        legacy_path: PathBuf,
+        reply: oneshot::Sender<Result<ImportStats, String>>,
     },
 }
 
@@ -232,6 +249,25 @@ impl Db {
         reply_rx.await.map_err(|_| "writer thread dropped the reply".to_string())?
     }
 
+    /// §21.7: import meta + forward queue + cache ring from a legacy `agent.db`
+    /// (the one in the data dir the agent had to fall back FROM). Used when the
+    /// resolved data dir was unwritable (e.g. a Program Files install running
+    /// unelevated) and the agent fell back to `%LOCALAPPDATA%\ActivityTimer\db`:
+    /// without this, the forward queue (un-relayed events), the cache ring
+    /// (idle-backfill state + `/current`) and the device identity would all be
+    /// lost with the old dir. The legacy DB is staged to a writable temp copy
+    /// first (the legacy dir may be read-only, and a WAL-mode DB can need write
+    /// access for recovery); rows are copied verbatim — queue/cache ids are
+    /// regenerated (they are local-only). Errors are returned to the caller,
+    /// which treats them as non-fatal (the agent runs with a fresh DB anyway).
+    pub async fn import_legacy_data(&self, legacy_path: &Path) -> Result<ImportStats, String> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.writer_tx
+            .send(WriteOp::ImportLegacy { legacy_path: legacy_path.to_path_buf(), reply: reply_tx })
+            .map_err(|_| "writer thread is gone".to_string())?;
+        reply_rx.await.map_err(|_| "writer thread dropped the reply".to_string())?
+    }
+
     // ------------------------------------------------------------------
     // Read path (separate connection — never blocks writes)
     // ------------------------------------------------------------------
@@ -294,15 +330,30 @@ impl Db {
         })
     }
 
-    /// §21.2: end timestamp of the MOST RECENT event across every bucket —
-    /// `MAX(timestamp_ms + duration_ms)`. This is the agent's "last recorded
-    /// activity" point, used at startup to detect an off→on gap (shutdown /
-    /// long absence): `gap = now − last_activity_end_ms`. An OPEN (duration-0)
-    /// row contributes its start timestamp (the best available estimate of when
-    /// activity last reached the cache). None when the cache is empty.
+    /// §21.2: end timestamp of the MOST RECENT recorded event —
+    /// `MAX(timestamp_ms + duration_ms)` across every bucket, considering BOTH
+    /// the events cache ring AND the forward queue. This is the agent's "last
+    /// recorded activity" point, used at startup to detect an off→on gap
+    /// (shutdown / long absence): `gap = now − last_activity_end_ms`. An OPEN
+    /// (duration-0) row contributes its start timestamp (the best available
+    /// estimate of when activity last reached the cache). None when both are
+    /// empty.
+    ///
+    /// The forward queue is included because it is NEVER purged, while the
+    /// events ring is purged after `CACHE_RING_DAYS`. In the common case the
+    /// two agree (every event lands in both), so this is a no-op change — but
+    /// it keeps gap detection correct when the ring was purged (agent offline
+    /// longer than the retention window) while un-relayed events remain queued,
+    /// and after a §21.7 legacy import where the ring may lag the queue.
     pub fn last_activity_end_ms(&self) -> Result<Option<i64>, String> {
         self.with_reader(|conn| {
-            let mut stmt = conn.prepare("SELECT MAX(timestamp_ms + duration_ms) FROM events")?;
+            let mut stmt = conn.prepare(
+                "SELECT MAX(end_ms) FROM ( \
+                     SELECT timestamp_ms + duration_ms AS end_ms FROM events \
+                     UNION ALL \
+                     SELECT timestamp_ms + duration_ms AS end_ms FROM forward_queue \
+                 )",
+            )?;
             stmt.query_row([], |r| r.get::<_, Option<i64>>(0))
         })
     }
@@ -511,6 +562,7 @@ enum DeferredReply {
     Record(oneshot::Sender<Result<(usize, usize), String>>),
     Count(oneshot::Sender<Result<usize, String>>),
     Unit(oneshot::Sender<Result<(), String>>),
+    Import(oneshot::Sender<Result<ImportStats, String>>),
 }
 
 /// Outcome of one op, delivered to its caller after commit.
@@ -518,6 +570,7 @@ enum OpResult {
     InsertedMerge { inserted: usize, merged: usize },
     Count(usize),
     Unit,
+    Imported(ImportStats),
     Err(String),
 }
 
@@ -533,6 +586,9 @@ fn deliver(reply: Option<DeferredReply>, result: OpResult) {
         (DeferredReply::Unit(tx), OpResult::Unit) => {
             let _ = tx.send(Ok(()));
         }
+        (DeferredReply::Import(tx), OpResult::Imported(stats)) => {
+            let _ = tx.send(Ok(stats));
+        }
         // Errors (or any shape mismatch) → send the error on whatever channel we have.
         (tx, other) => {
             let msg = match other {
@@ -547,6 +603,9 @@ fn deliver(reply: Option<DeferredReply>, result: OpResult) {
                     let _ = t.send(Err(msg));
                 }
                 DeferredReply::Unit(t) => {
+                    let _ = t.send(Err(msg));
+                }
+                DeferredReply::Import(t) => {
                     let _ = t.send(Err(msg));
                 }
             }
@@ -567,7 +626,7 @@ fn op_needs_reply(op: &WriteOp) -> bool {
     match op {
         WriteOp::Record { reply, .. } => reply.is_some(),
         WriteOp::Purge { reply, .. } => reply.is_some(),
-        WriteOp::QueueDelete { .. } | WriteOp::SetMeta { .. } | WriteOp::Sync { .. } => true, // always awaited
+        WriteOp::QueueDelete { .. } | WriteOp::SetMeta { .. } | WriteOp::Sync { .. } | WriteOp::ImportLegacy { .. } => true, // always awaited
     }
 }
 
@@ -593,6 +652,9 @@ fn fail_op(op: WriteOp, msg: &str) {
             }
         }
         WriteOp::Sync { reply, .. } => {
+            let _ = reply.send(Err(msg.to_string()));
+        }
+        WriteOp::ImportLegacy { reply, .. } => {
             let _ = reply.send(Err(msg.to_string()));
         }
     }
@@ -688,7 +750,116 @@ fn run_op<'c>(
             out.push((Some(DeferredReply::Unit(reply)), OpResult::Unit));
             None
         }
+        WriteOp::ImportLegacy { legacy_path, reply } => match import_legacy_into(stmts, &legacy_path) {
+            Ok(stats) => {
+                out.push((Some(DeferredReply::Import(reply)), OpResult::Imported(stats)));
+                None
+            }
+            Err(e) => {
+                out.push((Some(DeferredReply::Import(reply)), OpResult::Err(e.clone())));
+                Some(e)
+            }
+        },
     }
+}
+
+/// §21.7: one-shot import implementation (runs on the writer thread, inside
+/// the batch transaction). The legacy DB is staged to a writable temp copy —
+/// the legacy dir may be read-only, and a WAL-mode DB can need write access
+/// for recovery — then its `meta` / `forward_queue` / `events` rows are copied
+/// verbatim into this DB (queue/cache ids regenerate; they are local-only).
+/// Returns the per-table row counts. Any error aborts the whole import (the
+/// batch transaction rolls back) — the caller treats it as non-fatal and runs
+/// with a fresh database.
+fn import_legacy_into(stmts: &mut WriteStmts<'_>, legacy_path: &Path) -> Result<ImportStats, String> {
+    // Nothing to import when the legacy DB is absent (e.g. the unwritable dir
+    // never held a database) — bail BEFORE creating any staging dir.
+    if !legacy_path.is_file() {
+        return Err(format!("legacy database {} not found", legacy_path.display()));
+    }
+
+    // Stage the legacy DB (plus any WAL companions) into a writable temp dir:
+    // the legacy dir may be read-only, and a WAL-mode DB can need write access
+    // for recovery, so we copy it somewhere writable and import from the copy.
+    let staging = std::env::temp_dir().join(format!(
+        "activity-timer-agent-import-{}-{}",
+        std::process::id(),
+        now_ms()
+    ));
+    fs::create_dir_all(&staging).map_err(|e| format!("create staging dir {}: {e}", staging.display()))?;
+
+    let result = (|| -> Result<ImportStats, String> {
+        let staged_db = staging.join("legacy.db");
+        fs::copy(legacy_path, &staged_db).map_err(|e| format!("copy legacy {}: {e}", legacy_path.display()))?;
+        // Best-effort WAL companions: a stale -wal/-shm may hold un-checkpointed
+        // frames; copying them lets SQLite recover them in the writable staging dir.
+        for suffix in ["-wal", "-shm"] {
+            let src = PathBuf::from(format!("{}{}", legacy_path.display(), suffix));
+            if src.is_file() {
+                let dst = PathBuf::from(format!("{}{}", staged_db.display(), suffix));
+                let _ = fs::copy(&src, &dst);
+            }
+        }
+
+        // The staged copy exists (just copied) — open it read-write for the
+        // recovery + scan. `Connection::open` uses READWRITE|CREATE, which is
+        // exactly right here.
+        let conn = Connection::open(&staged_db).map_err(|e| format!("open staged {}: {e}", staged_db.display()))?;
+        let mut stats = ImportStats::default();
+
+        // meta (device_id, extension_seen, …) — upsert so an existing key here
+        // is refreshed from the legacy DB.
+        {
+            let mut stmt = conn
+                .prepare("SELECT key, value FROM meta ORDER BY key")
+                .map_err(|e| format!("legacy meta query: {e}"))?;
+            let mut rows = stmt.query([]).map_err(|e| format!("legacy meta scan: {e}"))?;
+            while let Some(row) = rows.next().map_err(|e| format!("legacy meta row: {e}"))? {
+                let key: String = row.get(0).map_err(|e| e.to_string())?;
+                let value: String = row.get(1).map_err(|e| e.to_string())?;
+                stmts.meta_upsert.execute(params![key, value]).map_err(|e| e.to_string())?;
+                stats.meta += 1;
+            }
+        }
+        // forward_queue — the durable record of events not yet relayed. Copied
+        // in id order so the relay's oldest-first peek stays meaningful.
+        {
+            let mut stmt = conn
+                .prepare("SELECT bucket, timestamp_ms, duration_ms, data, created_ms FROM forward_queue ORDER BY id")
+                .map_err(|e| format!("legacy queue query: {e}"))?;
+            let mut rows = stmt.query([]).map_err(|e| format!("legacy queue scan: {e}"))?;
+            while let Some(row) = rows.next().map_err(|e| format!("legacy queue row: {e}"))? {
+                let bucket: String = row.get(0).map_err(|e| e.to_string())?;
+                let ts: i64 = row.get(1).map_err(|e| e.to_string())?;
+                let dur: i64 = row.get(2).map_err(|e| e.to_string())?;
+                let data: String = row.get(3).map_err(|e| e.to_string())?;
+                let created: i64 = row.get(4).map_err(|e| e.to_string())?;
+                stmts.queue_insert.execute(params![bucket, ts, dur, data, created]).map_err(|e| e.to_string())?;
+                stats.queued += 1;
+            }
+        }
+        // events cache ring — verbatim rows (already heartbeat-merged); this is
+        // what powers /current, /summary and the §21.2 gap reconciliation.
+        {
+            let mut stmt = conn
+                .prepare("SELECT bucket_id, timestamp_ms, duration_ms, data FROM events ORDER BY id")
+                .map_err(|e| format!("legacy events query: {e}"))?;
+            let mut rows = stmt.query([]).map_err(|e| format!("legacy events scan: {e}"))?;
+            while let Some(row) = rows.next().map_err(|e| format!("legacy events row: {e}"))? {
+                let bucket: String = row.get(0).map_err(|e| e.to_string())?;
+                let ts: i64 = row.get(1).map_err(|e| e.to_string())?;
+                let dur: i64 = row.get(2).map_err(|e| e.to_string())?;
+                let data: String = row.get(3).map_err(|e| e.to_string())?;
+                stmts.event_insert.execute(params![bucket, ts, dur, data]).map_err(|e| e.to_string())?;
+                stats.events += 1;
+            }
+        }
+        Ok(stats)
+    })();
+
+    // Always remove the staging dir (Ok or Err) — no temp-dir leaks.
+    let _ = fs::remove_dir_all(&staging);
+    result
 }
 
 /// Heartbeat-merge ingest into the cache + raw append to the forward queue:
@@ -1296,6 +1467,100 @@ mod tests {
         // Ends: window 1_500, afk 2_000 (open), web 1_500 → max 2_000.
         assert_eq!(db.last_activity_end_ms().unwrap(), Some(2_000));
 
+        drop(db);
+        let _ = handle.join();
+        remove_db_files(&path);
+    }
+
+    #[tokio::test]
+    async fn last_activity_end_ms_considers_forward_queue_after_ring_purge() {
+        // §21.2 robustness: the events ring is purged but the forward queue is
+        // NOT — last_activity_end_ms must still report the queued last activity
+        // so startup gap detection survives a long offline period.
+        let (db, handle, path) = test_db("lastactivityqueue");
+
+        db.record("aw-watcher-afk", vec![ev(10_000, 5_000, r#"{"status":"not-idle"}"#)]).await.unwrap();
+        assert_eq!(db.last_activity_end_ms().unwrap(), Some(15_000));
+
+        // Purge the whole ring (cutoff above every event); queue untouched.
+        let purged = db.purge(20_000).await.unwrap();
+        assert_eq!(purged, 1);
+        assert!(db.last_event("aw-watcher-afk").unwrap().is_none(), "ring is empty");
+        // … but the queued event still anchors gap detection.
+        assert_eq!(db.last_activity_end_ms().unwrap(), Some(15_000), "queue must still anchor the last activity");
+
+        drop(db);
+        let _ = handle.join();
+        remove_db_files(&path);
+    }
+
+    #[tokio::test]
+    async fn import_legacy_data_copies_meta_queue_and_events() {
+        // §21.7: a legacy agent.db (from an unwritable data dir) is imported
+        // into a fresh DB — meta (device_id), forward queue, and cache ring all
+        // survive so nothing is lost on the fallback.
+        let legacy_path = std::env::temp_dir().join(format!(
+            "activity-timer-agent-import-legacy-{}-{}.db",
+            std::process::id(),
+            now_ms()
+        ));
+        remove_db_files(&legacy_path);
+
+        // Build the legacy DB: device_id meta + one window event + one afk event.
+        {
+            let (legacy, legacy_handle) = Db::open(&legacy_path).expect("open legacy db");
+            legacy.set_meta("device_id", "dev-legacy-123").await.unwrap();
+            legacy.set_meta("extension_seen", "1").await.unwrap();
+            legacy
+                .record(
+                    "aw-watcher-window",
+                    vec![ev(1_000, 2_000, r#"{"app":"Word","title":"doc","exe":"winword.exe"}"#)],
+                )
+                .await
+                .unwrap();
+            legacy
+                .record(
+                    "aw-watcher-afk",
+                    vec![ev(5_000, 0, r#"{"status":"not-idle"}"#)],
+                )
+                .await
+                .unwrap();
+            legacy.sync().await.unwrap();
+            drop(legacy);
+            let _ = legacy_handle.join();
+        }
+
+        // Fresh target DB → import.
+        let (db, handle, path) = test_db("importtarget");
+        let stats = db.import_legacy_data(&legacy_path).await.expect("import should succeed");
+        assert_eq!(stats.meta, 2, "device_id + extension_seen");
+        assert_eq!(stats.queued, 2, "window + afk queue rows");
+        assert_eq!(stats.events, 2, "window + afk cache rows");
+
+        // device_id meta survived (so resolve_auto_device_id reuses it).
+        assert_eq!(db.get_meta("device_id").unwrap().as_deref(), Some("dev-legacy-123"));
+        // Queue + cache ring survived.
+        assert_eq!(db.queue_count(), 2);
+        assert_eq!(db.last_event("aw-watcher-window").unwrap().map(|r| r.duration_ms), Some(2_000));
+        // Gap detection sees the imported last activity (afk open at 5_000).
+        assert_eq!(db.last_activity_end_ms().unwrap(), Some(5_000));
+
+        drop(db);
+        let _ = handle.join();
+        remove_db_files(&path);
+        remove_db_files(&legacy_path);
+    }
+
+    #[tokio::test]
+    async fn import_legacy_data_missing_file_is_a_clean_error() {
+        // A non-existent legacy DB returns an error (the caller treats it as
+        // non-fatal and runs fresh) — it must NOT panic or corrupt the target.
+        let (db, handle, path) = test_db("importmissing");
+        let missing = std::env::temp_dir().join("activity-timer-agent-import-does-not-exist.db");
+        let err = db.import_legacy_data(&missing).await.expect_err("missing legacy db must error");
+        assert!(err.contains("not found"), "unexpected error: {err}");
+        // Target DB is still healthy.
+        assert_eq!(db.queue_count(), 0);
         drop(db);
         let _ = handle.join();
         remove_db_files(&path);
