@@ -8,6 +8,12 @@
 //! [`crate::config::RuntimeFlags`]). Both are REPORTED on `/health` for live
 //! verification only — neither gates anything anymore.
 //!
+//! Media playback events (`aw-watcher-media`) stamp [`LAST_MEDIA_EVENT_MS`]
+//! with the SAME freshness window — unlike the web stamp, this one DOES gate
+//! something: the idle watcher suppresses idle transitions while the stamp is
+//! fresh (podcast + no input = podcast time, not idle). See
+//! [`crate::watchers::idle`].
+//!
 //! The window watcher IGNORES browser foreground UNCONDITIONALLY (see
 //! `watchers/window.rs`): a known browser exe never produces a window app row,
 //! regardless of the extension's state. Browser time comes solely from these
@@ -42,6 +48,40 @@ pub fn extension_active() -> bool {
     active_at(LAST_WEB_EVENT_MS.load(Ordering::Relaxed), win32::now_ms())
 }
 
+/// Wall-clock ms of the most recent successful `aw-watcher-media` ingest.
+/// 0 = never. Mirrors [`LAST_WEB_EVENT_MS`].
+pub static LAST_MEDIA_EVENT_MS: AtomicU64 = AtomicU64::new(0);
+
+/// Called by the API on every successful `aw-watcher-media` ingest batch.
+/// Unlike the web stamp, this one GATES behavior: the idle watcher suppresses
+/// idle transitions while the stamp is fresh (podcast + no input = podcast
+/// time, not idle). See [`crate::watchers::idle`].
+pub fn note_media_event() {
+    let now = win32::now_ms().max(0) as u64;
+    LAST_MEDIA_EVENT_MS.store(now, Ordering::Relaxed);
+}
+
+/// True when media events arrived within [`WEB_ACTIVE_WINDOW_MS`] — the idle
+/// watcher's suppression gate: while media plays, no idle transition is emitted.
+pub fn media_active() -> bool {
+    active_at(LAST_MEDIA_EVENT_MS.load(Ordering::Relaxed), win32::now_ms())
+}
+
+/// Ms until the media stamp goes stale (0 = never stamped or already stale).
+/// The idle watcher's media-aware wait uses this so the loop wakes around the
+/// moment suppression can end instead of spinning on the one-shot floor;
+/// heartbeats keep refreshing the stamp while playback continues.
+pub fn media_stale_in_ms() -> i64 {
+    let stamp = LAST_MEDIA_EVENT_MS.load(Ordering::Relaxed);
+    if stamp == 0 {
+        return 0;
+    }
+    (stamp as i64)
+        .saturating_add(WEB_ACTIVE_WINDOW_MS)
+        .saturating_sub(win32::now_ms())
+        .max(0)
+}
+
 /// Pure decision function (testable without touching the global stamp):
 /// active iff a stamp exists and is no older than the window.
 pub fn active_at(last_ms: u64, now_ms: i64) -> bool {
@@ -49,6 +89,21 @@ pub fn active_at(last_ms: u64, now_ms: i64) -> bool {
         return false;
     }
     now_ms.saturating_sub(last_ms as i64) <= WEB_ACTIVE_WINDOW_MS
+}
+
+/// Test-only serialization lock for [`LAST_MEDIA_EVENT_MS`]: the stamp is
+/// process-global, so the idle-watcher suppression tests and the media-ingest
+/// tests must not trample each other. Every test that stamps or overrides the
+/// media stamp holds this lock for the duration of its observation window.
+#[cfg(test)]
+pub static MEDIA_STAMP_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Test hook: set the media stamp directly (e.g. backdate it to simulate
+/// "media went stale" without waiting out the 120 s window). Production code
+/// never calls this.
+#[cfg(test)]
+pub fn set_last_media_event_ms_for_test(ms: u64) {
+    LAST_MEDIA_EVENT_MS.store(ms, Ordering::Relaxed);
 }
 
 #[cfg(test)]
@@ -82,5 +137,38 @@ mod tests {
         let stamp = LAST_WEB_EVENT_MS.load(Ordering::Relaxed) as i64;
         assert!(stamp >= before && stamp <= after);
         assert!(extension_active());
+    }
+
+    #[test]
+    fn note_media_event_stamps_now_and_gates_active() {
+        let _guard = MEDIA_STAMP_TEST_LOCK.lock().unwrap();
+        let before = win32::now_ms();
+        note_media_event();
+        let after = win32::now_ms();
+        let stamp = LAST_MEDIA_EVENT_MS.load(Ordering::Relaxed) as i64;
+        assert!(stamp >= before && stamp <= after);
+        assert!(media_active());
+        assert!(media_stale_in_ms() > 0, "fresh stamp still has window left");
+    }
+
+    #[test]
+    fn media_stale_in_ms_counts_down_to_zero() {
+        let _guard = MEDIA_STAMP_TEST_LOCK.lock().unwrap();
+        let now = win32::now_ms();
+        // Never stamped → 0 (no staleness to wait for).
+        set_last_media_event_ms_for_test(0);
+        assert_eq!(media_stale_in_ms(), 0);
+        // Stamped WEB_ACTIVE_WINDOW_MS ago → stale now (window exhausted).
+        set_last_media_event_ms_for_test((now - WEB_ACTIVE_WINDOW_MS - 1_000).max(0) as u64);
+        assert_eq!(media_stale_in_ms(), 0);
+        assert!(!media_active());
+        // Stamped 1 s ago → ~one window left.
+        set_last_media_event_ms_for_test((now - 1_000).max(0) as u64);
+        let remaining = media_stale_in_ms();
+        assert!(
+            (WEB_ACTIVE_WINDOW_MS - 2_000..=WEB_ACTIVE_WINDOW_MS).contains(&remaining),
+            "remaining ≈ window − 1 s, got {remaining}"
+        );
+        assert!(media_active());
     }
 }

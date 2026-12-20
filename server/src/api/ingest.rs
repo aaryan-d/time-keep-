@@ -11,7 +11,7 @@
 //!   the per-device cancel-out can't dedupe them (browser time double-counts).
 //! - Auto-creates device + buckets on first sight.
 //! - Heartbeat merge per pinned v1 semantics (§13) — idempotent retries.
-//! - Browser events enriched (domain/site from url).
+//! - Browser + media events enriched (domain/site from url; known-site detail).
 //! - Negative durations → 400 (pinned). HONOR PAUSE: while the user is paused,
 //!   nothing is inserted and the response carries `paused:true`.
 //! - PER-DEVICE TOGGLE: a device disabled via PUT /api/v2/devices/:id/enabled
@@ -41,7 +41,7 @@ use crate::error::AppError;
 use crate::names::enrich_web_event;
 use crate::state::AppState;
 use crate::timeutil;
-use crate::BUCKET_WEB;
+use crate::{BUCKET_MEDIA, BUCKET_WEB};
 
 #[derive(Debug, Deserialize)]
 pub struct IngestBody {
@@ -112,8 +112,12 @@ pub fn validate_ingest(body: &IngestBody, now_ms: i64) -> Result<(Vec<RawEvent>,
             Some(Value::Object(map)) => map.clone(),
             _ => Map::new(),
         };
-        // Server-side enrichment for browser events (§5.4): domain/site from url.
-        if bucket == BUCKET_WEB {
+        // Server-side enrichment for browser + media events (§5.4): domain/site
+        // from url. Media events carry the SAME url shape as web events, so the
+        // deterministic enrichment (domain/site, known-site detail) applies
+        // verbatim; title/platform/media_type/detail shipped by the extension
+        // are passed through untouched (enrichment only ever FILLS missing keys).
+        if bucket == BUCKET_WEB || bucket == BUCKET_MEDIA {
             enrich_web_event(&mut data);
         }
 
@@ -378,6 +382,60 @@ mod tests {
         let (events, _) = validate_ingest(&body(vec![ev("aw-watcher-window", 1000, 500, Some(json!("nope")))]), NOW)
             .unwrap();
         assert_eq!(events[0].data, "{}");
+    }
+
+    /// Media events carry the SAME url shape as web events: enrichment fills
+    /// domain/site (and known-site detail) while title/platform/media_type/
+    /// detail/browser/tab_id/playing ride through VERBATIM (enrichment only
+    /// ever FILLS missing keys — it never touches shipped media metadata).
+    #[test]
+    fn media_events_get_enriched() {
+        let (events, _) = validate_ingest(&body(vec![ev(
+            "aw-watcher-media",
+            1000,
+            500,
+            Some(json!({
+                "title": "Never Gonna Give You Up - Rick Astley",
+                "url": "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+                "platform": "youtube",
+                "media_type": "video",
+                "detail": "Rick Astley",
+                "detail_kind": "channel",
+                "browser": "Librewolf",
+                "tab_id": "tab-1",
+                "playing": true
+            })),
+        )]), NOW)
+            .unwrap();
+        let v: Value = serde_json::from_str(&events[0].data).unwrap();
+        // Enrichment fills the url-derived fields...
+        assert_eq!(v["domain"].as_str(), Some("youtube.com"));
+        assert_eq!(v["site"].as_str(), Some("YouTube"));
+        // ...and never overwrites shipped media metadata.
+        assert_eq!(v["title"].as_str(), Some("Never Gonna Give You Up - Rick Astley"));
+        assert_eq!(v["platform"].as_str(), Some("youtube"));
+        assert_eq!(v["media_type"].as_str(), Some("video"));
+        assert_eq!(v["detail"].as_str(), Some("Rick Astley"));
+        assert_eq!(v["detail_kind"].as_str(), Some("channel"));
+        assert_eq!(v["browser"].as_str(), Some("Librewolf"));
+        assert_eq!(v["tab_id"].as_str(), Some("tab-1"));
+        assert_eq!(v["playing"], json!(true));
+    }
+
+    /// Media events without a url still validate (no enrichment, data stored as-is).
+    #[test]
+    fn media_events_without_url_pass_through() {
+        let (events, _) = validate_ingest(&body(vec![ev(
+            "aw-watcher-media",
+            1000,
+            500,
+            Some(json!({"title": "podcast ep", "platform": "spotify", "media_type": "podcast"})),
+        )]), NOW)
+            .unwrap();
+        let v: Value = serde_json::from_str(&events[0].data).unwrap();
+        assert_eq!(v["title"].as_str(), Some("podcast ep"));
+        assert!(v.get("domain").is_none());
+        assert!(v.get("site").is_none());
     }
 
     #[test]

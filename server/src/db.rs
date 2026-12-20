@@ -1564,10 +1564,12 @@ fn ingest_batch(
 }
 
 /// Keys that may arrive LATE as enrichment and still merge into an existing row
-/// (§20.1 S11): website detail (`detail`/`detail_kind`) plus `browser` (shipped
-/// by extensions on web events). Any future enrichment key joins this list —
+/// (§20.1 S11): website detail (`detail`/`detail_kind`), `browser` (shipped by
+/// extensions on web events) and `title` (media/video metadata that can arrive
+/// after the first heartbeat — a late title must merge into the session row,
+/// not insert a duplicate). Any future enrichment key joins this list —
 /// everything else keeps the plain insert path.
-const DETAIL_LIKE_KEYS: &[&str] = &["detail", "detail_kind", "browser"];
+const DETAIL_LIKE_KEYS: &[&str] = &["detail", "detail_kind", "browser", "title"];
 
 /// True when `incoming` is the stored `data` JSON plus late-arriving enrichment
 /// keys (DETAIL_LIKE_KEYS): every stored key appears in `incoming` with the
@@ -2567,6 +2569,67 @@ mod tests {
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].endtime_ms, 1900);
         assert_eq!(rows[0].data["browser"].as_str(), Some("Librewolf"));
+
+        remove_db_files(&path);
+    }
+
+    /// §20.1 S11: `title` counts as detail-like — a late title arrival (stored
+    /// WITHOUT title, incoming WITH it) merges instead of inserting a duplicate.
+    /// A changed stored field still rejects; a non-enrichment extra still rejects.
+    #[test]
+    fn title_arrival_counts_as_detail_like_extra() {
+        assert!(data_plus_detail(
+            r#"{"site":"YouTube","url":"https://youtube.com/watch?v=x"}"#,
+            r#"{"site":"YouTube","title":"vid","url":"https://youtube.com/watch?v=x"}"#
+        ));
+        // A changed stored field still rejects.
+        assert!(!data_plus_detail(
+            r#"{"site":"YouTube","title":"old"}"#,
+            r#"{"site":"YouTube","title":"new"}"#
+        ));
+        // A non-enrichment extra key still rejects (insert path).
+        assert!(!data_plus_detail(
+            r#"{"site":"YouTube"}"#,
+            r#"{"note":"x","site":"YouTube"}"#
+        ));
+    }
+
+    /// Media events heartbeat-merge like web events: same ts + identical data
+    /// extends the session (endtime = max), and the aw-watcher-media bucket is
+    /// auto-created with its pinned type. A late title/detail arrival merges
+    /// into the SAME session row (richer data adopted), never duplicating it.
+    #[tokio::test]
+    async fn media_heartbeat_merge_and_late_metadata() {
+        let (db, path) = test_db("media-merge");
+        db.create_user("u1", "hash", "user").await.unwrap();
+
+        const M1: &str = r#"{"platform":"youtube","media_type":"video","url":"https://www.youtube.com/watch?v=x"}"#;
+        const M1_RICH: &str = r#"{"platform":"youtube","media_type":"video","title":"vid","detail":"Chan","detail_kind":"channel","url":"https://www.youtube.com/watch?v=x"}"#;
+
+        // First media heartbeat: inserted.
+        let (ins, mer, dis) = db.ingest(1, dev("d1"), vec![ev("aw-watcher-media", 1000, 500, M1)]).await.unwrap();
+        assert_eq!((ins, mer, dis), (1, 0, false));
+
+        // Same ts + identical data, longer duration → merged, endtime extended.
+        let (ins, mer, dis) = db.ingest(1, dev("d1"), vec![ev("aw-watcher-media", 1000, 2500, M1)]).await.unwrap();
+        assert_eq!((ins, mer, dis), (0, 1, false));
+
+        // Late title/detail arrival (same ts, stored + detail-like keys) → MERGE
+        // into the one session row (richer data adopted), not a duplicate.
+        let (ins, mer, dis) = db.ingest(1, dev("d1"), vec![ev("aw-watcher-media", 1000, 3000, M1_RICH)]).await.unwrap();
+        assert_eq!((ins, mer, dis), (0, 1, false));
+
+        let rows = db.events_in_range(1, 0, 10_000, None).unwrap();
+        assert_eq!(rows.len(), 1, "late media metadata must merge, not duplicate");
+        assert_eq!(rows[0].endtime_ms, 4000, "end extended to max(3500, 4000)");
+        assert_eq!(rows[0].data["title"].as_str(), Some("vid"));
+        assert_eq!(rows[0].data["detail"].as_str(), Some("Chan"));
+
+        // Bucket auto-created with the pinned media type.
+        let buckets = db.list_buckets(1).unwrap();
+        assert_eq!(buckets.len(), 1);
+        assert_eq!(buckets[0].0, "aw-watcher-media");
+        assert_eq!(buckets[0].1, "media.session");
 
         remove_db_files(&path);
     }

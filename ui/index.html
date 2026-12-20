@@ -111,6 +111,7 @@
             <div class="hero-meta">
               <span id="hero-category" class="cat-chip" hidden></span>
               <span id="hero-browser" class="browser-badge" hidden></span>
+              <span id="hero-media" class="media-chip" hidden></span>
               <span id="hero-device" class="muted"></span>
             </div>
           </div>
@@ -126,6 +127,11 @@
             <span class="stat-label">Idle</span>
             <span id="stat-idle" class="stat-value">&mdash;</span>
             <span class="stat-hint">away · no input detected</span>
+          </div>
+          <div class="card stat">
+            <span class="stat-label">Media</span>
+            <span id="stat-media" class="stat-value">&mdash;</span>
+            <span id="stat-media-hint" class="stat-hint">no playback in range</span>
           </div>
           <div class="card stat">
             <span class="stat-label">Devices</span>
@@ -148,6 +154,7 @@
             </div>
           </div>
           <div id="timeline-band" class="timeline-band"></div>
+          <div id="timeline-media" class="timeline-media" aria-hidden="true" hidden></div>
           <div id="timeline-hours" class="timeline-hours" aria-hidden="true"></div>
           <p id="timeline-summary" class="chart-note muted"></p>
         </section>
@@ -162,6 +169,11 @@
             <div id="top-sites" class="bars"></div>
           </section>
         </div>
+
+        <section class="card" id="card-top-media" hidden>
+          <div class="card-head"><h3>Top media</h3><span id="top-media-total" class="muted card-hint"></span></div>
+          <div id="top-media" class="bars"></div>
+        </section>
 
         <div class="grid-2">
           <section class="card">
@@ -273,6 +285,7 @@
             </div>
           </div>
           <div id="analytics-timeline" class="timeline-band"></div>
+          <div id="analytics-timeline-media" class="timeline-media" aria-hidden="true" hidden></div>
           <div id="analytics-timeline-hours" class="timeline-hours" aria-hidden="true"></div>
           <p id="analytics-timeline-summary" class="chart-note muted"></p>
         </section>

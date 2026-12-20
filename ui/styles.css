@@ -34,6 +34,7 @@
   --danger: #f87171;
   --idle: #52525b;          /* matches server IDLE_COLOR */
   --uncat: #71717a;         /* matches server UNCATEGORIZED_COLOR */
+  --media: #c084fc;         /* media playback — matches server Media preset */
 
   /* --- type scale (tabular numerals everywhere numbers appear) --- */
   --fs-caption: 12px;
@@ -350,7 +351,7 @@ code {
 .card-head h3 { margin: 0; font-size: var(--fs-title); font-weight: 700; letter-spacing: 0.2px; }
 .card-hint { font-size: var(--fs-caption); margin-left: auto; }
 
-.stat-row { display: grid; grid-template-columns: repeat(4, 1fr); gap: var(--sp-4); }
+.stat-row { display: grid; grid-template-columns: repeat(5, 1fr); gap: var(--sp-4); }
 .stat { display: flex; flex-direction: column; gap: 2px; position: relative; overflow: hidden; }
 .stat::before {
   content: "";
@@ -469,6 +470,34 @@ code {
   box-shadow: 0 0 6px #818cf8;
 }
 
+/* "Now playing" chip (hero card): the ADDITIVE media session from /current.media
+   — shown alongside the browsing/app entry, never replacing it. Also reused for
+   the weekly-insights top-media chips. */
+.media-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 10px;
+  border-radius: var(--radius-pill);
+  font-size: var(--fs-caption);
+  font-weight: 600;
+  color: var(--text);
+  background: color-mix(in srgb, var(--media) 16%, transparent);
+  border: 1px solid color-mix(in srgb, var(--media) 48%, transparent);
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.media-chip::before {
+  content: "";
+  width: 8px; height: 8px;
+  border-radius: 50%;
+  background: var(--media);
+  box-shadow: 0 0 6px var(--media);
+  flex: none;
+}
+
 /* --------------------------------------------------------------------------
    Timeline band (div-based segments + hour ticks)
    -------------------------------------------------------------------------- */
@@ -500,6 +529,31 @@ code {
   color: var(--text-faint);
   font-variant-numeric: tabular-nums;
 }
+
+/* Media lane: time-positioned playback blocks below the sequential band.
+   Absolute positioning renders overlapping sessions honestly (the flex strip
+   above clips them at 100%). Same border-box as .timeline-band so segment
+   percentages line up with the band and hour ticks. Hidden when no media. */
+.timeline-media {
+  position: relative;
+  height: 10px;
+  margin-top: 3px;
+  border-radius: 6px;
+  background: var(--surface-2);
+  border: 1px solid var(--border-1);
+  overflow: hidden;
+}
+.timeline-media-seg {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  min-width: 2px;
+  border-radius: 2px;
+  background: var(--media);
+  cursor: default;
+  transition: filter 150ms var(--ease-out);
+}
+.timeline-media-seg:hover { filter: brightness(1.3); }
 
 .chart-note { font-size: var(--fs-caption); margin: var(--sp-2) 0 0; }
 
@@ -575,7 +629,8 @@ code {
    -------------------------------------------------------------------------- */
 
 .insights { display: flex; flex-direction: column; gap: var(--sp-3); }
-.insight-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: var(--sp-2); }
+/* 4 columns: Active / Idle / Media / Days tracked (Media stacks on mobile). */
+.insight-grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: var(--sp-2); }
 .insight-item {
   background: var(--surface-2);
   border: 1px solid var(--border-1);

@@ -1,4 +1,6 @@
-//! Idle-aware ACTIVE time accounting — shared helper (mirrored in `server/src/idle_clip.rs`).
+//! Idle-aware ACTIVE time accounting — shared helper (mirrored in `server/src/idle_clip.rs`;
+//! [`subtract_intervals`] mirrors the server's private helper of the same name in
+//! `server/src/api/analytics.rs`).
 //!
 //! Idle intervals come from `aw-watcher-afk` events with `data.status == "idle"`:
 //! `[timestamp_ms, timestamp_ms + duration_ms]`. Heartbeat merge keeps one open
@@ -74,6 +76,21 @@ pub fn clip_to_active(start: i64, end: i64, idle: &[(i64, i64)]) -> Vec<(i64, i6
         out.push((cursor, end)); // trailing active gap
     }
     out
+}
+
+/// Remove `sub` intervals from `base` (both sorted + disjoint): returns the
+/// parts of `base` NOT covered by `sub`, sorted + disjoint. Used to subtract
+/// media playback from the idle union — playback is ATTENDED time, so it never
+/// counts as idle and never clips active rows (mirror of the server's
+/// `subtract_intervals` in `server/src/api/analytics.rs`). An empty `sub`
+/// leaves `base` untouched; an empty `base` yields nothing.
+pub fn subtract_intervals(base: &[(i64, i64)], sub: &[(i64, i64)]) -> Vec<(i64, i64)> {
+    let mut out: Vec<(i64, i64)> = Vec::new();
+    for &(s, e) in base {
+        // clip_to_active yields the parts of [s,e] not covered by `sub`.
+        out.extend_from_slice(&clip_to_active(s, e, sub));
+    }
+    merge_intervals(out)
 }
 
 // ---------------------------------------------------------------------------
@@ -163,5 +180,67 @@ mod tests {
         let idle: Vec<(i64, i64)> = Vec::new();
         assert_eq!(active_ms(10, 20, &idle), 10);
         assert_eq!(clip_to_active(10, 20, &idle), vec![(10, 20)]);
+    }
+
+    // ---------------------------------------------------------------------------
+    // subtract_intervals: media playback carved out of the idle union
+    // ---------------------------------------------------------------------------
+
+    #[test]
+    fn subtract_no_overlap_keeps_base() {
+        let base = vec![(100, 200), (300, 400)];
+        let sub = vec![(500, 600)];
+        assert_eq!(subtract_intervals(&base, &sub), base);
+    }
+
+    #[test]
+    fn subtract_partial_overlap_splits_base_interval() {
+        // Idle [100,400] with media [200,300] inside → two pieces.
+        let base = vec![(100, 400)];
+        let sub = vec![(200, 300)];
+        assert_eq!(subtract_intervals(&base, &sub), vec![(100, 200), (300, 400)]);
+    }
+
+    #[test]
+    fn subtract_full_overlap_removes_interval_entirely() {
+        let base = vec![(100, 400)];
+        let sub = vec![(50, 500)]; // swallows the whole base interval
+        assert!(subtract_intervals(&base, &sub).is_empty());
+    }
+
+    #[test]
+    fn subtract_edge_touching_leaves_full_base() {
+        // Media touches the idle interval's edges without covering it.
+        let base = vec![(100, 400)];
+        let sub = vec![(50, 100), (400, 500)];
+        assert_eq!(subtract_intervals(&base, &sub), vec![(100, 400)]);
+    }
+
+    #[test]
+    fn subtract_multiple_media_intervals_from_merged_idle() {
+        // Idle union [100,300] ∪ [400,600]; media [150,200] + [450,700].
+        let base = vec![(100, 300), (400, 600)];
+        let sub = vec![(150, 200), (450, 700)];
+        assert_eq!(subtract_intervals(&base, &sub), vec![(100, 150), (200, 300), (400, 450)]);
+    }
+
+    #[test]
+    fn subtract_empty_sub_or_base_is_safe() {
+        let base = vec![(100, 200)];
+        assert_eq!(subtract_intervals(&base, &[]), base);
+        assert!(subtract_intervals(&[], &vec![(1, 2)]).is_empty());
+    }
+
+    #[test]
+    fn subtract_result_is_sorted_and_disjoint() {
+        // Sub intervals that would leave overlapping pieces get merged back.
+        let base = vec![(0, 1000)];
+        let sub = vec![(200, 300)];
+        let out = subtract_intervals(&base, &sub);
+        assert_eq!(out, vec![(0, 200), (300, 1000)]);
+        // Disjointness precondition holds for clip_to_active/active_ms use.
+        for w in out.windows(2) {
+            assert!(w[0].1 <= w[1].0);
+        }
     }
 }

@@ -121,7 +121,32 @@
  *     sleep/hibernate and engines without session storage), and tabs.onUpdated
  *     schedules a sync pass for ANY tab (no tracked-tab guard), so the actual
  *     current page is picked up promptly after a restart instead of waiting
- *     for the 60 s alarm.
+ *     for the 60 s alarm. Media sessions get the same forceCap treatment.
+ *   - MEDIA PLAYBACK TRACKING (aw-watcher-media): tabs that play media (video /
+ *     podcast / music) emit media-session events to the aw-watcher-media bucket,
+ *     and the web events of a media tab carry data.media:true so the server
+ *     EXCLUDES those web rows from site totals (playback counted exactly once).
+ *     Tier 1 (no new permissions): the desired media set = AUDIBLE and trackable
+ *     tabs, discovered by the same tabs.query({audible:true}) inside every sync
+ *     pass - a session OPENS on audible discovery, CLOSES on audible loss /
+ *     tabs.onRemoved / browser restart. Identity per tab is (tabId, platform,
+ *     mediaKey); for YouTube the mediaKey is the v= VIDEO ID (not the full URL),
+ *     so seek-induced &t= churn does NOT restart a session. Heartbeat discipline
+ *     mirrors web events (SAME timestamp_ms + identical data every <=30 s, the
+ *     server merge folds them into ONE growing row). BLUR POLICY: media sessions
+ *     on audible tabs STAY OPEN while the browser window loses focus (a podcast
+ *     keeps counting while the user works elsewhere), capped at last-heartbeat +
+ *     STALE_TAIL_MS when heartbeats stop; web segments keep close-on-blur.
+ *     data shape: {title, url, domain, site, platform, media_type, detail,
+ *     detail_kind, browser, tab_id, playing}. platform in youtube|spotify|
+ *     soundcloud|web; media_type: youtube->video (music.youtube.com->music),
+ *     spotify/soundcloud/apple-music->music, known podcast domains->podcast,
+ *     else audio. YouTube Tier 2: yt-channel.js watches the page's <video>
+ *     element and sends {type:"yt-media", event, title, url} on play/pause/
+ *     ended/loadedmetadata - the background opens/updates/closes the media
+ *     session with the rich video title (merge-safe: a title may ARRIVE late,
+ *     never CHANGE mid-session). The yt-channel message also stamps the channel
+ *     name as detail/detail_kind on the media session.
  */
 
 "use strict";
@@ -153,6 +178,7 @@ const AGENT_HOST = "127.0.0.1";    // loopback only — the agent binds 127.0.0.
 const DEFAULT_SERVER_HOST = "127.0.0.1"; // server-mode default; override via storage.local `server_host`
 const DEFAULT_SERVER_PORT = 5600;         // server default port; override via `server_port` (co-located: use 5601)
 const WEB_BUCKET = "aw-watcher-web";      // bucket stamped on every event in server mode (§5.4 shape)
+const MEDIA_BUCKET = "aw-watcher-media";  // bucket for media playback session events (server contract pinned)
 const ALARM_NAME = "time-tracker-recheck";
 const ALARM_PERIOD_MINUTES = 1;           // 60 s re-check + queue retry cadence
 const HEARTBEAT_MIN_INTERVAL_MS = 30_000; // heartbeat at most every 30 s while active
@@ -164,16 +190,52 @@ const BATCH_SIZE = 50;                    // events per POST
 const DETAIL_EXTRACT_TIMEOUT_MS = 2_500;  // hard deadline for the content-script detail hold
 const DETAIL_RETRY_INTERVAL_MS = 10_000; // fallback/handoff retry cadence until detail obtained
 const DEVICE_ALIGN_INTERVAL_MS = 300_000; // generated device-id re-check cadence: every few minutes
+const MEDIA_AUDIBLE_GRACE_MS = 10_000;    // a media session younger than this is NOT closed by the
+                                          // audible-loss sweep — a Tier-2 (yt-media play) session can
+                                          // open a beat before the tab registers as audible; killing it
+                                          // there would lose the playback start. Explicit closes
+                                          // (pause/ended, tab removal, restart) bypass the grace.
+
+// --- media playback tracking (aw-watcher-media) --------------------------------
+// Platform derivation from the tab hostname (pinned contract): youtube | spotify |
+// soundcloud | web. media_type: youtube→video (music.youtube.com→music),
+// spotify/soundcloud/apple-music→music, known podcast domains→podcast, else audio.
+const PODCAST_DOMAINS = new Set([
+  "podcasts.apple.com", "anchor.fm", "buzzsprout.com", "libsyn.com",
+  "megaphone.fm", "simplecast.fm", "podbean.com", "omny.fm",
+  "rss.com", "radiopublic.com",
+]);
+
+// Site brand map mirroring the server/agent `names::domain_map` so extension-shipped
+// domain/site values match server enrichment exactly (enrichment only FILLS missing
+// keys; query-time known_site normalization makes the two paths agree).
+const SITE_BRANDS = {
+  "github.com": "GitHub", "gitlab.com": "GitLab", "youtube.com": "YouTube",
+  "google.com": "Google", "wikipedia.org": "Wikipedia", "reddit.com": "Reddit",
+  "stackoverflow.com": "Stack Overflow", "stackexchange.com": "Stack Exchange",
+  "x.com": "X", "twitter.com": "X", "linkedin.com": "LinkedIn",
+  "amazon.com": "Amazon", "netflix.com": "Netflix", "facebook.com": "Facebook",
+  "instagram.com": "Instagram", "chatgpt.com": "ChatGPT", "claude.ai": "Claude",
+  "npmjs.com": "npm", "crates.io": "crates.io", "docs.rs": "docs.rs",
+  "microsoft.com": "Microsoft", "localhost": "Localhost",
+};
 
 // --- persistent state (survives MV3 service-worker termination) -------------
 // Per-tab state map (FIX 2 — concurrent tracking): tabId -> open page state for
 // EVERY concurrently-active tab (the focused tab PLUS any tab with audible audio).
 // Each entry carries its own url/title/detail + open segment (startMs), so
 // concurrent tabs emit independent event streams that the agent/server sums per
-// site. Persisted as {states:{tabId:state}, queue}; the legacy single-`state`
-// shape is migrated on load (see loadState).
-// state shape: { tabId, url, title, startMs, lastSentAt, detail?, detailKind?, pendingDetail?, openSeq? }
+// site. Persisted as {states:{tabId:state}, mediaStates:{tabId:state}, queue}; the
+// legacy single-`state` shape is migrated on load (see loadState).
+// state shape: { tabId, url, title, startMs, lastSentAt, detail?, detailKind?, pendingDetail?, openSeq?, mediaFlag? }
 let states = {};     // tabId -> open page state (concurrent: focused + audible tabs)
+// Per-tab MEDIA session state (media playback tracking): tabId -> { tabId, startMs, lastSentAt,
+// title, url, domain, site, platform, mediaType, mediaKey, detail?, detailKind?, openSeq }.
+// Identity is (tabId, platform, mediaKey) — for YouTube the mediaKey is the v= VIDEO ID (not the
+// full URL), so seek-induced &t= churn does NOT restart a session. Persisted alongside `states`
+// in storage.local. Heartbeat discipline mirrors web events: re-send the SAME timestamp_ms +
+// identical data every <=30 s so merge-on-ingest folds them into ONE growing row.
+let mediaStates = {}; // tabId -> open media session state
 let queue = [];        // events awaiting delivery, oldest first
 let sendChain = Promise.resolve(); // serialized POST chain -> order preserved
 let workChain = Promise.resolve(); // serializes event handling (no state races)
@@ -373,12 +435,15 @@ function serverDevice() {
   return device;
 }
 
-/** Build the POST for one batch against the configured target. */
-function ingestRequest(batch) {
+/** Build the POST for one batch of ONE bucket against the configured target.
+ *  Media events ride the SAME machinery as web events, but target a different
+ *  bucket: agent mode POSTs to the bucket-specific v1 URL; server mode stamps
+ *  each event with its bucket inside the §5.4 {device, events} body. */
+function ingestRequest(bucket, batch) {
   if (target.mode === "server") {
     // §5.4 shape: {device:{id,...}, events:[{bucket,timestamp_ms,duration_ms,data}]}
     const events = batch.map((e) => ({
-      bucket: WEB_BUCKET,
+      bucket,
       timestamp_ms: e.timestamp_ms,
       duration_ms: e.duration_ms,
       data: e.data,
@@ -391,9 +456,9 @@ function ingestRequest(batch) {
   }
   // v1 agent shape: {events:[...]} — the bucket is implied by the URL path.
   return {
-    url: `http://${AGENT_HOST}:${target.agentPort}/api/v1/buckets/${WEB_BUCKET}/events`,
+    url: `http://${AGENT_HOST}:${target.agentPort}/api/v1/buckets/${bucket}/events`,
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ events: batch }),
+    body: JSON.stringify({ events: batch.map((e) => ({ timestamp_ms: e.timestamp_ms, duration_ms: e.duration_ms, data: e.data })) }),
   };
 }
 
@@ -401,7 +466,7 @@ function ingestRequest(batch) {
 
 function saveState() {
   try {
-    api.storage.local.set({ timeTrackerState: JSON.stringify({ states, queue }) });
+    api.storage.local.set({ timeTrackerState: JSON.stringify({ states, mediaStates, queue }) });
   } catch (err) {
     console.warn("time-tracker: storage write failed", err);
   }
@@ -421,6 +486,9 @@ function loadState() {
             } else if (parsed.state && typeof parsed.state === "object") {
               // Legacy single-tab persistence (older version) → migrate into the map.
               states = { [parsed.state.tabId]: parsed.state };
+            }
+            if (parsed.mediaStates && typeof parsed.mediaStates === "object") {
+              mediaStates = parsed.mediaStates; // media playback sessions (persisted alongside states)
             }
           }
         } catch (err) {
@@ -467,6 +535,9 @@ async function detectBrowserRestart() {
   if (!fresh) return; // same browser session (worker restart): keep the segments
   const now = Date.now();
   for (const key of Object.keys(states)) closeTab(Number(key), now, true);
+  // Media sessions close capped too — the browser was down during the gap, so no
+  // playback time can be claimed beyond last-alive + tail for pre-restart sessions.
+  for (const key of Object.keys(mediaStates)) closeMediaSession(Number(key), now, true);
 }
 
 // --- event buffering + serialized delivery -----------------------------------
@@ -477,7 +548,14 @@ function sameData(a, b) {
 
 function enqueueEvent(event) {
   const last = queue[queue.length - 1];
-  if (last && last.timestamp_ms === event.timestamp_ms && sameData(last.data, event.data)) {
+  // Coalesce key: same bucket + same timestamp + identical data (a media session's
+  // heartbeats keep only the latest; web vs media never share a coalesce key).
+  if (
+    last &&
+    last.timestamp_ms === event.timestamp_ms &&
+    (last.bucket || WEB_BUCKET) === (event.bucket || WEB_BUCKET) &&
+    sameData(last.data, event.data)
+  ) {
     // Coalesce: repeated heartbeats for the same page keep only the latest.
     queue[queue.length - 1] = event;
   } else {
@@ -505,11 +583,10 @@ function holdBatch(batch, realign) {
   if (realign) maybeRealignDeviceId(true);
 }
 
-function flushQueue() {
-  if (queue.length === 0) return Promise.resolve();
-  if (Date.now() < backoffUntil) return Promise.resolve(); // alarm/startup retries later
-  const batch = queue.splice(0, BATCH_SIZE);
-  const req = ingestRequest(batch); // target-mode aware: agent v1 shape or server §5.4 shape
+/** POST one bucket's batch; pause/device-disabled holds the batch (never drops),
+ *  a real failure holds it with backoff + a forced device-id re-check (finding 10). */
+function postBatch(bucket, events) {
+  const req = ingestRequest(bucket, events); // target-mode aware: agent v1 shape or server §5.4 shape
   return fetch(req.url, {
     method: "POST",
     headers: req.headers,
@@ -524,7 +601,7 @@ function flushQueue() {
         // later (mirrors the agent's 503-while-paused buffer). E6: a paused answer is
         // NOT a pump failure — no forced device-id re-align.
         if (j && j.paused === true) {
-          holdBatch(batch, false);
+          holdBatch(events, false);
           return;
         }
         // E1 (parity with the agent relay, agent\src\relay.rs): a DISABLED device
@@ -532,7 +609,7 @@ function flushQueue() {
         // (do not drop rows) and retry with backoff until the device is re-enabled.
         // Also not a pump failure (E6) — no forced re-align.
         if (j && j.device_disabled === true) {
-          holdBatch(batch, false);
+          holdBatch(events, false);
           return;
         }
         if (!res.ok) throw new Error("HTTP " + res.status); // agent answers 503 while paused
@@ -546,8 +623,30 @@ function flushQueue() {
       // Pump failure (finding 10): re-check the agent's device id — if the agent came
       // up after startup/mode-switch, the generated id aligns here (forced; the
       // backoff bounds how often failures — and thus reads — can happen).
-      holdBatch(batch, true);
+      holdBatch(events, true);
     });
+}
+
+function flushQueue() {
+  if (queue.length === 0) return Promise.resolve();
+  if (Date.now() < backoffUntil) return Promise.resolve(); // alarm/startup retries later
+  const batch = queue.splice(0, BATCH_SIZE);
+  // Group by bucket: web events (no `bucket` field → WEB_BUCKET default, preserving
+  // the legacy persisted shape) and media events ride the same serialized chain but
+  // target different buckets. Order WITHIN a bucket is preserved; across buckets it
+  // doesn't matter (the server merges per bucket). A failed group is held back at the
+  // queue head — a re-sent identical group merges on the server (no duplicates).
+  const groups = new Map();
+  for (const e of batch) {
+    const b = e.bucket || WEB_BUCKET;
+    if (!groups.has(b)) groups.set(b, []);
+    groups.get(b).push(e);
+  }
+  let chain = Promise.resolve();
+  for (const [bucket, events] of groups) {
+    chain = chain.then(() => postBatch(bucket, events));
+  }
+  return chain;
 }
 
 // --- detail extraction via the YouTube content script ---------------------------
@@ -700,13 +799,19 @@ function isTrackable(url) {
 }
 
 /** Event data for the current state — identical across a page's lifetime so heartbeats
- *  merge cleanly; detail/detail_kind ride along once known (YouTube /watch DOM read). */
+ *  merge cleanly; detail/detail_kind ride along once known (YouTube /watch DOM read).
+ *  data.media is stamped from the state's OPEN-TIME flag (state.mediaFlag), NOT the live
+ *  media map: the sync pass closes + reopens a web segment whenever the tab's media
+ *  session starts/stops, so a segment's flag never changes mid-flight and every event of
+ *  a segment carries identical data (merge-safe). The server EXCLUDES web rows flagged
+ *  media:true from site totals — aw-watcher-media carries the playback exactly once. */
 function eventData(state) {
   const data = { url: state.url, title: state.title, browser: BROWSER_BRAND };
   if (state.detail) {
     data.detail = state.detail;
     data.detail_kind = state.detailKind || "channel";
   }
+  if (state.mediaFlag) data.media = true;
   return data;
 }
 
@@ -735,6 +840,308 @@ function closeTab(tabId, now, forceCap) {
   detailObtained.delete(tabId); // a re-open of this tab starts a fresh detail budget
   saveState();
   enqueueEvent({ timestamp_ms: startMs, duration_ms: Math.max(0, end - startMs), data });
+}
+
+// --- media playback sessions (aw-watcher-media) --------------------------------
+// Tier 1 (no new permissions): the desired media set = AUDIBLE ∩ trackable tabs,
+// discovered by the SAME tabs.query({audible:true}) inside every sync pass — a
+// media session OPENS on audible discovery (title = tab.title, url = tab.url) and
+// CLOSES on audible loss / tabs.onRemoved / browser restart (forceCap).
+// Identity per tab: (tabId, platform, mediaKey). YouTube's mediaKey is the v=
+// VIDEO ID — seek-induced &t= churn (same v=) does NOT restart the session; a
+// different video id closes the old session and opens a new one. Non-YouTube
+// platforms key on the URL pathname (track/show identity), so query churn doesn't
+// restart either. Heartbeat discipline mirrors web events: SAME timestamp_ms +
+// identical data every <=30 s (merge-on-ingest folds them into ONE growing row);
+// the close event re-sends the same ts + frozen data with the final duration.
+// BLUR POLICY: media sessions on audible tabs STAY OPEN while the browser window
+// loses focus (a podcast keeps counting while the user works elsewhere) — sync
+// passes run the media sweep regardless of window focus, and the close path is
+// capped at last-heartbeat + STALE_TAIL_MS (STALE_GAP/forceCap) when heartbeats
+// stop (worker killed / browser closed). Web segments keep the close-on-blur
+// behavior. The data.media flag on web rows flips only at segment boundaries
+// (the sync pass closes + reopens a web segment when its tab's media session
+// starts/stops) so every web row's data stays identical (merge-safe).
+
+/** Lowercase hostname of a url ("" when unparseable). */
+function urlHostname(url) {
+  try {
+    return new URL(url).hostname.toLowerCase();
+  } catch (err) {
+    return "";
+  }
+}
+
+/** Domain mirroring the server/agent domain_from_url: lowercase host, no port/
+ *  userinfo (URL parsing strips them), leading "www." removed. */
+function domainFromUrl(url) {
+  const h = urlHostname(url);
+  if (!h) return "";
+  return h.startsWith("www.") ? h.slice(4) : h;
+}
+
+/** Site brand mirroring the server/agent site_from_domain: known-domain map wins,
+ *  else the first domain label title-cased. */
+function siteFromDomain(domain) {
+  const d = (domain || "").trim().toLowerCase();
+  if (!d) return "";
+  if (SITE_BRANDS[d]) return SITE_BRANDS[d];
+  const first = d.split(".")[0] || "";
+  return first ? first.charAt(0).toUpperCase() + first.slice(1) : "";
+}
+
+/** Platform from the hostname (pinned contract): youtube | spotify | soundcloud | web. */
+function mediaPlatformFor(hostname) {
+  const h = (hostname || "").toLowerCase();
+  if (h === "youtube.com" || h.endsWith(".youtube.com")) return "youtube";
+  if (h === "spotify.com" || h.endsWith(".spotify.com")) return "spotify";
+  if (h === "soundcloud.com" || h.endsWith(".soundcloud.com")) return "soundcloud";
+  return "web";
+}
+
+/** media_type (pinned contract): youtube→video (music.youtube.com→music),
+ *  spotify/soundcloud/apple-music→music, known podcast domains→podcast, else audio. */
+function mediaTypeFor(platform, hostname) {
+  const h = (hostname || "").toLowerCase();
+  if (platform === "youtube") return h.startsWith("music.") ? "music" : "video";
+  if (platform === "spotify" || platform === "soundcloud") return "music";
+  if (h === "music.apple.com" || h.endsWith(".music.apple.com")) return "music";
+  if (PODCAST_DOMAINS.has(h)) return "podcast";
+  return "audio";
+}
+
+/** mediaKey — the session identity within a tab. YouTube: the v= video id (NOT the
+ *  full URL — &t= seek churn must not restart a session; falls back to the pathname
+ *  when no v= is present). Other platforms: the pathname (track/show identity). */
+function mediaKeyFor(url, platform) {
+  let u;
+  try {
+    u = new URL(url);
+  } catch (err) {
+    return "";
+  }
+  if (platform === "youtube") {
+    const v = u.searchParams.get("v");
+    return v ? v : u.pathname;
+  }
+  return u.pathname;
+}
+
+/** Event data for a media session — FROZEN across the session's lifetime (title/
+ *  url/platform/... never change mid-session: the server merge folds identical
+ *  data into ONE growing row, and a CHANGED field would insert a duplicate). Only
+ *  detail/detail_kind may arrive late (detail-like keys merge into the same row). */
+function mediaEventData(ms) {
+  const data = {
+    title: ms.title || "",
+    url: ms.url,
+    domain: ms.domain || "",
+    site: ms.site || "",
+    platform: ms.platform,
+    media_type: ms.mediaType,
+    browser: BROWSER_BRAND,
+    tab_id: String(ms.tabId),
+    playing: true,
+  };
+  if (ms.detail) {
+    data.detail = ms.detail;
+    data.detail_kind = ms.detailKind || "channel";
+  }
+  return data;
+}
+
+function enqueueMediaEvent(ms, duration) {
+  enqueueEvent({
+    bucket: MEDIA_BUCKET,
+    timestamp_ms: ms.startMs,
+    duration_ms: duration,
+    data: mediaEventData(ms),
+  });
+}
+
+/** Open ONE tab's media session (Tier 1 audible discovery or Tier 2 yt-media play).
+ *  Emits the segment start immediately (duration 0). Carries the channel detail
+ *  over from the open web state when one exists (the yt-channel message can land
+ *  BEFORE the media session opens). Non-YouTube platforms stamp detail = the tab
+ *  title context (pinned contract). */
+function openMediaSession(tabId, url, title, now) {
+  const hostname = urlHostname(url);
+  if (!hostname) return null;
+  const platform = mediaPlatformFor(hostname);
+  const seq = ++openSeq;
+  const ms = {
+    tabId,
+    url,
+    title: title || "",
+    startMs: now,
+    lastSentAt: now,
+    domain: domainFromUrl(url),
+    site: siteFromDomain(domainFromUrl(url)),
+    platform,
+    mediaType: mediaTypeFor(platform, hostname),
+    mediaKey: mediaKeyFor(url, platform),
+    detail: null,
+    detailKind: null,
+    openSeq: seq,
+  };
+  // Channel detail carried over from the open web state (message-first ordering:
+  // the yt-channel message may have stamped the web event before this session opened).
+  // Guarded to the SAME video (host+path+v= via detailMessageMatches) so a detail
+  // stamped for an older video can't ride onto a newer session.
+  const st = states[tabId];
+  if (st && st.detail && isYouTubeWatch(url) && detailMessageMatches(url, st.url)) {
+    ms.detail = st.detail;
+    ms.detailKind = st.detailKind || "channel";
+  }
+  // Non-YouTube: detail = tab title context (no channel concept on those platforms).
+  if (!ms.detail && platform !== "youtube" && ms.title) {
+    ms.detail = ms.title;
+    ms.detailKind = "title";
+  }
+  mediaStates[tabId] = ms;
+  saveState();
+  enqueueMediaEvent(ms, 0); // segment start
+  return ms;
+}
+
+/** Close ONE tab's media session with its final duration (same ts + frozen data →
+ *  merge extends the session row). forceCap = browser restart: cap at last-alive +
+ *  tail. Idempotent — a second close (e.g. pause message AFTER the audible-loss
+ *  sweep) is a no-op. */
+function closeMediaSession(tabId, now, forceCap) {
+  const ms = mediaStates[tabId];
+  if (!ms || ms.startMs == null) return;
+  const { startMs, lastSentAt } = ms;
+  let end = now;
+  const lastAlive = lastSentAt || startMs;
+  if (forceCap || now - lastAlive > STALE_GAP_MS) {
+    end = Math.min(end, lastAlive + STALE_TAIL_MS);
+  }
+  delete mediaStates[tabId];
+  saveState();
+  enqueueMediaEvent(ms, Math.max(0, end - startMs)); // final duration, identical data
+}
+
+/** Media heartbeat for ONE open session (mirrors maybeHeartbeat): at most every
+ *  30 s, never a negative duration. */
+function maybeHeartbeatMedia(ms, now, force) {
+  if (!ms || ms.startMs == null) return false;
+  if (!force && now - ms.lastSentAt < HEARTBEAT_MIN_INTERVAL_MS) return false;
+  if (now < ms.startMs) return false; // clock skew / stale state — skip
+  ms.lastSentAt = now;
+  saveState();
+  enqueueMediaEvent(ms, Math.max(0, now - ms.startMs));
+  return true;
+}
+
+/** Media sweep (run at the TOP of every sync pass, regardless of window focus):
+ *  desired media set = audible ∩ trackable. Opens sessions on audible discovery,
+ *  closes + reopens when the media identity changes (new video/track), heartbeats
+ *  unchanged sessions when due, and closes sessions whose tab lost audibility.
+ *  The audible-loss sweep respects MEDIA_AUDIBLE_GRACE_MS for freshly-opened
+ *  sessions (a Tier-2 play message can open a session a beat before the tab
+ *  registers as audible — killing it there would lose the playback start). */
+function syncMediaSessions(audibleTabs, now) {
+  const audibleIds = new Set();
+  for (const t of audibleTabs || []) {
+    if (!t || !isTrackable(t.url)) continue;
+    audibleIds.add(t.id);
+    const ms = mediaStates[t.id];
+    const key = mediaKeyFor(t.url, mediaPlatformFor(urlHostname(t.url)));
+    if (!ms) {
+      openMediaSession(t.id, t.url, t.title || "", now); // Tier 1: audible discovery
+    } else if (ms.mediaKey !== key) {
+      // Different media (new video / track): close the old session + open a new one.
+      closeMediaSession(t.id, now);
+      openMediaSession(t.id, t.url, t.title || "", now);
+    } else {
+      // Same media: extend the growing session when due.
+      maybeHeartbeatMedia(ms, now);
+    }
+  }
+  // Tabs that lost audibility (or were removed) close their media session —
+  // except sessions younger than the grace (Tier-2 race protection).
+  for (const key of Object.keys(mediaStates)) {
+    const id = Number(key);
+    if (audibleIds.has(id)) continue;
+    const ms = mediaStates[id];
+    if (ms && now - ms.startMs < MEDIA_AUDIBLE_GRACE_MS) continue;
+    closeMediaSession(id, now);
+  }
+}
+
+/** Stamp the YouTube channel detail onto a tab's open MEDIA session (merge-safe:
+ *  detail/detail_kind are detail-like keys — the re-emit with the SAME timestamp
+ *  folds into the session row). Guarded like attachChannelDetail: a late message
+ *  from an older video (different host / different v=) is rejected. */
+function stampMediaChannel(tabId, channel, msgUrl) {
+  const detail = typeof channel === "string" ? channel.trim() : "";
+  if (!detail) return;
+  const ms = mediaStates[tabId];
+  if (!ms) return;
+  if (msgUrl && !detailMessageMatches(msgUrl, ms.url)) return; // genuinely cross-page
+  if (ms.detail) return; // already attached — first clean value wins
+  if (!isYouTubeWatch(ms.url)) return; // only YouTube /watch pages carry a channel
+  ms.detail = detail;
+  ms.detailKind = "channel";
+  saveState();
+  // Re-emit the SAME timestamp with data+detail so the late-detail merge lands.
+  enqueueMediaEvent(ms, Math.max(0, Date.now() - ms.startMs));
+}
+
+/** Handle a {type:"yt-media"} message from the yt-channel.js content script
+ *  (Tier 2 — playback transitions on youtube.com /watch pages):
+ *   - play:      open the media session with the rich title (or, for a NEW video
+ *                id, close the old session + open a new one). A play of the SAME
+ *                video adopts the rich title ONLY when the session has none yet —
+ *                a mid-session title change would insert a duplicate row (the
+ *                server merge folds title ARRIVALS, never CHANGES).
+ *   - pause /    close the segment with its final duration.
+ *   - ended:
+ *   - loadedmetadata: title-only enrichment (metadata is not playback — it never
+ *     opens a session by itself).
+ *  Freshness guards mirror the yt-channel machinery: pause/ended/loadedmetadata
+ *  messages must describe the tab's CURRENT page (detailMessageMatches — same
+ *  video id, &t= churn tolerated); a play message may carry a DIFFERENT video id
+ *  (a legitimate video switch — the sync pass self-corrects if the tab actually
+ *  plays something else), but a different HOST is always rejected. */
+function handleYtMediaMessage(tabId, event, title, msgUrl) {
+  const now = Date.now();
+  const ms = mediaStates[tabId];
+  const st = states[tabId];
+  if (msgUrl) {
+    const refUrl = (ms && ms.url) || (st && st.url);
+    if (refUrl && urlHostname(msgUrl) !== urlHostname(refUrl)) return; // different host — stale
+    if (event !== "play" && refUrl && !detailMessageMatches(msgUrl, refUrl)) return; // different video id
+  }
+  const richTitle = typeof title === "string" ? title.trim() : "";
+  if (event === "play") {
+    const videoId = msgUrl ? mediaKeyFor(msgUrl, "youtube") : (ms ? ms.mediaKey : "");
+    if (ms && (!videoId || ms.mediaKey === videoId)) {
+      // Same video already playing: adopt the rich title only if none yet.
+      if (!ms.title && richTitle) {
+        ms.title = richTitle;
+        saveState();
+        enqueueMediaEvent(ms, Math.max(0, now - ms.startMs)); // title ARRIVAL — merges
+      }
+      return;
+    }
+    // New video (or no session yet): close old + open new with the rich title.
+    if (ms) closeMediaSession(tabId, now);
+    const url = msgUrl || (st && st.url) || "";
+    if (url) openMediaSession(tabId, url, richTitle || (st && st.title) || "", now);
+    return;
+  }
+  if (event === "pause" || event === "ended") {
+    closeMediaSession(tabId, now);
+    return;
+  }
+  // loadedmetadata: title-only enrichment of an existing session.
+  if (ms && !ms.title && richTitle) {
+    ms.title = richTitle;
+    saveState();
+    enqueueMediaEvent(ms, Math.max(0, now - ms.startMs));
+  }
 }
 
 // One-shot fallback read used at the detail-hold RELEASE time (finding 4): when no
@@ -982,6 +1389,10 @@ function openTab(tab, now) {
   states[tab.id] = {
     tabId: tab.id, url: tab.url, title: tab.title || "", startMs: now, lastSentAt: now,
     detail: null, detailKind: null, pendingDetail: false, openSeq: seq,
+    // data.media flag stamped at OPEN time from the tab's live media session — the
+    // sync pass closes + reopens this segment whenever the media session starts/stops,
+    // so the flag never changes mid-flight (every event of a segment is identical).
+    mediaFlag: mediaStates[tab.id] != null,
   };
   const site = domDetailFor(tab.url);
   if (!site) {
@@ -1049,7 +1460,14 @@ function maybeHeartbeat(st, now, force) {
  *   - tabs that lost BOTH focus and audio → their segment CLOSES (exact duration);
  *   - a tab that lost focus but STAYS AUDIBLE → its segment stays OPEN;
  *   - new concurrent tabs → open a segment; url/title changes → close + reopen;
+ *   - a tab whose MEDIA session started/stopped → its web segment closes + reopens
+ *     so the data.media flag stays constant within a segment (merge-safe boundary);
  *   - unchanged tabs → heartbeat when due (30 s gate, every tracked tab).
+ *  The MEDIA sweep (syncMediaSessions) runs FIRST and REGARDLESS of window focus:
+ *  media sessions on audible tabs keep heart beating while the browser is unfocused
+ *  (a podcast keeps counting while the user works elsewhere), capped at
+ *  last-heartbeat + STALE_TAIL_MS when heartbeats stop. Web segments keep the
+ *  close-on-blur behavior (the `!focused` gate below).
  *  Efficiency: tabs.onUpdated does NOT report audible changes, so audible tabs are
  *  discovered by tabs.query({audible:true}) inside this pass — which runs on
  *  activation / focus change / tracked-tab URL-title change (debounced) / the 30 s
@@ -1061,7 +1479,6 @@ function maybeHeartbeat(st, now, force) {
  *  (no windows API). The audible query is window-agnostic — audio is being
  *  consumed regardless of which window has focus. */
 async function syncTabs() {
-  if (!focused) return; // browser unfocused (user away): segments closed on blur, nothing to sync
   const now = Date.now();
   // Audible tabs first (window-agnostic), focused tab last so the last recorded
   // query stays windowId-driven (E7 observability).
@@ -1071,6 +1488,9 @@ async function syncTabs() {
   } catch (err) {
     audibleTabs = []; // query failure → focused-tab tracking still works
   }
+  // Media sweep — runs even while the browser is unfocused (podcasts keep counting).
+  syncMediaSessions(audibleTabs, now);
+  if (!focused) return; // browser unfocused (user away): web segments closed on blur, nothing to sync
   const query = lastFocusedWindowId != null
     ? { active: true, windowId: lastFocusedWindowId }
     : { active: true, currentWindow: true };
@@ -1097,6 +1517,12 @@ async function syncTabs() {
       openTab(tab, now);
     } else if (st.url !== tab.url || st.title !== title) {
       // URL or title changed: close + reopen so heartbeat-merge data stays consistent.
+      closeTab(tabId, now);
+      openTab(tab, now);
+    } else if (!!st.mediaFlag !== (mediaStates[tabId] != null)) {
+      // Media session started/stopped for this tab: the web row's data.media flag
+      // would change mid-segment (the server would insert a duplicate/overlapping
+      // row) — close + reopen so each segment carries ONE constant flag.
       closeTab(tabId, now);
       openTab(tab, now);
     } else if (now - (st.lastSentAt || st.startMs) > STALE_GAP_MS) {
@@ -1246,16 +1672,22 @@ api.tabs.onUpdated.addListener((tabId, changeInfo) => {
 });
 
 // FIX 2: a tab that CLOSES ends its segment with its exact duration (its audio
-// stops with it). Registered synchronously at top level (MV3 wake-up).
+// stops with it) — and its media session closes too. Registered synchronously at
+// top level (MV3 wake-up).
 if (api.tabs && api.tabs.onRemoved && typeof api.tabs.onRemoved.addListener === "function") {
   api.tabs.onRemoved.addListener((tabId) => {
-    schedule(() => closeTab(tabId, Date.now()));
+    schedule(() => {
+      const now = Date.now();
+      closeTab(tabId, now);
+      closeMediaSession(tabId, now);
+    });
   });
 }
 
 // YouTube channel detail: the yt-channel.js content script reads the page DOM and sends
 // {type:"yt-channel", channel, url}. Attach it to the CURRENT open web event for that tab
-// (merge-safe + guarded — see attachChannelDetail). FIX 2: works for ANY tracked tab —
+// (merge-safe + guarded — see attachChannelDetail) AND to the tab's open MEDIA session
+// (merge-safe detail arrival — see stampMediaChannel). FIX 2: works for ANY tracked tab —
 // a background (audible) YouTube tab attaches its own detail. Registered synchronously at
 // top level so a message still wakes a killed Chromium service worker.
 if (api.runtime && api.runtime.onMessage && typeof api.runtime.onMessage.addListener === "function") {
@@ -1266,7 +1698,24 @@ if (api.runtime && api.runtime.onMessage && typeof api.runtime.onMessage.addList
     // Capture the receipt-time openSeq for THIS tab: attachChannelDetail uses it to
     // reject messages that were read against an older page (finding 6).
     const seqAtReceipt = states[tabId] ? states[tabId].openSeq : null;
-    schedule(() => attachChannelDetail(tabId, msg.channel, msg.url, seqAtReceipt));
+    schedule(() => {
+      attachChannelDetail(tabId, msg.channel, msg.url, seqAtReceipt);
+      stampMediaChannel(tabId, msg.channel, msg.url);
+    });
+  });
+
+  // YouTube Tier 2 playback transitions: the yt-channel.js content script watches the
+  // page's <video> element and sends {type:"yt-media", event, title, url} on
+  // play/pause/ended/loadedmetadata. Open/update/close the tab's media session with
+  // the rich title (merge-safe; see handleYtMediaMessage). Registered synchronously at
+  // top level so a message still wakes a killed Chromium service worker.
+  api.runtime.onMessage.addListener((msg, sender) => {
+    if (!msg || msg.type !== "yt-media") return;
+    const tabId = sender && sender.tab ? sender.tab.id : null;
+    if (tabId == null) return; // only page-originated messages carry a tab
+    const event = msg.event;
+    if (event !== "play" && event !== "pause" && event !== "ended" && event !== "loadedmetadata") return;
+    schedule(() => handleYtMediaMessage(tabId, event, msg.title, msg.url));
   });
 }
 

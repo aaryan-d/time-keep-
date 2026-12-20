@@ -1,10 +1,18 @@
 /**
- * Time Usage Tracker — YouTube channel content script.
+ * Time Usage Tracker — YouTube channel + media-playback content script.
  *
  * Registered via `content_scripts` in BOTH manifests for https://www.youtube.com/*
  * and https://youtube.com/* (run_at document_idle). It reads the channel NAME from
  * the page and sends {type:"yt-channel", channel, url} to background.js, which
  * stamps data.detail + data.detail_kind="channel" on the open web event for that tab.
+ *
+ * TIER 2 — MEDIA PLAYBACK (aw-watcher-media): the script ALSO watches the page's
+ * <video> element and sends {type:"yt-media", event, title, url} on play / pause /
+ * ended / loadedmetadata, where `title` is the VIDEO's own title (ytInitialData
+ * videoPrimaryInfoRenderer.title.runs, freshness-gated; document.title fallback).
+ * background.js opens / updates / closes the tab's MEDIA session with these
+ * transitions + the rich title (the audible-discovery Tier 1 can lag the playback
+ * start and cannot tell a pause from a continue). See the Tier 2 section below.
  *
  * WHY A CONTENT SCRIPT (not tabs.executeScript):
  *   The old one-shot executeScript read could miss the channel because YouTube is a
@@ -173,6 +181,45 @@
     const vid = d.currentVideoEndpoint && d.currentVideoEndpoint.watchEndpoint &&
       d.currentVideoEndpoint.watchEndpoint.videoId;
     return !!vid && vid === urlV;
+  }
+
+  // --- video title (Tier 2 media enrichment) ----------------------------------
+  // The MEDIA playback session wants the VIDEO's own title (not the channel). Same
+  // freshness-gated tiering style as the channel: ytInitialData PRIMARY
+  // (videoPrimaryInfoRenderer.title.runs — the video's title, freshness-gated to the
+  // URL's v= because ytInitialData is frozen across SPA navigation), then the
+  // document.title fallback (" <video title> - YouTube" → strip the " - YouTube"
+  // suffix). Returns "" when nothing usable is found.
+  function ytInitialDataVideoTitle() {
+    const d = (typeof window !== "undefined" && window.ytInitialData) || null;
+    if (!d) return null;
+    try {
+      const twoCol = d.contents && d.contents.twoColumnWatchNextResults;
+      const results = twoCol && twoCol.results && twoCol.results.results && twoCol.results.results.contents;
+      if (!Array.isArray(results)) return null;
+      for (const item of results) {
+        const vpir = item && item.videoPrimaryInfoRenderer;
+        if (!vpir || !vpir.title) continue;
+        const title = vpir.title.runs
+          ? vpir.title.runs.map((r) => (r && r.text) || "").join("")
+          : (vpir.title.simpleText || "");
+        return String(title || "");
+      }
+    } catch (e) {
+      // malformed initial data → fall through to the document.title fallback
+    }
+    return null;
+  }
+
+  /** The current video's title: ytInitialData PRIMARY (freshness-gated), else the
+   *  document.title fallback with the " - YouTube" suffix stripped. "" if none. */
+  function videoTitle() {
+    if (ytFreshForUrl(location.href)) {
+      const t = ytInitialDataVideoTitle();
+      if (t && t.trim()) return t.trim();
+    }
+    const dt = (typeof document !== "undefined" && document.title) || "";
+    return dt.replace(/\s*-\s*YouTube\s*$/i, "").trim();
   }
 
   // --- name cleaning + DOM tiers (unchanged — still verified) -----------------
@@ -455,6 +502,60 @@
     }
   }
 
+  // --- Tier 2: media playback transitions (the <video> element watcher) ---------
+  // YouTube's /watch page hosts a single <video> element. Watching its play / pause /
+  // ended / loadedmetadata events lets the background open / update / close the
+  // tab's MEDIA session with the rich video title and exact playback boundaries —
+  // the audible-discovery Tier 1 can lag the actual playback start by up to a sync
+  // pass, and it cannot tell a pause from a continue. Messages ride the SAME
+  // runtime channel as the channel report: {type:"yt-media", event, title, url}.
+  // The background derives the video identity from the url's v= param, so no extra
+  // field is needed. These are discrete user/player transitions — no dedupe or
+  // rate-limit needed (a repeated play/loadedmetadata is a cheap no-op in the
+  // background: a same-video play only adopts a title the session lacks, and
+  // loadedmetadata never opens a session by itself).
+
+  let watchedVideo = null; // the <video> element we've attached listeners to
+
+  /** Send one playback-transition message. Best-effort: a failed send is simply
+   *  re-derived by the Tier 1 audible discovery + the next transition. */
+  function sendYtMedia(event) {
+    try {
+      if (!/^https?:\/\/(www\.)?youtube\.com\//i.test(location.href)) return;
+      const msg = { type: "yt-media", event, title: videoTitle(), url: location.href };
+      Promise.resolve(api.runtime.sendMessage(msg)).catch(() => {});
+    } catch (e) {
+      // sendMessage can throw when the background is unavailable — never break the page.
+    }
+  }
+
+  /** Find the page's <video> element and (once per element) attach the playback
+   *  listeners. Idempotent + cheap: the href poll and the MutationObserver call this
+   *  repeatedly so the watcher attaches as soon as the player creates/replaces the
+   *  element (SPA navigation may reuse or swap it). A video already PLAYING when we
+   *  attach (document_idle mid-playback) gets a "play" message so the session opens
+   *  immediately instead of waiting for the next transition. */
+  function watchVideoElement() {
+    let v = null;
+    try {
+      v = document.querySelector("video");
+    } catch (e) {
+      return;
+    }
+    if (!v || v === watchedVideo) return;
+    watchedVideo = v;
+    v.addEventListener("play", () => sendYtMedia("play"));
+    v.addEventListener("pause", () => sendYtMedia("pause"));
+    v.addEventListener("ended", () => sendYtMedia("ended"));
+    v.addEventListener("loadedmetadata", () => sendYtMedia("loadedmetadata"));
+    // Catch an already-playing video (metadata ready, not paused/ended).
+    try {
+      if (!v.paused && !v.ended && v.readyState >= 1) sendYtMedia("play");
+    } catch (e) {
+      // readyState access is safe on a real <video>; guard anyway.
+    }
+  }
+
   // --- navigation detection ---------------------------------------------------
   // YouTube switches videos via History-API pushState/replaceState — NO popstate or
   // hashchange fires. Wrapping those methods detects navigation immediately; the
@@ -475,6 +576,9 @@
       lastYtRef = yt;
       scheduleRechecks();
     }
+    // Tier 2 safety net: the player may create/replace the <video> element after
+    // load or on SPA navigation — (re)attach the playback watcher (idempotent).
+    watchVideoElement();
   }
 
   function wrapHistory() {
@@ -536,6 +640,7 @@
     setTimeout(() => {
       observerPending = false;
       report();
+      watchVideoElement(); // Tier 2: attach the playback watcher as soon as the player renders
     }, 250);
   }
   function startObserver() {
@@ -549,5 +654,6 @@
   scheduleRechecks();
   wrapHistory();
   startObserver();
+  watchVideoElement(); // Tier 2: attach the playback watcher (catches an already-playing video)
   setInterval(checkHref, HREF_POLL_MS); // safety-net href poll
 })();

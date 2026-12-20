@@ -50,11 +50,11 @@ use serde_json::{json, Map, Value};
 use crate::categories::{categorize, CategoryRule, MatchField, MatchType, IDLE_COLOR, UNCATEGORIZED_COLOR};
 use crate::db::{Db, EventRow};
 use crate::error::AppError;
-use crate::idle_clip::{build_idle_intervals, clip_to_active, merge_intervals};
+use crate::idle_clip::{clip_to_active, merge_intervals};
 use crate::names::{display_site, domain_from_url, is_browser_app, known_site};
 use crate::state::AppState;
 use crate::timeutil;
-use crate::{BUCKET_AFK, BUCKET_WEB, BUCKET_WINDOW};
+use crate::{BUCKET_AFK, BUCKET_MEDIA, BUCKET_WEB, BUCKET_WINDOW};
 
 #[derive(Debug, Deserialize)]
 pub struct RangeQuery {
@@ -160,6 +160,33 @@ enum Activity {
     Idle,
     App(String),
     Browser(String),
+    /// Media playback session (aw-watcher-media): name = media title.
+    Media(String),
+}
+
+/// Display name for a MEDIA row: the stored `title` wins (verbatim, as ingested);
+/// fallback `"<site> — <detail>"`; fallback the (normalized) site. Media rows
+/// must NEVER land in the App(data.app) arm — they are their own dimension.
+fn media_name(data: &Value) -> String {
+    let title = data.get("title").and_then(Value::as_str).unwrap_or("").trim();
+    if !title.is_empty() {
+        return title.to_string();
+    }
+    let site = display_site(data, "unknown");
+    let detail = data.get("detail").and_then(Value::as_str).unwrap_or("");
+    if !detail.is_empty() {
+        format!("{site} — {detail}")
+    } else {
+        site
+    }
+}
+
+/// True when a WEB row is flagged as a MEDIA tab (`data.media === true`) — the
+/// extension marks tabs with an active media session. Those rows are EXCLUDED
+/// from site/total aggregation everywhere: the aw-watcher-media bucket carries
+/// the playback time EXACTLY ONCE (no double-count between web + media rows).
+pub(crate) fn is_web_media_row(row: &EventRow) -> bool {
+    row.bucket_id == BUCKET_WEB && row.data.get("media").and_then(Value::as_bool) == Some(true)
 }
 
 /// Classify a clipped event row; None = afk "not-idle" (skipped everywhere,
@@ -181,6 +208,10 @@ fn classify(row: &EventRow) -> Option<Activity> {
             // sunburst/export/insights consistently; grouping stays per
             // (site, detail).
             Some(Activity::Browser(display_site(&row.data, "unknown")))
+        }
+        BUCKET_MEDIA => {
+            // Media playback: own dimension (title), never the App arm.
+            Some(Activity::Media(media_name(&row.data)))
         }
         _ => {
             // Window bucket (and anything else) counts as app activity.
@@ -224,21 +255,38 @@ pub(crate) fn extend_open_segments(
         .collect()
 }
 
-/// Merged idle intervals `[start_ms, end_ms]` from afk "idle" rows (rows are
-/// already clipped to the queried range by `events_in_range`). Sorted + disjoint.
-pub(crate) fn idle_intervals_from(rows: &[EventRow]) -> Vec<(i64, i64)> {
-    // build_idle_intervals takes pinned-shape (timestamp_ms, duration_ms) pairs.
-    let raw: Vec<(i64, i64)> = rows
-        .iter()
-        .filter(|r| r.bucket_id == BUCKET_AFK && r.data.get("status").and_then(Value::as_str) == Some("idle"))
-        .map(|r| (r.starttime_ms, r.endtime_ms - r.starttime_ms))
-        .collect();
-    build_idle_intervals(&raw)
+/// Per-device merged afk "idle" intervals `[start_ms, end_ms]` (rows are already
+/// clipped to the queried range by `events_in_range`). Device attribution is
+/// PRESERVED so each device's media playback only subtracts from ITS OWN idle —
+/// one device's playback never un-idles another device's idle. Sorted + disjoint.
+pub(crate) fn idle_intervals_by_device(rows: &[EventRow]) -> HashMap<String, Vec<(i64, i64)>> {
+    let mut raw: HashMap<String, Vec<(i64, i64)>> = HashMap::new();
+    for r in rows {
+        if r.bucket_id == BUCKET_AFK && r.data.get("status").and_then(Value::as_str) == Some("idle") {
+            raw.entry(r.device_id.clone()).or_default().push((r.starttime_ms, r.endtime_ms));
+        }
+    }
+    for intervals in raw.values_mut() {
+        *intervals = merge_intervals(std::mem::take(intervals));
+    }
+    raw
 }
 
 /// Total length of a merged idle union (= idle ms within the range).
 fn idle_union_ms(idle: &[(i64, i64)]) -> i64 {
     idle.iter().map(|(s, e)| e - s).sum()
+}
+
+/// Remove `sub` intervals from `base` (both sorted + disjoint): returns the parts
+/// of `base` NOT covered by `sub`, sorted + disjoint. Used to subtract media
+/// playback from the idle union (playback is ATTENDED time, never idle).
+fn subtract_intervals(base: &[(i64, i64)], sub: &[(i64, i64)]) -> Vec<(i64, i64)> {
+    let mut out: Vec<(i64, i64)> = Vec::new();
+    for &(s, e) in base {
+        // clip_to_active yields the parts of [s,e] not covered by `sub`.
+        out.extend_from_slice(&clip_to_active(s, e, sub));
+    }
+    merge_intervals(out)
 }
 
 // ---------------------------------------------------------------------------
@@ -247,31 +295,45 @@ fn idle_union_ms(idle: &[(i64, i64)]) -> i64 {
 
 /// Idle bookkeeping for one query range.
 ///
-/// - `afk`: the merged afk "idle" intervals across ALL devices (the existing
-///   clipping source — unchanged behavior).
+/// - `afk`: the merged afk "idle" union MINUS media playback (per-device
+///   subtraction) — the existing clipping source, with media time excluded.
+///   Media playback is ATTENDED activity, so it never counts as idle and never
+///   clips active rows; `idle_ms` therefore excludes playback too.
+/// - `media`: per-device merged media-session intervals (mirror of
+///   [`web_intervals_by_device`]) — kept for timeline idle-rendering consistency.
 /// - `gaps`: synthesized IDLE intervals for each device's REPORTING GAPS —
 ///   spans where the device sent no events at all and the span is longer than
 ///   the idle threshold (plan §21.2: "treat a reporting gap as idle in
-///   analytics"). Kept PER DEVICE so one device's offline span never clips
+///   analytics"). Media rows count as device coverage, so no gap is synthesized
+///   during playback. Kept PER DEVICE so one device's offline span never clips
 ///   another device's active rows; `idle_ms` still reports the merged union.
 #[derive(Debug, Default, Clone)]
 pub(crate) struct IdleBook {
     afk: Vec<(i64, i64)>,
+    media: HashMap<String, Vec<(i64, i64)>>,
     gaps: HashMap<String, Vec<(i64, i64)>>,
 }
 
 impl IdleBook {
     /// Build from already-extended, range-clipped rows + the idle threshold (ms).
     pub(crate) fn new(rows: &[EventRow], range_start: i64, range_end: i64, idle_threshold_ms: i64) -> Self {
-        Self {
-            afk: idle_intervals_from(rows),
-            gaps: gap_idle_by_device(rows, range_start, range_end, idle_threshold_ms),
+        let media = media_intervals_by_device(rows);
+        // Per-device afk idle, each reduced by THAT device's media playback.
+        let mut afk: Vec<(i64, i64)> = Vec::new();
+        for (dev, spans) in idle_intervals_by_device(rows) {
+            let reduced = match media.get(dev.as_str()) {
+                Some(m) => subtract_intervals(&spans, m),
+                None => spans,
+            };
+            afk.extend_from_slice(&reduced);
         }
+        let afk = merge_intervals(afk);
+        Self { afk, media, gaps: gap_idle_by_device(rows, range_start, range_end, idle_threshold_ms) }
     }
 
-    /// Total idle ms = merged union of the afk idle intervals + every device's
-    /// gap-idle spans (gaps and afk idle are disjoint by construction, so this
-    /// is the full "unattended" picture for the range).
+    /// Total idle ms = merged union of the (media-reduced) afk idle intervals +
+    /// every device's gap-idle spans (gaps and afk idle are disjoint by
+    /// construction, so this is the full "unattended" picture for the range).
     fn idle_ms(&self) -> i64 {
         let mut all = self.afk.clone();
         for g in self.gaps.values() {
@@ -281,7 +343,8 @@ impl IdleBook {
     }
 
     /// Exclusion intervals for ONE row: the afk union PLUS this row's own
-    /// device's gap-idle spans (never another device's gaps).
+    /// device's gap-idle spans (never another device's gaps). Media playback is
+    /// already removed from `afk`, so media rows are never clipped by idle.
     fn excl_for(&self, device_id: &str) -> Vec<(i64, i64)> {
         let mut v = self.afk.clone();
         if let Some(g) = self.gaps.get(device_id) {
@@ -348,6 +411,23 @@ pub(crate) fn web_intervals_by_device(rows: &[EventRow]) -> HashMap<String, Vec<
     let mut raw: HashMap<String, Vec<(i64, i64)>> = HashMap::new();
     for r in rows {
         if r.bucket_id == BUCKET_WEB {
+            raw.entry(r.device_id.clone()).or_default().push((r.starttime_ms, r.endtime_ms));
+        }
+    }
+    for intervals in raw.values_mut() {
+        *intervals = merge_intervals(std::mem::take(intervals));
+    }
+    raw
+}
+
+/// Merged media-session intervals PER DEVICE (mirror of [`web_intervals_by_device`]).
+/// Source for subtracting playback from the idle union: media time is ATTENDED,
+/// so it never counts as idle and never clips active rows. Per-device scoping
+/// keeps one device's playback from un-idling another device's idle.
+pub(crate) fn media_intervals_by_device(rows: &[EventRow]) -> HashMap<String, Vec<(i64, i64)>> {
+    let mut raw: HashMap<String, Vec<(i64, i64)>> = HashMap::new();
+    for r in rows {
+        if r.bucket_id == BUCKET_MEDIA {
             raw.entry(r.device_id.clone()).or_default().push((r.starttime_ms, r.endtime_ms));
         }
     }
@@ -430,16 +510,31 @@ struct SiteRow {
     browsers: Vec<(String, i64)>, // sorted desc by ms; empty when no browser reported
 }
 
+/// One media row: playback session grouped by (title, site, platform, media_type).
+/// `site` is the query-time-normalized display brand; title/platform/media_type
+/// ride through verbatim from the media event's data.
+struct MediaRow {
+    title: String,
+    site: String,
+    platform: String,
+    media_type: String,
+    ms: i64,
+}
+
 /// Row-level aggregation used by all summary paths. Active rows are clipped
 /// against the merged idle union (`idle`) so unattended time never counts, AND
 /// browser-exe app rows are cancelled against same-device web intervals
 /// (`web_by_device`) so browser time isn't double-counted as both an app row
-/// and website rows. `idle_ms` is the union length (never a raw sum).
+/// and website rows. Media-tab web rows (`data.media === true`) are EXCLUDED
+/// (the aw-watcher-media bucket carries playback exactly once). `idle_ms` is the
+/// union length (never a raw sum); `media_ms` is the total playback ms.
 struct RowAgg {
     total_ms: i64,
     idle_ms: i64,
+    media_ms: i64,
     by_app: Vec<(String, i64)>,
     by_site: Vec<SiteRow>,
+    by_media: Vec<MediaRow>,
     by_browser: Vec<(String, i64)>,
     by_device: Vec<(String, i64)>,
     by_category: Vec<(String, i64)>,
@@ -452,9 +547,12 @@ fn aggregate_rows(
     web_by_device: &HashMap<String, Vec<(i64, i64)>>,
 ) -> RowAgg {
     let mut total = 0i64;
+    let mut media_ms = 0i64;
     let mut apps: HashMap<String, i64> = HashMap::new();
     // (site name, domain, detail) → (ms, detail_kind, per-browser ms)
     let mut sites: HashMap<(String, String, String), (i64, String, HashMap<String, i64>)> = HashMap::new();
+    // (title, site, platform, media_type) → ms  (media playback breakdown)
+    let mut media: HashMap<(String, String, String, String), i64> = HashMap::new();
     let mut browsers: HashMap<String, i64> = HashMap::new();
     let mut devices: HashMap<String, i64> = HashMap::new();
     let mut cats: HashMap<String, i64> = HashMap::new();
@@ -474,6 +572,11 @@ fn aggregate_rows(
                 *cats.entry(category_name(rules, row)).or_insert(0) += dur;
             }
             Some(Activity::Browser(name)) => {
+                // Media-tab web rows are EXCLUDED (the media bucket carries the
+                // playback exactly once — no double-count between web + media).
+                if is_web_media_row(row) {
+                    continue;
+                }
                 let dur = effective_ms(row, book, web_by_device);
                 if dur <= 0 {
                     continue;
@@ -496,6 +599,25 @@ fn aggregate_rows(
                 *devices.entry(row.device_id.clone()).or_insert(0) += dur;
                 *cats.entry(category_name(rules, row)).or_insert(0) += dur;
             }
+            Some(Activity::Media(name)) => {
+                // Media playback counts as ACTIVE exactly once (media bucket row).
+                // Groups by (title, site, platform, media_type); site is the
+                // normalized display brand. Categorization runs on domain/platform
+                // so the Media preset is picked up like any other active row.
+                let dur = effective_ms(row, book, web_by_device);
+                if dur <= 0 {
+                    continue;
+                }
+                total += dur;
+                media_ms += dur;
+                let site = display_site(&row.data, "unknown");
+                let title = name;
+                let platform = row.data.get("platform").and_then(Value::as_str).unwrap_or("").to_string();
+                let media_type = row.data.get("media_type").and_then(Value::as_str).unwrap_or("").to_string();
+                *media.entry((title, site, platform, media_type)).or_insert(0) += dur;
+                *devices.entry(row.device_id.clone()).or_insert(0) += dur;
+                *cats.entry(category_name(rules, row)).or_insert(0) += dur;
+            }
             None => {} // afk not-idle: skipped (v1 semantics)
         }
     }
@@ -511,6 +633,11 @@ fn aggregate_rows(
         })
         .collect();
     by_site.sort_by(|a, b| b.ms.cmp(&a.ms).then(a.name.cmp(&b.name)).then(a.detail.cmp(&b.detail)));
+    let mut by_media: Vec<MediaRow> = media
+        .into_iter()
+        .map(|((title, site, platform, media_type), ms)| MediaRow { title, site, platform, media_type, ms })
+        .collect();
+    by_media.sort_by(|a, b| b.ms.cmp(&a.ms).then(a.title.cmp(&b.title)).then(a.site.cmp(&b.site)));
     let mut by_browser: Vec<(String, i64)> = browsers.into_iter().collect();
     by_browser.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
     let mut by_device: Vec<(String, i64)> = devices.into_iter().collect();
@@ -518,7 +645,17 @@ fn aggregate_rows(
     let mut by_category: Vec<(String, i64)> = cats.into_iter().collect();
     by_category.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
 
-    RowAgg { total_ms: total, idle_ms: book.idle_ms(), by_app, by_site, by_browser, by_device, by_category }
+    RowAgg {
+        total_ms: total,
+        idle_ms: book.idle_ms(),
+        media_ms,
+        by_app,
+        by_site,
+        by_media,
+        by_browser,
+        by_device,
+        by_category,
+    }
 }
 
 /// Apply summary filters (category/app/site/browser/detail_kind/q) to rows.
@@ -533,6 +670,11 @@ fn apply_filters(rows: Vec<EventRow>, rules: &[CategoryRule], q: &SummaryQuery) 
 
     rows.into_iter()
         .filter(|row| {
+            // Media-tab web rows are excluded everywhere (the media bucket
+            // carries playback exactly once — see [`is_web_media_row`]).
+            if is_web_media_row(row) {
+                return false;
+            }
             if let Some(cf) = cat_filter {
                 // Idle time belongs to no category → excluded when filtering.
                 if !is_active_bucket(&row.bucket_id) {
@@ -630,7 +772,15 @@ fn build_timeline(
         let (kind, name) = match activity {
             Some(Activity::Idle) => ("idle", "Idle".to_string()),
             Some(Activity::App(n)) => ("app", n),
-            Some(Activity::Browser(n)) => ("browser", n),
+            Some(Activity::Browser(n)) => {
+                // Media-tab web rows are represented by media segments
+                // (exactly-once in the band — see [`is_web_media_row`]).
+                if is_web_media_row(row) {
+                    continue;
+                }
+                ("browser", n)
+            }
+            Some(Activity::Media(n)) => ("media", n),
             None => continue, // afk not-idle: skipped (v1 semantics)
         };
         let color = if kind == "idle" {
@@ -642,14 +792,24 @@ fn build_timeline(
             }
         };
         if kind == "idle" {
-            // Zero-length idle rows (degenerate open segments) render nothing.
-            if row.endtime_ms > row.starttime_ms {
-                raw.push((row.starttime_ms, row.endtime_ms, kind.to_string(), name, color));
+            // Idle rows render as the media-REDUCED afk union: playback is
+            // attended, so idle segments shrink by that device's media time
+            // (consistent with idle_ms). Zero-length pieces render nothing.
+            let media = book.media.get(row.device_id.as_str());
+            let pieces = match media {
+                Some(m) => clip_to_active(row.starttime_ms, row.endtime_ms, m),
+                None => clip_to_active(row.starttime_ms, row.endtime_ms, &[]),
+            };
+            for (s, e) in pieces {
+                if e > s {
+                    raw.push((s, e, kind.to_string(), name.clone(), color.clone()));
+                }
             }
         } else {
             // Active rows: idle overlaps (afk + own-device reporting gaps) become
             // gaps; browser-exe rows also lose their same-device web overlap
-            // (cancel-out).
+            // (cancel-out). Media rows are never clipped by idle (playback is
+            // subtracted from the idle union), so they render their full extent.
             for (s, e) in effective_intervals(row, book, web_by_device) {
                 raw.push((s, e, kind.to_string(), name.clone(), color.clone()));
             }
@@ -823,6 +983,46 @@ fn current_elapsed(row: &EventRow, now_ms: i64, last_seen_ms: i64) -> i64 {
     dur
 }
 
+/// STALE WINDOW for the "Now playing" chip: the extension's media heartbeat
+/// reports `duration_ms = now - startMs` every ≤30 s, so the latest media row's
+/// `endtime_ms` is the LAST HEARTBEAT time — always slightly in the PAST relative
+/// to the server's `now` at query time. Requiring `endtime >= now` would make the
+/// chip flicker to null between heartbeats even while playback is active. 45 s
+/// covers the ≤30 s heartbeat cadence plus margin (same-machine clocks, skew ~0).
+/// Display-only: it never inflates stored durations or media_ms/by_media totals.
+const MEDIA_STALE_WINDOW_MS: i64 = 45_000;
+
+/// ADDITIVE media field for `/current`: the latest media-playback session that is
+/// still running — its last heartbeat's endtime is within `MEDIA_STALE_WINDOW_MS`
+/// of now (the heartbeat's endtime lags `now` between beats, so "running"
+/// tolerates that lag instead of requiring `endtime >= now`). Media is ADDITIVE —
+/// it never replaces the browsing/app entry. Returns the session's
+/// (title, site, platform, media_type, duration_ms) or None when no session is
+/// running. `duration_ms` is the elapsed so far from the STORED row — capped at
+/// now, never inflated by the stale window. `rows` comes from `recent_events`
+/// (starttime DESC), so the FIRST media row is the latest session; a dur-0 row
+/// (opened but never heartbeated) is crash residue and never counts as running,
+/// even within the stale window.
+fn current_media(rows: &[EventRow], now_ms: i64) -> Option<Value> {
+    let m = rows.iter().find(|r| r.bucket_id == BUCKET_MEDIA)?;
+    // Crash residue: a dur-0 row (opened but never heartbeated) never counts as
+    // running — the stale window must not resurrect it or show a 0-ms session.
+    if m.endtime_ms <= m.starttime_ms {
+        return None;
+    }
+    if m.endtime_ms < now_ms.saturating_sub(MEDIA_STALE_WINDOW_MS) {
+        return None; // session ended — last heartbeat older than the stale window
+    }
+    let duration = (m.endtime_ms.min(now_ms) - m.starttime_ms).max(0);
+    Some(json!({
+        "title": media_name(&m.data),
+        "site": display_site(&m.data, "unknown"),
+        "platform": m.data.get("platform").and_then(Value::as_str).unwrap_or(""),
+        "media_type": m.data.get("media_type").and_then(Value::as_str).unwrap_or(""),
+        "duration_ms": duration,
+    }))
+}
+
 pub async fn current(
     State(state): State<AppState>,
     Extension(principal): Extension<crate::auth::Principal>,
@@ -834,6 +1034,10 @@ pub async fn current(
     // capped by the device's last report — a dead/offline device's open row
     // cannot tick forever on the dashboard. Unknown device → live (now cap).
     let last_seen = state.db.device_last_seen(principal.user_id)?;
+    // ADDITIVE media field: the latest still-running media-playback session
+    // (never replaces the browsing/app entry). Computed once, attached to every
+    // response shape so the UI can always read `media`.
+    let media = current_media(&rows, now);
 
     // Latest active (window/web) event and the LATEST afk event (any status —
     // a newer "not-idle" means the user is back, even if an older idle row exists).
@@ -875,6 +1079,7 @@ pub async fn current(
                 // Idle since the device's last report; duration = offline span.
                 "since_ms": ls, "duration_ms": now.saturating_sub(ls),
                 "open": false, "device": dev,
+                "media": media,
             })));
         }
     }
@@ -901,6 +1106,9 @@ pub async fn current(
             // hero timer) must NOT keep ticking on a stale row from a dead device.
             "open": i.endtime_ms == i.starttime_ms && i.bucket_id == BUCKET_AFK,
             "device": i.device_id,
+            // Media can keep playing while afk reports idle (no keyboard input) —
+            // the additive media field still reports a running session.
+            "media": media,
         })));
     }
 
@@ -909,9 +1117,14 @@ pub async fn current(
             "type": null, "app": null, "title": null, "url": null, "domain": null, "site": null,
             "detail": null, "detail_kind": null, "browser": null,
             "since_ms": null, "duration_ms": 0, "open": false, "device": q.device.clone(),
+            "media": media,
         }))),
         Some(a) => {
-            let kind = if a.bucket_id == BUCKET_WEB { "browser" } else { "app" };
+            let kind = match a.bucket_id.as_str() {
+                BUCKET_WEB => "browser",
+                BUCKET_MEDIA => "media",
+                _ => "app",
+            };
             // Query-time site normalization: a KNOWN domain beats the stored
             // label ("You Tube" → "YouTube", "chatGPT" → "ChatGPT") without a
             // DB backfill; unknown domains keep the stored site. Same rule as
@@ -960,6 +1173,9 @@ pub async fn current(
                 "open": a.endtime_ms == a.starttime_ms
                     && (a.bucket_id == BUCKET_WINDOW || a.bucket_id == BUCKET_AFK),
                 "device": a.device_id,
+                // ADDITIVE media field (running playback session, or null) —
+                // never replaces the browsing/app entry above.
+                "media": media,
             })))
         }
     }
@@ -1015,8 +1231,8 @@ pub async fn summary(
 
     let timeline = build_timeline(&rows, &rules, None, &book, &web_by_device);
     Ok(Json(summary_json(
-        start, end, &agg.by_app, &agg.by_site, &agg.by_browser, &agg.by_category,
-        &agg.total_ms, &agg.idle_ms, &devices_json, &timeline, &rules,
+        start, end, &agg.by_app, &agg.by_site, &agg.by_media, &agg.by_browser, &agg.by_category,
+        &agg.total_ms, &agg.media_ms, &agg.idle_ms, &devices_json, &timeline, &rules,
     )))
 }
 
@@ -1026,9 +1242,11 @@ fn summary_json(
     end: i64,
     by_app: &[(String, i64)],
     by_site: &[SiteRow],
+    by_media: &[MediaRow],
     by_browser: &[(String, i64)],
     by_category: &[(String, i64)],
     total_ms: &i64,
+    media_ms: &i64,
     idle_ms: &i64,
     devices: &[Value],
     timeline: &[Segment],
@@ -1039,6 +1257,15 @@ fn summary_json(
         "end_ms": end,
         "total_ms": total_ms,
         "idle_ms": idle_ms,
+        // Media playback (aw-watcher-media): total + per-(title,site,platform,media_type) breakdown.
+        "media_ms": media_ms,
+        "by_media": by_media.iter().map(|m| json!({
+            "title": m.title,
+            "site": m.site,
+            "platform": m.platform,
+            "media_type": m.media_type,
+            "ms": m.ms,
+        })).collect::<Vec<_>>(),
         "by_app": by_app.iter().map(|(name, ms)| json!({ "name": name, "ms": ms })).collect::<Vec<_>>(),
         // Sites carry the optional detail (channel/subreddit/account) + per-browser split.
         "by_site": by_site.iter().map(|s| json!({
@@ -1140,6 +1367,11 @@ pub async fn daily(
         if !is_active_bucket(&row.bucket_id) {
             continue;
         }
+        // Media-tab web rows are excluded (the media bucket carries playback
+        // exactly once — see [`is_web_media_row`]).
+        if is_web_media_row(row) {
+            continue;
+        }
         let cat = category_name(&rules, row);
         for (s, e) in effective_intervals(row, &book, &web_by_device) {
             let mut cursor = s;
@@ -1215,6 +1447,11 @@ pub async fn heatmap(
         if !is_active_bucket(&row.bucket_id) {
             continue;
         }
+        // Media-tab web rows are excluded (the media bucket carries playback
+        // exactly once — see [`is_web_media_row`]).
+        if is_web_media_row(row) {
+            continue;
+        }
         for (s, e) in effective_intervals(row, &book, &web_by_device) {
             let mut cursor = s;
             while cursor < e {
@@ -1280,6 +1517,11 @@ pub async fn sunburst(
 
     for row in &rows {
         if !is_active_bucket(&row.bucket_id) {
+            continue;
+        }
+        // Media-tab web rows are excluded (the media bucket carries playback
+        // exactly once — see [`is_web_media_row`]).
+        if is_web_media_row(row) {
             continue;
         }
         // ACTIVE ms only — idle overlap excluded; browser-exe rows also cancelled
@@ -1382,6 +1624,11 @@ pub async fn trends(
     let mut per_period: BTreeMap<i64, (i64, BTreeMap<String, i64>)> = BTreeMap::new();
     for row in &rows {
         if !is_active_bucket(&row.bucket_id) {
+            continue;
+        }
+        // Media-tab web rows are excluded (the media bucket carries playback
+        // exactly once — see [`is_web_media_row`]).
+        if is_web_media_row(row) {
             continue;
         }
         let cat = category_name(&rules, row);
@@ -1494,13 +1741,27 @@ pub async fn export(
     // overlaps are NOT clipped: export stays the raw event view otherwise.
     let mut row_objs: Vec<Value> = Vec::with_capacity(rows.len());
     for row in &rows {
+        // Media-tab web rows are excluded (the media bucket carries playback
+        // exactly once — see [`is_web_media_row`]).
+        if is_web_media_row(row) {
+            continue;
+        }
         let (kind, name) = match classify(row) {
             Some(Activity::Idle) => ("idle", "Idle".to_string()),
             Some(Activity::App(n)) => ("app", n),
             Some(Activity::Browser(n)) => ("browser", n),
+            Some(Activity::Media(n)) => ("media", n),
             None => ("afk", String::new()), // afk not-idle: keep in exports, unlabeled
         };
         let cat = categorize(&rules, &row.data).map(|r| r.name.clone()).unwrap_or_default();
+        // title/site columns: title rides through verbatim; site is the
+        // normalized display brand for web/media rows (empty for window/afk).
+        let title = row.data.get("title").and_then(Value::as_str).unwrap_or("");
+        let site = if row.bucket_id == BUCKET_WEB || row.bucket_id == BUCKET_MEDIA {
+            display_site(&row.data, "")
+        } else {
+            String::new()
+        };
         for (s, e) in effective_intervals(row, &IdleBook::default(), &web_by_device) {
             row_objs.push(json!({
                 "date": timeutil::local_date_str(s, offset),
@@ -1508,6 +1769,8 @@ pub async fn export(
                 "end_ms": e,
                 "type": kind,
                 "name": name,
+                "title": title,
+                "site": site,
                 "domain": row.data.get("domain").and_then(Value::as_str).unwrap_or(""),
                 "category": cat,
                 "device": row.device_id,
@@ -1528,13 +1791,15 @@ pub async fn export(
     }
 
     // CSV: header + one row per event, grouped by day.
-    let mut csv = String::from("date,type,name,domain,category,device,start_ms,end_ms,duration_ms\n");
+    let mut csv = String::from("date,type,name,title,site,domain,category,device,start_ms,end_ms,duration_ms\n");
     for r in &row_objs {
         csv.push_str(&format!(
-            "{},{},{},{},{},{},{},{},{}\n",
+            "{},{},{},{},{},{},{},{},{},{},{}\n",
             csv_field(r["date"].as_str().unwrap_or("")),
             csv_field(r["type"].as_str().unwrap_or("")),
             csv_field(r["name"].as_str().unwrap_or("")),
+            csv_field(r["title"].as_str().unwrap_or("")),
+            csv_field(r["site"].as_str().unwrap_or("")),
             csv_field(r["domain"].as_str().unwrap_or("")),
             csv_field(r["category"].as_str().unwrap_or("")),
             csv_field(r["device"].as_str().unwrap_or("")),
@@ -1642,6 +1907,11 @@ pub async fn insights_weekly(
         if !is_active_bucket(&row.bucket_id) {
             continue;
         }
+        // Media-tab web rows are excluded (the media bucket carries playback
+        // exactly once — see [`is_web_media_row`]).
+        if is_web_media_row(row) {
+            continue;
+        }
         let distracting = categorize(&rules, &row.data)
             .is_some_and(|rule| rule.productivity.as_deref() == Some("distracting"));
         for (s, e) in effective_intervals(row, &book, &web_by_device) {
@@ -1684,6 +1954,19 @@ pub async fn insights_weekly(
         .take(5)
         .map(|(n, ms)| json!({ "name": n, "color": category_color(&rules, n), "ms": ms }))
         .collect();
+    // Top media-playback sessions (title/site/platform/media_type + ms).
+    let top_media: Vec<Value> = agg
+        .by_media
+        .iter()
+        .take(5)
+        .map(|m| json!({
+            "title": m.title,
+            "site": m.site,
+            "platform": m.platform,
+            "media_type": m.media_type,
+            "ms": m.ms,
+        }))
+        .collect();
 
     Ok(Json(json!({
         "week_start_ms": ws,
@@ -1691,16 +1974,19 @@ pub async fn insights_weekly(
         "totals": {
             "tracked_ms": agg.total_ms,
             "idle_ms": agg.idle_ms,
+            "media_ms": agg.media_ms,
             "days_tracked": days.len(),
         },
         "top_apps": top_apps,
         "top_sites": top_sites,
+        "top_media": top_media,
         "top_categories": top_categories,
         "best_focus_hours": best_focus_hours,
         "distraction_ms": distraction_ms,
         "deltas_vs_prev": {
             "tracked_ms": { "prev_ms": prev_agg.total_ms, "delta_ms": agg.total_ms - prev_agg.total_ms },
             "idle_ms": { "prev_ms": prev_agg.idle_ms, "delta_ms": agg.idle_ms - prev_agg.idle_ms },
+            "media_ms": { "prev_ms": prev_agg.media_ms, "delta_ms": agg.media_ms - prev_agg.media_ms },
         },
     })))
 }
@@ -2233,6 +2519,247 @@ mod tests {
         assert_eq!(csv_field("a,b"), "\"a,b\"");
         // Guarded + comma → quoted as a whole.
         assert_eq!(csv_field("=a,b"), "\"'=a,b\"");
+    }
+
+    // --- Media playback tracking (aw-watcher-media) -------------------------
+
+    #[test]
+    fn classify_media_arm_uses_title_and_fallbacks() {
+        // Title wins verbatim.
+        let m = row_on(BUCKET_MEDIA, 1_000, 5_000, "dev", json!({"title": "Rick Astley - Never Gonna Give You Up", "domain": "youtube.com"}));
+        assert!(matches!(classify(&m), Some(Activity::Media(n)) if n == "Rick Astley - Never Gonna Give You Up"));
+        // No title → "site — detail".
+        let m2 = row_on(BUCKET_MEDIA, 1_000, 5_000, "dev", json!({"domain": "youtube.com", "detail": "LTT"}));
+        assert!(matches!(classify(&m2), Some(Activity::Media(n)) if n == "YouTube — LTT"));
+        // No title/detail → the normalized site.
+        let m3 = row_on(BUCKET_MEDIA, 1_000, 5_000, "dev", json!({"domain": "spotify.com"}));
+        assert!(matches!(classify(&m3), Some(Activity::Media(n)) if n == "spotify.com" || n == "Spotify"));
+        // Media NEVER lands in the App arm (even with an "app" field present).
+        let m4 = row_on(BUCKET_MEDIA, 1_000, 5_000, "dev", json!({"app": "Chrome", "title": "vid"}));
+        assert!(matches!(classify(&m4), Some(Activity::Media(n)) if n == "vid"));
+    }
+
+    #[test]
+    fn media_intervals_by_device_merges_per_device() {
+        let rows = vec![
+            row_on(BUCKET_MEDIA, 1_000, 2_000, "dev-a", json!({"title": "a"})),
+            row_on(BUCKET_MEDIA, 2_500, 2_000, "dev-a", json!({"title": "b"})), // overlaps → merges to [1000,4500]
+            row_on(BUCKET_MEDIA, 1_000, 1_000, "dev-b", json!({"title": "c"})),
+        ];
+        let media = media_intervals_by_device(&rows);
+        assert_eq!(media.get("dev-a"), Some(&vec![(1_000, 4_500)]));
+        assert_eq!(media.get("dev-b"), Some(&vec![(1_000, 2_000)]));
+    }
+
+    #[test]
+    fn idle_book_subtracts_media_per_device() {
+        // Same device: afk idle [2000,5000] + media [3000,4000] → idle union
+        // shrinks to [2000,3000]∪[4000,5000] = 2000 ms (playback is attended).
+        let rows = vec![
+            row_on(BUCKET_AFK, 2_000, 3_000, "dev", json!({"status": "idle"})),
+            row_on(BUCKET_MEDIA, 3_000, 1_000, "dev", json!({"title": "vid"})),
+        ];
+        let book = IdleBook::new(&rows, 0, 11_000, 3_000);
+        assert_eq!(book.idle_ms(), 2_000);
+
+        // Per-device scoping: dev-b's media must NOT shrink dev-a's idle.
+        let rows2 = vec![
+            row_on(BUCKET_AFK, 2_000, 3_000, "dev-a", json!({"status": "idle"})),
+            row_on(BUCKET_MEDIA, 3_000, 1_000, "dev-b", json!({"title": "vid"})),
+        ];
+        let book2 = IdleBook::new(&rows2, 0, 11_000, 3_000);
+        assert_eq!(book2.idle_ms(), 3_000, "another device's playback never un-idles this device");
+    }
+
+    #[test]
+    fn media_rows_are_never_clipped_by_idle() {
+        // Media playback is subtracted from the idle union, so a media row is
+        // never clipped by idle — it renders its full extent.
+        let rows = vec![
+            row_on(BUCKET_AFK, 2_000, 3_000, "dev", json!({"status": "idle"})),
+            row_on(BUCKET_MEDIA, 3_000, 1_000, "dev", json!({"title": "vid"})),
+        ];
+        let book = IdleBook::new(&rows, 0, 11_000, 3_000);
+        let media = row_on(BUCKET_MEDIA, 3_000, 1_000, "dev", json!({"title": "vid"}));
+        assert_eq!(effective_ms(&media, &book, &HashMap::new()), 1_000);
+    }
+
+    #[test]
+    fn idle_segments_shrink_by_media_in_timeline() {
+        // afk idle [2000,5000] + media [3000,4000] → the band shows idle
+        // [2000,3000], media [3000,4000], idle [4000,5000] (idle renders as the
+        // media-reduced union, consistent with idle_ms).
+        let rows = vec![
+            row_on(BUCKET_AFK, 2_000, 3_000, "dev", json!({"status": "idle"})),
+            row_on(BUCKET_MEDIA, 3_000, 1_000, "dev", json!({"title": "vid"})),
+        ];
+        let book = IdleBook::new(&rows, 0, 11_000, 3_000);
+        let segs = build_timeline(&rows, &[], None, &book, &HashMap::new());
+        assert_eq!(segs.len(), 3);
+        assert_eq!(segs[0].kind, "idle");
+        assert_eq!((segs[0].start_ms, segs[0].end_ms), (2_000, 3_000));
+        assert_eq!(segs[1].kind, "media");
+        assert_eq!(segs[1].name, "vid");
+        assert_eq!((segs[1].start_ms, segs[1].end_ms), (3_000, 4_000));
+        assert_eq!(segs[2].kind, "idle");
+        assert_eq!((segs[2].start_ms, segs[2].end_ms), (4_000, 5_000));
+    }
+
+    #[test]
+    fn aggregate_rows_excludes_web_media_counts_media_bucket() {
+        // A media-tab web row (data.media=true) is EXCLUDED from by_site/total;
+        // the media bucket row carries the playback exactly once.
+        let rows = vec![
+            row_on(BUCKET_WEB, 1_000, 19_000, "dev", json!({"domain": "youtube.com", "site": "YouTube", "url": "https://youtube.com/watch?v=x", "media": true})),
+            row_on(BUCKET_MEDIA, 1_000, 19_000, "dev", json!({"title": "vid", "domain": "youtube.com", "platform": "youtube", "media_type": "video"})),
+            row_on(BUCKET_WEB, 1_000, 9_000, "dev", json!({"domain": "reddit.com", "site": "Reddit", "url": "https://reddit.com/r/rust"})),
+        ];
+        let agg = aggregate_rows(&rows, &[], &IdleBook::default(), &HashMap::new());
+        // total = media 19000 + normal web 9000 (media-tab web row excluded).
+        assert_eq!(agg.total_ms, 28_000);
+        assert_eq!(agg.media_ms, 19_000);
+        assert_eq!(agg.by_site.len(), 1, "the media-tab YouTube web row must not appear in by_site");
+        assert_eq!(agg.by_site[0].name, "Reddit");
+        assert_eq!(agg.by_media.len(), 1);
+        assert_eq!(agg.by_media[0].title, "vid");
+        assert_eq!(agg.by_media[0].ms, 19_000);
+    }
+
+    #[test]
+    fn by_media_keyed_by_title_site_platform_media_type() {
+        // Two sessions with the SAME (title,site,platform,media_type) sum into
+        // one row; a different title is its own row.
+        let rows = vec![
+            row_on(BUCKET_MEDIA, 1_000, 1_000, "dev", json!({"title": "A", "domain": "youtube.com", "platform": "youtube", "media_type": "video"})),
+            row_on(BUCKET_MEDIA, 5_000, 2_000, "dev", json!({"title": "A", "domain": "youtube.com", "platform": "youtube", "media_type": "video"})),
+            row_on(BUCKET_MEDIA, 1_000, 1_000, "dev", json!({"title": "B", "domain": "spotify.com", "platform": "spotify", "media_type": "music"})),
+        ];
+        let agg = aggregate_rows(&rows, &[], &IdleBook::default(), &HashMap::new());
+        assert_eq!(agg.by_media.len(), 2);
+        let a = agg.by_media.iter().find(|m| m.title == "A").unwrap();
+        assert_eq!(a.ms, 3_000, "same-key sessions sum");
+        assert_eq!(a.site, "YouTube", "site is the normalized display brand");
+        assert_eq!(a.platform, "youtube");
+        assert_eq!(a.media_type, "video");
+        let b = agg.by_media.iter().find(|m| m.title == "B").unwrap();
+        assert_eq!(b.ms, 1_000);
+        assert_eq!(agg.media_ms, 4_000);
+    }
+
+    #[test]
+    fn build_timeline_media_segments_keep_cross_identity_overlaps() {
+        // A media segment overlapping a genuine browser segment stays SEPARATE
+        // (cross-identity overlaps are not merged); a media-tab web row is
+        // skipped (represented by the media segment).
+        let rows = vec![
+            row_on(BUCKET_MEDIA, 1_000, 1_000, "dev", json!({"title": "vid", "domain": "youtube.com"})),
+            row_on(BUCKET_WEB, 1_500, 1_000, "dev", json!({"domain": "reddit.com", "site": "Reddit", "url": "https://reddit.com/r/rust"})),
+            row_on(BUCKET_WEB, 1_000, 1_000, "dev", json!({"domain": "youtube.com", "site": "YouTube", "url": "https://youtube.com/watch?v=x", "media": true})),
+        ];
+        let segs = build_timeline(&rows, &[], None, &IdleBook::default(), &HashMap::new());
+        assert_eq!(segs.len(), 2, "media + genuine browser overlap = two separate segments; media-tab web row skipped");
+        let media = segs.iter().find(|s| s.kind == "media").expect("media segment");
+        assert_eq!(media.name, "vid");
+        assert_eq!((media.start_ms, media.end_ms), (1_000, 2_000));
+        let browser = segs.iter().find(|s| s.kind == "browser").expect("browser segment");
+        assert_eq!(browser.name, "Reddit");
+        assert_eq!((browser.start_ms, browser.end_ms), (1_500, 2_500));
+    }
+
+    #[test]
+    fn current_media_reports_latest_running_session() {
+        let now = 5_000;
+        // Running session (endtime >= now) → reported, duration capped at now.
+        let running = row_on(BUCKET_MEDIA, 1_000, 5_000, "dev", json!({"title": "vid", "domain": "youtube.com", "platform": "youtube", "media_type": "video"}));
+        let m = current_media(&[running], now).expect("running session reported");
+        assert_eq!(m["title"], json!("vid"));
+        assert_eq!(m["site"], json!("YouTube"));
+        assert_eq!(m["platform"], json!("youtube"));
+        assert_eq!(m["media_type"], json!("video"));
+        assert_eq!(m["duration_ms"], json!(4_000), "min(endtime, now) - start");
+        // No media rows → None.
+        assert!(current_media(&[], now).is_none());
+    }
+
+    #[test]
+    fn current_media_running_within_stale_window_flicker_case() {
+        // Production flicker case: the media heartbeat reports endtime = beat
+        // time, so BETWEEN beats the latest row's endtime is in the PAST of now.
+        // A session whose last heartbeat was ~20 s ago is still RUNNING (within
+        // the 45 s stale window) — the "Now playing" chip must not report null.
+        let now = 100_000;
+        let session = row_on(BUCKET_MEDIA, 70_000, 10_000, "dev", json!({"title": "pod", "domain": "spotify.com", "platform": "spotify", "media_type": "music"}));
+        // endtime = 80_000 = now - 20_000 (last heartbeat 20 s ago).
+        let m = current_media(&[session], now).expect("still running within the stale window");
+        assert_eq!(m["title"], json!("pod"));
+        assert_eq!(m["media_type"], json!("music"));
+        // duration_ms is the STORED elapsed (endtime - start), NOT inflated up to now.
+        assert_eq!(m["duration_ms"], json!(10_000), "stored duration, not inflated to now");
+    }
+
+    #[test]
+    fn current_media_null_when_heartbeat_older_than_stale_window() {
+        let now = 100_000;
+        // Last heartbeat 90 s ago (> the 45 s window) → the session is over.
+        let ended = row_on(BUCKET_MEDIA, 10_000, 5_000, "dev", json!({"title": "old"}));
+        // endtime = 15_000 < now - 45_000 = 55_000.
+        assert!(current_media(&[ended], now).is_none());
+        // Boundary: endtime exactly at the window edge still counts as running.
+        let edge = row_on(BUCKET_MEDIA, 40_000, 15_000, "dev", json!({"title": "edge"}));
+        // endtime = 55_000 == now - 45_000.
+        assert!(current_media(&[edge], now).is_some(), "endtime == now - window is still running");
+    }
+
+    #[test]
+    fn current_media_dur0_crash_residue_never_counts() {
+        let now = 100_000;
+        // A dur-0 row (opened but never heartbeated) is crash residue: it must
+        // never count as running EVEN WITHIN the stale window, and never show a
+        // 0-ms session.
+        let residue = row_on(BUCKET_MEDIA, 90_000, 0, "dev", json!({"title": "opened, never beat"}));
+        // endtime == starttime = 90_000 — inside the 45 s window, but dur-0.
+        assert!(current_media(&[residue], now).is_none());
+        // Older dur-0 residue too (the pre-existing rule).
+        let old_residue = row_on(BUCKET_MEDIA, 1_000, 0, "dev", json!({"title": "old residue"}));
+        assert!(current_media(&[old_residue], now).is_none());
+    }
+
+    #[test]
+    fn current_media_duration_capped_at_now_no_inflation() {
+        // A FUTURE endtime (clock skew / pre-closed row) caps duration at now —
+        // the stale window never inflates it past the stored extent.
+        let now = 100_000;
+        let future = row_on(BUCKET_MEDIA, 80_000, 30_000, "dev", json!({"title": "future"}));
+        // endtime = 110_000 > now.
+        let m = current_media(&[future], now).expect("running");
+        assert_eq!(m["duration_ms"], json!(20_000), "min(endtime, now) - start = 20_000, not 30_000");
+    }
+
+    #[test]
+    fn apply_filters_excludes_web_media_rows() {
+        let rows = vec![
+            row_on(BUCKET_WEB, 1_000, 5_000, "dev", json!({"domain": "youtube.com", "site": "YouTube", "media": true})),
+            row_on(BUCKET_WEB, 1_000, 5_000, "dev", json!({"domain": "reddit.com", "site": "Reddit"})),
+        ];
+        let q = SummaryQuery {
+            start_ms: None, end_ms: None, device: None, category: None, app: None,
+            site: None, q: None, browser: None, detail_kind: None,
+        };
+        let out = apply_filters(rows, &[], &q);
+        assert_eq!(out.len(), 1, "media-tab web row excluded even with no filters");
+        assert_eq!(out[0].data.get("site").and_then(Value::as_str), Some("Reddit"));
+    }
+
+    #[test]
+    fn media_rows_categorize_via_domain() {
+        // The Media preset matches on domain — a media row with a streaming
+        // domain picks up "Media" (rule engine runs on data.domain, query-time).
+        let rule = CategoryRule::new(1, "Media", "#c084fc", 0, MatchField::Domain, MatchType::Regex, r"(?i)(youtube|netflix|spotify|twitch)", None).unwrap();
+        let rules = [rule];
+        let m = row_on(BUCKET_MEDIA, 1_000, 5_000, "dev", json!({"title": "vid", "domain": "youtube.com"}));
+        assert_eq!(category_name(&rules, &m), "Media");
+        let m2 = row_on(BUCKET_MEDIA, 1_000, 5_000, "dev", json!({"title": "song", "domain": "open-blog.io"}));
+        assert_eq!(category_name(&rules, &m2), "Uncategorized");
     }
 }
 

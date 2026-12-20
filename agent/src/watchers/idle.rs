@@ -22,6 +22,16 @@
 //! at the last-input time (v1 semantics, clamped ordered). While a status persists
 //! we emit NOTHING — no per-tick heartbeats; the read side (`api.rs`) derives
 //! elapsed time for the latest open segment.
+//!
+//! Media suppression: while `aw-watcher-media` events are fresh (the 120 s
+//! [`crate::extension::WEB_ACTIVE_WINDOW_MS`] stamp), NO idle transition is
+//! emitted — podcast + no input is podcast time, not idle. The seed reflects the
+//! same gate (a watcher started/resumed mid-playback opens not-idle directly),
+//! and the adaptive wait is media-aware: instead of the one-shot-at-crossing
+//! floor (which would spin at ~20 Hz while the user is idle past the threshold),
+//! the loop waits until the stamp can go stale — capped at the idle cadence — so
+//! the transition resumes within one cadence of staleness. Timestamps stay
+//! last-input-based, so no time is lost either way.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -82,8 +92,13 @@ pub fn spawn(
 /// AFTER the prior event's end: backdated seeds otherwise carry ms-level jitter
 /// across restarts/resumes, which would break heartbeat-merge equality (row
 /// spam) and overlap prior intervals (summary double-counting). Pure — tested.
-fn compute_seed(idle_ms: u64, threshold_ms: u64, now_ms: i64, prior: Option<(i64, i64)>) -> (Status, i64) {
-    let desired = if idle_ms >= threshold_ms { Status::Idle } else { Status::NotIdle };
+///
+/// `media_active`: while media playback is fresh the seed is not-idle EVEN past
+/// the threshold — the same suppression the loop applies, so a watcher seeded
+/// (or resumed from pause/suspend) mid-playback never opens an idle segment that
+/// the very next tick would immediately transition away from.
+fn compute_seed(idle_ms: u64, threshold_ms: u64, now_ms: i64, prior: Option<(i64, i64)>, media_active: bool) -> (Status, i64) {
+    let desired = if media_active || idle_ms < threshold_ms { Status::NotIdle } else { Status::Idle };
     let desired_ts = if desired == Status::Idle { now_ms.saturating_sub(idle_ms as i64) } else { now_ms };
     let ts = match prior {
         Some((prior_ts, prior_dur)) => desired_ts.max(prior_ts.saturating_add(prior_dur)),
@@ -102,7 +117,7 @@ fn seed_state(sink: &Sink, config: &Config) -> (Status, i64) {
         .ok()
         .flatten()
         .map(|e| (e.timestamp_ms, e.duration_ms));
-    compute_seed(idle_ms, threshold_ms, now, prior)
+    compute_seed(idle_ms, threshold_ms, now, prior, crate::extension::media_active())
 }
 
 // ---------------------------------------------------------------------------
@@ -199,6 +214,13 @@ pub async fn reconcile_startup_gap(sink: &Sink, config: &Config) -> Option<GapId
 ///
 /// - `silent` (paused or session-suspended): stretched idle cadence; nothing is
 ///   emitted meanwhile, so there is no accuracy reason to poll faster.
+/// - `media` (playback stamp fresh): idle transitions are SUPPRESSED, so the
+///   one-shot-at-crossing branch below would floor to [`MIN_WAIT`] (~20 Hz
+///   busy-spin) while the user is idle past the threshold. Instead the loop
+///   waits until the stamp can go stale — capped at the idle cadence — and the
+///   transition resumes within one cadence of staleness (timestamps stay
+///   last-input-based, so no time is lost). `media_remaining` is
+///   [`crate::extension::media_stale_in_ms`] as a duration.
 /// - NotIdle: ~active cadence, but a one-shot exactly at the threshold crossing
 ///   once within one active tick of it (`threshold − elapsed`) — emission never lags.
 /// - Idle (stable): idle cadence (~30 s); on return the transition is caught
@@ -208,11 +230,20 @@ fn next_wait(
     threshold_ms: u64,
     status: Status,
     silent: bool,
+    media: bool,
+    media_remaining: Duration,
     active_cadence: Duration,
     idle_cadence: Duration,
 ) -> Duration {
     if silent {
         return idle_cadence;
+    }
+    if media {
+        // Media-aware branch: never the MIN_WAIT one-shot floor while playback
+        // is fresh — that would spin at ~20 Hz once the user is idle past the
+        // threshold. Wake at staleness (or the idle cadence, whichever comes
+        // first); heartbeats keep refreshing the stamp mid-playback.
+        return media_remaining.min(idle_cadence).max(MIN_WAIT);
     }
     match status {
         Status::NotIdle => {
@@ -251,11 +282,14 @@ async fn run(
 
     loop {
         // Adaptive wait: 2 s active → one-shot at the crossing → 30 s stably idle;
-        // stretched while paused/suspended.
+        // stretched while paused/suspended; media-aware while playback is fresh
+        // (no MIN_WAIT spin — see next_wait).
         let silent = runtime.paused() || runtime.session_suspended();
         let idle_ms = win32::idle_ms();
         let threshold_ms = config.idle_threshold_secs() * 1000;
-        let wait = next_wait(idle_ms, threshold_ms, status, silent, active_cadence, idle_cadence);
+        let media = crate::extension::media_active();
+        let media_remaining = Duration::from_millis(crate::extension::media_stale_in_ms() as u64);
+        let wait = next_wait(idle_ms, threshold_ms, status, silent, media, media_remaining, active_cadence, idle_cadence);
 
         tokio::select! {
             _ = tokio::time::sleep(wait) => {}
@@ -320,7 +354,18 @@ async fn run(
         // today (no PUT /config route), so it is effectively fixed at startup.
         let threshold_ms = config.idle_threshold_secs() * 1000;
         let now = win32::now_ms();
-        let desired = if idle_ms >= threshold_ms { Status::Idle } else { Status::NotIdle };
+        // Media suppression (re-read after the wait — playback may have started
+        // or gone stale during it): while the stamp is fresh, force not-idle.
+        // The idle watcher must NOT emit idle transitions while media plays
+        // (podcast + no input = podcast time, not idle). When media goes stale
+        // and input has been absent past the threshold, the normal idle
+        // transition fires on this tick — timestamps stay last-input-based
+        // (`last_input` below), so no time is lost while suppression held.
+        let desired = if crate::extension::media_active() || idle_ms < threshold_ms {
+            Status::NotIdle
+        } else {
+            Status::Idle
+        };
 
         if desired == status {
             // Stable → emit nothing (state-change-only emission; the read side
@@ -377,23 +422,37 @@ mod tests {
     #[test]
     fn seed_backdates_to_last_input_on_fresh_bucket() {
         // Idle for 10 min, threshold 3 min → idle event starts 10 min ago.
-        let (status, ts) = compute_seed(600_000, 180_000, 1_000_000, None);
+        let (status, ts) = compute_seed(600_000, 180_000, 1_000_000, None, false);
         assert_eq!(status, Status::Idle);
         assert_eq!(ts, 400_000); // now - idle_ms (v1 fresh-start semantics)
     }
 
     #[test]
     fn seed_not_idle_starts_now_on_fresh_bucket() {
-        let (status, ts) = compute_seed(1_000, 180_000, 1_000_000, None);
+        let (status, ts) = compute_seed(1_000, 180_000, 1_000_000, None, false);
         assert_eq!(status, Status::NotIdle);
         assert_eq!(ts, 1_000_000);
+    }
+
+    #[test]
+    fn seed_media_active_forces_not_idle_even_past_threshold() {
+        // Media playback suppresses idle: even idle 10 min past a 3 min
+        // threshold, a fresh media stamp seeds not-idle (starts "now", like the
+        // natural not-idle seed).
+        let (status, ts) = compute_seed(600_000, 180_000, 1_000_000, None, true);
+        assert_eq!(status, Status::NotIdle);
+        assert_eq!(ts, 1_000_000);
+        // Prior clamp still applies with media active.
+        let (status, ts) = compute_seed(600_000, 180_000, 1_000_000, Some((400_000, 900_000)), true);
+        assert_eq!(status, Status::NotIdle);
+        assert_eq!(ts, 1_300_000); // prior end wins
     }
 
     #[test]
     fn seed_clamps_to_prior_event_end_no_overlap() {
         // Prior idle event [400_000 .. 900_000]; restart at 1_000_000 still idle
         // with desired_ts = 400_000 (same last input) → clamp to prior end 900_000.
-        let (status, ts) = compute_seed(600_000, 180_000, 1_000_000, Some((400_000, 500_000)));
+        let (status, ts) = compute_seed(600_000, 180_000, 1_000_000, Some((400_000, 500_000)), false);
         assert_eq!(status, Status::Idle);
         assert_eq!(ts, 900_000); // prior_ts + prior_dur — strictly after prior, no overlap
     }
@@ -401,7 +460,7 @@ mod tests {
     #[test]
     fn seed_keeps_desired_ts_when_after_prior_end() {
         // Prior event ended at 500_000; desired_ts 800_000 > that → use desired.
-        let (status, ts) = compute_seed(200_000, 180_000, 1_000_000, Some((500_000, 100_000)));
+        let (status, ts) = compute_seed(200_000, 180_000, 1_000_000, Some((500_000, 100_000)), false);
         assert_eq!(status, Status::Idle);
         assert_eq!(ts, 800_000);
     }
@@ -409,7 +468,7 @@ mod tests {
     #[test]
     fn seed_status_change_with_prior_never_overlaps() {
         // Prior idle [400_000..900_000]; now active → not-idle at now=1_000_000.
-        let (status, ts) = compute_seed(1_000, 180_000, 1_000_000, Some((400_000, 500_000)));
+        let (status, ts) = compute_seed(1_000, 180_000, 1_000_000, Some((400_000, 500_000)), false);
         assert_eq!(status, Status::NotIdle);
         assert_eq!(ts, 1_000_000); // now > prior end → no clamp needed
     }
@@ -417,7 +476,7 @@ mod tests {
     #[test]
     fn seed_clamps_even_when_prior_end_is_in_the_future_by_ms() {
         // Heartbeat overshoot: prior end slightly beyond desired_ts.
-        let (status, ts) = compute_seed(600_000, 180_000, 1_000_000, Some((400_000, 600_500)));
+        let (status, ts) = compute_seed(600_000, 180_000, 1_000_000, Some((400_000, 600_500)), false);
         assert_eq!(status, Status::Idle);
         assert_eq!(ts, 1_000_500); // prior end wins (strictly increasing ts)
     }
@@ -667,13 +726,13 @@ mod tests {
         // (a) User STILL idle after the gap → the ongoing idle segment starts at
         // the gap-idle end (idle time is continuous, never backdated into the gap).
         let now = gap_end + 1_000;
-        let (status, ts) = compute_seed(500_000, THRESHOLD as u64, now, prior);
+        let (status, ts) = compute_seed(500_000, THRESHOLD as u64, now, prior, false);
         assert_eq!(status, Status::Idle);
         assert!(ts >= gap_end, "ongoing idle must start at/after the gap-idle end, got {ts}");
 
         // (b) User is ACTIVE after the gap → not-idle starts at `now` (after the
         // gap-idle), so the gap stays idle and the active time is not merged in.
-        let (status, ts) = compute_seed(1_000, THRESHOLD as u64, now, prior);
+        let (status, ts) = compute_seed(1_000, THRESHOLD as u64, now, prior, false);
         assert_eq!(status, Status::NotIdle);
         assert!(ts >= gap_end, "not-idle must start at/after the gap-idle end, got {ts}");
     }
@@ -730,7 +789,7 @@ mod tests {
 
     #[test]
     fn next_wait_active_far_from_threshold_uses_active_cadence() {
-        let wait = next_wait(10_000, 180_000, Status::NotIdle, false, Duration::from_secs(2), Duration::from_secs(30));
+        let wait = next_wait(10_000, 180_000, Status::NotIdle, false, false, Duration::ZERO, Duration::from_secs(2), Duration::from_secs(30));
         assert_eq!(wait, Duration::from_secs(2));
     }
 
@@ -738,27 +797,97 @@ mod tests {
     fn next_wait_active_near_threshold_oneshots_at_crossing() {
         // 179.5 s idle, threshold 180 s → wake exactly at the crossing (500 ms),
         // not a full 2 s tick later — the idle emission never lags.
-        let wait = next_wait(179_500, 180_000, Status::NotIdle, false, Duration::from_secs(2), Duration::from_secs(30));
+        let wait = next_wait(179_500, 180_000, Status::NotIdle, false, false, Duration::ZERO, Duration::from_secs(2), Duration::from_secs(30));
         assert_eq!(wait, Duration::from_millis(500));
     }
 
     #[test]
     fn next_wait_at_or_past_threshold_floors_to_min_wait() {
         // Remainder ≤ 0 (transition pending) → small floor, never zero-spin.
-        let wait = next_wait(200_000, 180_000, Status::NotIdle, false, Duration::from_secs(2), Duration::from_secs(30));
+        let wait = next_wait(200_000, 180_000, Status::NotIdle, false, false, Duration::ZERO, Duration::from_secs(2), Duration::from_secs(30));
         assert_eq!(wait, MIN_WAIT);
     }
 
     #[test]
     fn next_wait_stable_idle_stretches_to_idle_cadence() {
-        let wait = next_wait(600_000, 180_000, Status::Idle, false, Duration::from_secs(2), Duration::from_secs(30));
+        let wait = next_wait(600_000, 180_000, Status::Idle, false, false, Duration::ZERO, Duration::from_secs(2), Duration::from_secs(30));
         assert_eq!(wait, Duration::from_secs(30));
     }
 
     #[test]
     fn next_wait_silent_stretches_even_when_active() {
         // Paused/suspended: timers suspend → idle cadence regardless of status.
-        let wait = next_wait(1_000, 180_000, Status::NotIdle, true, Duration::from_secs(2), Duration::from_secs(30));
+        let wait = next_wait(1_000, 180_000, Status::NotIdle, true, false, Duration::ZERO, Duration::from_secs(2), Duration::from_secs(30));
+        assert_eq!(wait, Duration::from_secs(30));
+    }
+
+    #[test]
+    fn next_wait_media_fresh_never_floors_to_min_wait_spin() {
+        // The busy-spin guard: user idle 10 min past a 3 min threshold WITH a
+        // fresh media stamp → the natural NotIdle branch would floor to MIN_WAIT
+        // (~20 Hz). The media branch waits for staleness instead (capped at the
+        // idle cadence) — never the spin floor.
+        let wait = next_wait(
+            600_000,
+            180_000,
+            Status::NotIdle,
+            false,
+            true,
+            Duration::from_secs(60),
+            Duration::from_secs(2),
+            Duration::from_secs(30),
+        );
+        assert_eq!(wait, Duration::from_secs(30), "capped at the idle cadence, not MIN_WAIT");
+        assert!(wait > MIN_WAIT);
+    }
+
+    #[test]
+    fn next_wait_media_fresh_wakes_at_staleness_when_sooner_than_cadence() {
+        // Stamp about to go stale (5 s) and the idle cadence is 30 s → wake at
+        // staleness, so the transition resumes within seconds, not a full cadence.
+        let wait = next_wait(
+            600_000,
+            180_000,
+            Status::NotIdle,
+            false,
+            true,
+            Duration::from_secs(5),
+            Duration::from_secs(2),
+            Duration::from_secs(30),
+        );
+        assert_eq!(wait, Duration::from_secs(5));
+    }
+
+    #[test]
+    fn next_wait_media_fresh_exhausted_remainder_floors_to_min_wait() {
+        // Boundary: media_active() still true but the window is exactly spent →
+        // one MIN_WAIT tick to re-evaluate, then the stale path takes over.
+        let wait = next_wait(
+            600_000,
+            180_000,
+            Status::NotIdle,
+            false,
+            true,
+            Duration::ZERO,
+            Duration::from_secs(2),
+            Duration::from_secs(30),
+        );
+        assert_eq!(wait, MIN_WAIT);
+    }
+
+    #[test]
+    fn next_wait_silent_wins_over_media() {
+        // Paused/suspended suspend the timers regardless of media freshness.
+        let wait = next_wait(
+            600_000,
+            180_000,
+            Status::NotIdle,
+            true,
+            true,
+            Duration::from_secs(60),
+            Duration::from_secs(2),
+            Duration::from_secs(30),
+        );
         assert_eq!(wait, Duration::from_secs(30));
     }
 
@@ -834,6 +963,184 @@ mod tests {
         let rows = db.all_events_in_range(0, i64::MAX).unwrap();
         assert_eq!(rows.len(), 1, "exit-while-paused must not emit another close");
         assert_eq!(rows[0].duration_ms, closed_dur);
+
+        drop(sink);
+        drop(db);
+        let _ = handle.join();
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(format!("{}-wal", path.display()));
+        let _ = std::fs::remove_file(format!("{}-shm", path.display()));
+    }
+
+    // -----------------------------------------------------------------------
+    // Media suppression: no idle transition while the aw-watcher-media stamp is
+    // fresh; the transition resumes (last-input timestamps) once it goes stale.
+    // LAST_MEDIA_EVENT_MS is process-global → both tests hold the test-only
+    // serialization lock and drive the stamp via the stale-stamp hook (the 120 s
+    // window can't be waited out in tests).
+    // -----------------------------------------------------------------------
+
+    #[tokio::test]
+    async fn idle_watcher_emits_no_idle_transition_while_media_fresh() {
+        use crate::db::Db;
+        use std::sync::atomic::{AtomicU32, Ordering as AtomicOrdering};
+        static COUNTER: AtomicU32 = AtomicU32::new(0);
+
+        let _guard = crate::extension::MEDIA_STAMP_TEST_LOCK.lock().unwrap();
+        // Fresh stamp: media is playing right now.
+        crate::extension::set_last_media_event_ms_for_test(win32::now_ms().max(0) as u64);
+
+        let path = std::env::temp_dir().join(format!(
+            "activity-timer-agent-idle-mediafresh-{}-{}.db",
+            std::process::id(),
+            COUNTER.fetch_add(1, AtomicOrdering::Relaxed)
+        ));
+        let _ = std::fs::remove_file(&path);
+        let (db, handle) = Db::open(&path).expect("open test db");
+        let (notify_tx, notify_rx) = mpsc::channel(1);
+        drop(notify_rx); // relay not running; Sink pings are no-ops
+        let runtime = Arc::new(RuntimeFlags::new());
+        let sink = Sink::new(db.clone(), notify_tx, runtime.clone());
+
+        // Threshold 0: EVERY tick is "idle past threshold" — without media
+        // suppression the watcher would flip to idle immediately. 1 s cadences
+        // keep the observation window short.
+        let mut cfg = crate::config::unit_test_config();
+        cfg.idle_threshold_secs = std::sync::atomic::AtomicU64::new(0);
+        cfg.idle_poll_active_secs = 1;
+        cfg.idle_poll_idle_secs = 1;
+        let config = Arc::new(cfg);
+
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let (stop_tx, stop_rx) = mpsc::channel(1);
+        let task = tokio::spawn(run(sink.clone(), runtime.clone(), config, shutdown, stop_rx));
+
+        // The media-aware seed opens NOT-IDLE directly (never an idle segment
+        // the next tick would have to transition away from).
+        let mut waited_ms = 0u32;
+        loop {
+            db.sync().await.unwrap();
+            if db.last_event(BUCKET_ID).unwrap().is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            waited_ms += 50;
+            assert!(waited_ms < 5_000, "open segment never emitted");
+        }
+        db.sync().await.unwrap();
+        let first = db.last_event(BUCKET_ID).unwrap().expect("open segment present");
+        assert_eq!(
+            first.data.get("status").and_then(|v| v.as_str()),
+            Some("not-idle"),
+            "seed must open not-idle while media plays, not idle"
+        );
+
+        // Let several ticks pass (1 s cadence → ~3 more): still NO idle
+        // transition — podcast + no input is podcast time, not idle.
+        tokio::time::sleep(Duration::from_millis(3_500)).await;
+        db.sync().await.unwrap();
+        let rows = db.all_events_in_range(0, i64::MAX).unwrap();
+        assert_eq!(rows.len(), 1, "no idle transition may emit while media is fresh, got {} rows", rows.len());
+        assert_eq!(rows[0].data.get("status").and_then(|v| v.as_str()), Some("not-idle"));
+
+        let _ = stop_tx.send(()).await;
+        let _ = tokio::time::timeout(Duration::from_secs(5), task).await.expect("watcher exited promptly");
+
+        drop(sink);
+        drop(db);
+        let _ = handle.join();
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(format!("{}-wal", path.display()));
+        let _ = std::fs::remove_file(format!("{}-shm", path.display()));
+    }
+
+    #[tokio::test]
+    async fn idle_transition_resumes_when_media_goes_stale() {
+        use crate::db::Db;
+        use std::sync::atomic::{AtomicU32, Ordering as AtomicOrdering};
+        static COUNTER: AtomicU32 = AtomicU32::new(0);
+
+        let _guard = crate::extension::MEDIA_STAMP_TEST_LOCK.lock().unwrap();
+        // Fresh stamp: suppression is active at spawn.
+        crate::extension::set_last_media_event_ms_for_test(win32::now_ms().max(0) as u64);
+
+        let path = std::env::temp_dir().join(format!(
+            "activity-timer-agent-idle-mediastale-{}-{}.db",
+            std::process::id(),
+            COUNTER.fetch_add(1, AtomicOrdering::Relaxed)
+        ));
+        let _ = std::fs::remove_file(&path);
+        let (db, handle) = Db::open(&path).expect("open test db");
+        let (notify_tx, notify_rx) = mpsc::channel(1);
+        drop(notify_rx);
+        let runtime = Arc::new(RuntimeFlags::new());
+        let sink = Sink::new(db.clone(), notify_tx, runtime.clone());
+
+        // Threshold 0 + 1 s cadences (as in the suppression test).
+        let mut cfg = crate::config::unit_test_config();
+        cfg.idle_threshold_secs = std::sync::atomic::AtomicU64::new(0);
+        cfg.idle_poll_active_secs = 1;
+        cfg.idle_poll_idle_secs = 1;
+        let config = Arc::new(cfg);
+
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let (stop_tx, stop_rx) = mpsc::channel(1);
+        let task = tokio::spawn(run(sink.clone(), runtime.clone(), config, shutdown, stop_rx));
+
+        // Wait for the seeded not-idle open segment.
+        let mut waited_ms = 0u32;
+        let open_ts = loop {
+            db.sync().await.unwrap();
+            if let Some(e) = db.last_event(BUCKET_ID).unwrap() {
+                if e.duration_ms == 0 {
+                    break e.timestamp_ms;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            waited_ms += 50;
+            assert!(waited_ms < 5_000, "open segment never emitted");
+        };
+
+        // Backdate the stamp past the freshness window → media is stale NOW
+        // (the test hook — the 120 s window can't be waited out).
+        crate::extension::set_last_media_event_ms_for_test(
+            (win32::now_ms() - crate::extension::WEB_ACTIVE_WINDOW_MS - 1_000).max(0) as u64,
+        );
+
+        // The normal idle transition must resume on the next poll (≤ ~2 s at
+        // 1 s cadence), timestamped at the last-input time — no time lost while
+        // suppression held.
+        let mut idle_row = None;
+        waited_ms = 0;
+        while idle_row.is_none() && waited_ms < 10_000 {
+            db.sync().await.unwrap();
+            if let Some(e) = db.last_event(BUCKET_ID).unwrap() {
+                if e.data.get("status").and_then(|v| v.as_str()) == Some("idle") {
+                    idle_row = Some(e);
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            waited_ms += 50;
+        }
+        let idle_row = idle_row.expect("idle transition must resume once media is stale");
+
+        // Timestamps stay last-input-based: ordered after the not-idle segment
+        // (clamped) and never in the future.
+        let now = win32::now_ms();
+        assert!(idle_row.timestamp_ms >= open_ts, "idle segment ordered after the not-idle segment");
+        assert!(idle_row.timestamp_ms <= now + 1_000, "last-input timestamp cannot be in the future");
+
+        // Exactly TWO rows: the not-idle segment closed via the pinned
+        // heartbeat-merge (same ts + data → extended, not duplicated) and the
+        // new idle open segment — no row spam from the transition.
+        let rows = db.all_events_in_range(0, i64::MAX).unwrap();
+        assert_eq!(rows.len(), 2, "transition must merge-close + open, got {} rows", rows.len());
+        assert_eq!(rows[0].data.get("status").and_then(|v| v.as_str()), Some("not-idle"));
+        assert_eq!(rows[0].timestamp_ms, open_ts);
+        assert_eq!(rows[1].data.get("status").and_then(|v| v.as_str()), Some("idle"));
+
+        let _ = stop_tx.send(()).await;
+        let _ = tokio::time::timeout(Duration::from_secs(5), task).await.expect("watcher exited promptly");
 
         drop(sink);
         drop(db);

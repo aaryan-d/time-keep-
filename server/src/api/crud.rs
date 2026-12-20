@@ -561,6 +561,11 @@ fn goal_current_ms(
         if row.bucket_id == BUCKET_AFK {
             continue; // afk idle / not-idle rows never count toward goals
         }
+        // Media-tab web rows are excluded (the media bucket carries playback
+        // exactly once — keeps a "total" goal equal to the summary's tracked_ms).
+        if crate::api::analytics::is_web_media_row(row) {
+            continue;
+        }
         for (s, e) in crate::api::analytics::effective_intervals(row, book, web_by_device) {
             if !schedule_ok(g.schedule.as_deref(), s, offset_ms) {
                 continue; // piece outside the goal's schedule window

@@ -3177,3 +3177,215 @@ async fn csv_export_neutralizes_formula_injection() {
     .await;
     assert_eq!(r.body["truncated"], json!(false));
 }
+
+/// Media playback tracking (aw-watcher-media) — full HTTP contract: ingest a
+/// media session + a media-tab web row (data.media=true) + a genuine browsing
+/// row, then verify /current (additive media field), summary (media_ms/by_media,
+/// media-tab web row excluded from by_site/total), timeline (type:"media"
+/// segments keep cross-identity overlaps) and export (type:"media" + title/site).
+#[tokio::test]
+async fn media_playback_full_flow() {
+    let (mut app, _path) = test_app_seeded("media-flow", "admin", "admin-pass-1").await;
+    let token = login(&mut app).await;
+
+    let now = timeutil::now_ms();
+    let start = now - 300_000;
+    let range_end = now + 60_000;
+    // Media session [now-220s, now-20s]: the last heartbeat was 20 s ago, so the
+    // stored endtime is in the PAST of now — still RUNNING within the server's
+    // 45 s media stale window (production cadence: the extension reports
+    // endtime = beat time, which always lags now between beats).
+    // Media-tab web row: same interval, flagged media:true (excluded from site stats).
+    // Browsing row [now-50s, now-40s]: latest starttime → the /current browsing entry.
+    let r = call(
+        &mut app,
+        Method::POST,
+        "/api/v2/ingest",
+        Some(&token),
+        Some(json!({
+            "device": { "id": "dev-media", "hostname": "pc", "os": "windows" },
+            "events": [
+                { "bucket": "aw-watcher-media", "timestamp_ms": now - 220_000, "duration_ms": 200_000,
+                  "data": { "title": "Never Gonna Give You Up", "url": "https://www.youtube.com/watch?v=x",
+                            "platform": "youtube", "media_type": "video", "browser": "Librewolf", "tab_id": "t1", "playing": true } },
+                { "bucket": "aw-watcher-web", "timestamp_ms": now - 220_000, "duration_ms": 200_000,
+                  "data": { "url": "https://www.youtube.com/watch?v=x", "media": true, "browser": "Librewolf" } },
+                { "bucket": "aw-watcher-web", "timestamp_ms": now - 50_000, "duration_ms": 10_000,
+                  "data": { "url": "https://reddit.com/r/rust", "browser": "Librewolf" } },
+            ],
+        })),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert_eq!(r.body["inserted"], json!(3));
+
+    // ---- /current: browsing entry stands + ADDITIVE media field ----
+    let r = call(&mut app, Method::GET, "/api/v2/current?device=dev-media", Some(&token), None).await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert_eq!(r.body["type"], json!("browser"), "the browsing entry is NOT replaced by media");
+    assert_eq!(r.body["site"], json!("Reddit"));
+    let media = &r.body["media"];
+    assert!(media.is_object(), "media field present for a running session (last beat 20 s ago — inside the stale window)");
+    assert_eq!(media["title"], json!("Never Gonna Give You Up"));
+    assert_eq!(media["site"], json!("YouTube"), "enrichment filled domain/site from the url");
+    assert_eq!(media["platform"], json!("youtube"));
+    assert_eq!(media["media_type"], json!("video"));
+    // duration so far = min(endtime, handler_now) - start. The last heartbeat was
+    // 20 s ago, so endtime < handler_now → duration is the STORED 200_000: the
+    // stale window keeps the chip showing but never inflates the duration.
+    let dur = media["duration_ms"].as_i64().unwrap();
+    assert_eq!(dur, 200_000, "stored duration, not inflated by the stale window");
+
+    // ---- summary: media_ms + by_media; media-tab web row excluded ----
+    let r = call(
+        &mut app,
+        Method::GET,
+        &format!("/api/v2/summary?start_ms={start}&end_ms={range_end}&device=dev-media"),
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert_eq!(r.body["media_ms"], json!(200_000));
+    // total = media 200_000 + browsing 10_000 (media-tab web row excluded → exactly-once).
+    assert_eq!(r.body["total_ms"], json!(210_000));
+    let by_site = r.body["by_site"].as_array().unwrap();
+    assert_eq!(by_site.len(), 1, "media-tab YouTube web row must not appear in by_site");
+    assert_eq!(by_site[0]["name"], json!("Reddit"));
+    assert_eq!(by_site[0]["ms"], json!(10_000));
+    let by_media = r.body["by_media"].as_array().unwrap();
+    assert_eq!(by_media.len(), 1);
+    assert_eq!(by_media[0]["title"], json!("Never Gonna Give You Up"));
+    assert_eq!(by_media[0]["site"], json!("YouTube"));
+    assert_eq!(by_media[0]["platform"], json!("youtube"));
+    assert_eq!(by_media[0]["media_type"], json!("video"));
+    assert_eq!(by_media[0]["ms"], json!(200_000));
+
+    // ---- timeline: type:"media" segment keeps its overlap with the browser row ----
+    let r = call(
+        &mut app,
+        Method::GET,
+        &format!("/api/v2/timeline?start_ms={start}&end_ms={range_end}&device=dev-media"),
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK);
+    let intervals = r.body["intervals"].as_array().unwrap();
+    let media_seg = intervals.iter().find(|s| s["type"] == json!("media")).expect("media segment");
+    assert_eq!(media_seg["name"], json!("Never Gonna Give You Up"));
+    assert_eq!(media_seg["start_ms"], json!(now - 220_000));
+    assert_eq!(media_seg["end_ms"], json!(now - 20_000));
+    let browser_seg = intervals.iter().find(|s| s["type"] == json!("browser")).expect("browser segment");
+    assert_eq!(browser_seg["name"], json!("Reddit"), "genuine browsing row still renders (media-tab web row skipped)");
+    assert!(
+        media_seg["start_ms"].as_i64().unwrap() < browser_seg["end_ms"].as_i64().unwrap()
+            && browser_seg["start_ms"].as_i64().unwrap() < media_seg["end_ms"].as_i64().unwrap(),
+        "cross-identity overlaps stay separate segments"
+    );
+
+    // ---- export: media rows as type:"media" with title/site columns ----
+    let r = call(
+        &mut app,
+        Method::GET,
+        &format!("/api/v2/export?start_ms={start}&end_ms={range_end}&device=dev-media&format=json"),
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK);
+    let rows = r.body["rows"].as_array().unwrap();
+    let media_row = rows.iter().find(|row| row["type"] == json!("media")).expect("media export row");
+    assert_eq!(media_row["name"], json!("Never Gonna Give You Up"));
+    assert_eq!(media_row["title"], json!("Never Gonna Give You Up"));
+    assert_eq!(media_row["site"], json!("YouTube"));
+    assert!(rows.iter().any(|row| row["type"] == json!("browser")), "browsing row exported");
+    assert!(
+        !rows.iter().any(|row| row["type"] == json!("browser") && row["name"] == json!("YouTube")),
+        "media-tab web row must not export as a browser row"
+    );
+
+    // ---- CSV export carries the title/site columns ----
+    let r = call(
+        &mut app,
+        Method::GET,
+        &format!("/api/v2/export?start_ms={start}&end_ms={range_end}&device=dev-media&format=csv"),
+        Some(&token),
+        None,
+    )
+    .await;
+    assert!(r.text.contains("date,type,name,title,site,domain,category,device,start_ms,end_ms,duration_ms"));
+    assert!(r.text.contains("Never Gonna Give You Up"));
+}
+
+/// Media events heartbeat-merge over HTTP like web events: same ts + identical
+/// data extends the session (endtime = max) instead of inserting a duplicate,
+/// and a late title/detail arrival merges into the SAME row.
+#[tokio::test]
+async fn media_heartbeat_merge_over_http() {
+    let (mut app, _path) = test_app_seeded("media-merge-http", "admin", "admin-pass-1").await;
+    let token = login(&mut app).await;
+    let now = timeutil::now_ms();
+    let ts = now - 100_000;
+
+    let media_ev = json!({
+        "bucket": "aw-watcher-media", "timestamp_ms": ts, "duration_ms": 5_000,
+        "data": { "url": "https://spotify.com/track/x", "platform": "spotify", "media_type": "music" }
+    });
+    let r = call(
+        &mut app,
+        Method::POST,
+        "/api/v2/ingest",
+        Some(&token),
+        Some(json!({ "device": { "id": "dev-mh" }, "events": [media_ev] })),
+    )
+    .await;
+    assert_eq!(r.body["inserted"], json!(1));
+
+    // Same ts, same data, longer duration → MERGE (endtime extended), not insert.
+    let mut retry = media_ev.clone();
+    retry["duration_ms"] = json!(9_000);
+    let r = call(
+        &mut app,
+        Method::POST,
+        "/api/v2/ingest",
+        Some(&token),
+        Some(json!({ "device": { "id": "dev-mh" }, "events": [retry] })),
+    )
+    .await;
+    assert_eq!(r.body["inserted"], json!(0));
+    assert_eq!(r.body["merged"], json!(1));
+
+    // Late title arrival (stored + detail-like `title`) → MERGE into the same row.
+    let mut rich = media_ev.clone();
+    rich["duration_ms"] = json!(12_000);
+    rich["data"]["title"] = json!("Bohemian Rhapsody");
+    let r = call(
+        &mut app,
+        Method::POST,
+        "/api/v2/ingest",
+        Some(&token),
+        Some(json!({ "device": { "id": "dev-mh" }, "events": [rich] })),
+    )
+    .await;
+    assert_eq!(r.body["inserted"], json!(0));
+    assert_eq!(r.body["merged"], json!(1));
+
+    // Exactly one row, endtime = max(5s, 9s, 12s) past ts, title adopted.
+    let export_start = ts - 10_000;
+    let export_end = now + 60_000;
+    let r = call(
+        &mut app,
+        Method::GET,
+        &format!("/api/v2/export?start_ms={export_start}&end_ms={export_end}&device=dev-mh&format=json"),
+        Some(&token),
+        None,
+    )
+    .await;
+    let rows = r.body["rows"].as_array().unwrap();
+    assert_eq!(rows.len(), 1, "media heartbeats + late title must not duplicate");
+    assert_eq!(rows[0]["end_ms"], json!(ts + 12_000));
+    assert_eq!(rows[0]["title"], json!("Bohemian Rhapsody"));
+    // spotify.com is not in the domain map → the title-cased fallback label.
+    assert_eq!(rows[0]["site"], json!("Spotify"));
+}

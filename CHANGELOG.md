@@ -1,6 +1,6 @@
 # Changelog
 
-## v2 — client–server rebuild (latest: v2.2.1)
+## v2 — client–server rebuild (latest: v2.2.3)
 
 Local-first activity tracker: a Windows agent and browser extensions feed a Dockerized
 server with auth, analytics, and a colorful-dark responsive dashboard.
@@ -17,6 +17,13 @@ server with auth, analytics, and a colorful-dark responsive dashboard.
 - **Device toggle** — per-device enable/disable; disabled devices' events are ignored.
 - **Timezone** — per-device timezone offset drives day boundaries; merged default in settings.
 - **Pause** — effective pause state with optional expiry (`until_ms`).
+- **Media playback tracking** — `aw-watcher-media` bucket records playback sessions
+  (title / site / platform / media_type). Analytics add `media_ms` + `by_media`,
+  `type:"media"` timeline segments, an additive `/current` now-playing field, weekly
+  `top_media`, and export title/site columns. Web rows on a media tab are flagged
+  `data.media` and excluded from site/total time, so playback counts exactly once even
+  while the user browses elsewhere. A 45 s stale window keeps the now-playing chip lit
+  between heartbeats without inflating stored durations.
 
 ### Local agent (`activity-timer-agent.exe`)
 - Single Windows .exe (~2 MB), loopback-only HTTP, SQLite WAL local cache, near-idle CPU.
@@ -34,6 +41,10 @@ server with auth, analytics, and a colorful-dark responsive dashboard.
 - **Browser cancel-out** — while the extension is actively posting web events (within
   ~120 s), the window watcher suppresses the generic browser app row so browser time
   goes to the extension's website entries; extension quiet → browsers tracked normally.
+- **Media idle suppression** — while media events arrive (within ~120 s), the idle
+  watcher suppresses idle transitions, so podcast/video playback counts as media time,
+  not idle. The local summary gains a media arm and subtracts per-device media intervals
+  from the idle union (mirrors the server). Media events pass through verbatim.
 - **Name fix** — `taskmgr.exe` maps to "Task Manager" (case-insensitive exe→app map).
 - **Efficiency** — `/health` exposes `rss_kb`, `cpu_ms_last_min`, `wakeups_last_min`
   (60 s sampler; wakeups = instrumented counter proxy); idle detection with
@@ -51,6 +62,11 @@ server with auth, analytics, and a colorful-dark responsive dashboard.
   exponential backoff when the agent is down, configurable agent port via `storage.local`
   `agent_port` (default 5600, live retarget on change; non-default ports need matching
   manifest `host_permissions`).
+- **Media detection** — audible-tab discovery plus YouTube rich metadata (video title,
+  play/pause/ended) emit `aw-watcher-media` playback sessions; web rows on a media tab
+  are flagged `data.media` (excluded from site totals). Sessions stay open while the
+  browser window loses focus, so a podcast keeps counting while the user works elsewhere.
+  No new permissions; YouTube `v=` identity survives seek-induced `&t=` churn.
 - Dark popup widget: current activity + today's totals from the agent.
 
 ### Deployment

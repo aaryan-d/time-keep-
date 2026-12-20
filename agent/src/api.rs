@@ -58,7 +58,7 @@ use tower_http::cors::CorsLayer;
 use crate::config::{Config, RuntimeFlags};
 use crate::db::{Db, EventRow, RawEvent};
 use crate::extension;
-use crate::idle_clip::{build_idle_intervals, clip_to_active};
+use crate::idle_clip::{build_idle_intervals, clip_to_active, subtract_intervals};
 use crate::metrics;
 use crate::names;
 use crate::relay::Sink;
@@ -71,6 +71,11 @@ pub const AGENT_NAME: &str = "activity-timer-agent";
 const BUCKET_WINDOW: &str = "aw-watcher-window";
 const BUCKET_AFK: &str = "aw-watcher-afk";
 const BUCKET_WEB: &str = "aw-watcher-web";
+/// Media playback sessions (video/podcast/music in browser tabs) — emitted by
+/// the extension's media watcher; heartbeats merge like web events. Passthrough
+/// to the local cache + relay queue needs no plumbing (Sink::emit_batch /
+/// db.record are bucket-agnostic) — only the freshness stamp + summary arm.
+const BUCKET_MEDIA: &str = "aw-watcher-media";
 const DAY_MS: i64 = 86_400_000;
 
 /// Agent-owned buckets: the watchers open segments at duration_ms = 0 and close
@@ -391,8 +396,11 @@ async fn ingest_events(State(state): State<AppState>, Path(id): Path<String>, Js
             Some(Value::Object(map)) => map.clone(),
             Some(_) | None => Map::new(),
         };
-        // Local enrichment for browser events: add domain/site from url (the
-        // server re-enriches on relay; deterministic output keeps merge stable).
+        // Local enrichment for browser events ONLY: add domain/site from url
+        // (the server re-enriches on relay; deterministic output keeps merge
+        // stable). Media events are NEVER enriched here — the extension ships
+        // domain/site (and title/platform/media_type/detail) on media events,
+        // and they arrive with their fields intact.
         if id == BUCKET_WEB {
             enrich_web_event(&mut data);
         }
@@ -418,6 +426,12 @@ async fn ingest_events(State(state): State<AppState>, Path(id): Path<String>, Js
                         eprintln!("[api] could not persist extension_seen meta: {e}");
                     }
                 }
+            } else if id == BUCKET_MEDIA {
+                // Media playback stamp: the idle watcher suppresses idle
+                // transitions while it is fresh (podcast + no input = podcast
+                // time, not idle). Events pass through to the local cache +
+                // relay queue exactly like web events — no other plumbing.
+                extension::note_media_event();
             }
             Json(json!({ "inserted": inserted, "merged": merged })).into_response()
         }
@@ -727,6 +741,10 @@ async fn summary(State(state): State<AppState>, Query(q): Query<SummaryQuery>) -
 /// Aggregate cached events into the pinned v1 summary shape. Pure function
 /// (testable). Ported from v1, now IDLE-AWARE: window/web durations are clipped
 /// against the merged idle intervals so unattended time never counts as active.
+/// MEDIA-AWARE (mirror of the server): media playback is subtracted from the
+/// idle union before clipping (attended time is never idle), media rows get
+/// their own "media" dimension (never the app "unknown" arm), and the summary
+/// carries the additive media_ms / by_media keys.
 fn summarize(events: &[EventRow], start_ms: i64, end_ms: i64) -> Value {
     // Latest row id per bucket (events arrive ordered by timestamp, id). An OPEN
     // (duration-0) latest agent segment counts as ongoing until the queried range
@@ -757,13 +775,35 @@ fn summarize(events: &[EventRow], start_ms: i64, end_ms: i64) -> Value {
     }
     let idle = build_idle_intervals(&idle_raw);
 
-    let mut total_ms: i64 = 0; // ACTIVE time (window + web, idle excluded)
+    // Media playback intervals (merged, range-clipped) — the local-cache mirror
+    // of the server's per-device media intervals (the agent's cache is
+    // single-device). Playback is ATTENDED time: subtract it from the idle
+    // union BEFORE clipping, so podcast time never counts as idle and never
+    // clips itself. No media rows → the union is untouched (existing behavior).
+    let mut media_raw: Vec<(i64, i64)> = vec![];
+    for ev in events {
+        if ev.bucket_id == BUCKET_MEDIA {
+            let ts = ev.timestamp_ms.max(start_ms);
+            let end = row_end(ev).min(end_ms);
+            if end > ts {
+                media_raw.push((ts, end - ts));
+            }
+        }
+    }
+    let media = build_idle_intervals(&media_raw);
+    let idle = subtract_intervals(&idle, &media);
+
+    let mut total_ms: i64 = 0; // ACTIVE time (window + web + media, idle excluded)
+    let mut media_ms: i64 = 0; // MEDIA playback ms (subset of total_ms, like the server)
     let mut by_app: HashMap<String, i64> = HashMap::new();
     // (site name, domain, detail) → (ms, detail_kind, per-browser ms). Grouped per
     // DETAIL so the agent-side summary matches the server's top-sites shape (§5.5
     // parity): one row per channel/subreddit/account, additive {detail, detail_kind,
     // browsers} fields; sites without detail keep a single row (detail null).
     let mut by_site: HashMap<(String, String, String), (i64, String, HashMap<String, i64>)> = HashMap::new();
+    // (title, site, platform, media_type) → ms — the media playback breakdown
+    // (mirror of the server's by_media grouping).
+    let mut by_media: HashMap<(String, String, String, String), i64> = HashMap::new();
     let mut timeline_raw: Vec<(i64, i64, String, String)> = vec![]; // (start, end, type, name)
 
     // Pass 2: active events clipped against idle; idle segments for the timeline.
@@ -778,7 +818,13 @@ fn summarize(events: &[EventRow], start_ms: i64, end_ms: i64) -> Value {
         match ev.bucket_id.as_str() {
             BUCKET_AFK => {
                 if ev.data.get("status").and_then(Value::as_str) == Some("idle") {
-                    timeline_raw.push((ts, end, "idle".into(), "idle".into()));
+                    // Idle segments render MEDIA-REDUCED: playback is attended,
+                    // so idle shrinks by media time (consistent with idle_ms).
+                    // Without media rows clip_to_active yields the full segment
+                    // — existing behavior unchanged.
+                    for (s, e) in clip_to_active(ts, end, &media) {
+                        timeline_raw.push((s, e, "idle".into(), "idle".into()));
+                    }
                 }
             }
             BUCKET_WEB => {
@@ -810,6 +856,24 @@ fn summarize(events: &[EventRow], start_ms: i64, end_ms: i64) -> Value {
                     timeline_raw.push((s, e, "browser".into(), name.clone()));
                 }
             }
+            BUCKET_MEDIA => {
+                // Media playback session — its OWN dimension, never the app
+                // "unknown" arm. Playback counts as active (the idle union is
+                // already media-subtracted, so playback never clips itself);
+                // grouped by (title, site, platform, media_type) — mirror of
+                // the server's by_media.
+                let name = media_name(&ev.data);
+                let site = names::display_site(&ev.data, "unknown");
+                let platform = ev.data.get("platform").and_then(Value::as_str).unwrap_or("").to_string();
+                let media_type = ev.data.get("media_type").and_then(Value::as_str).unwrap_or("").to_string();
+                for (s, e) in clip_to_active(ts, end, &idle) {
+                    let dur = e - s;
+                    total_ms += dur;
+                    media_ms += dur;
+                    *by_media.entry((name.clone(), site.clone(), platform.clone(), media_type.clone())).or_insert(0) += dur;
+                    timeline_raw.push((s, e, "media".into(), name.clone()));
+                }
+            }
             _ => {
                 // Window bucket (and anything else) counts as app activity.
                 let name = ev.data.get("app").and_then(Value::as_str).unwrap_or("unknown").to_string();
@@ -823,7 +887,9 @@ fn summarize(events: &[EventRow], start_ms: i64, end_ms: i64) -> Value {
         }
     }
 
-    // idle_ms = union of idle intervals clipped to the range (no double count).
+    // idle_ms = union of the (media-subtracted) idle intervals clipped to the
+    // range (no double count). Playback time is excluded here too — it is
+    // attended, reported via media_ms instead.
     let idle_ms: i64 = idle.iter().map(|(s, e)| e - s).sum();
 
     let mut by_app_vec: Vec<(String, i64)> = by_app.into_iter().collect();
@@ -833,6 +899,10 @@ fn summarize(events: &[EventRow], start_ms: i64, end_ms: i64) -> Value {
     // ms desc, then name, then detail — same ordering as the server's top-sites (§5.5).
     by_site_vec.sort_by(|a, b| b.1 .0.cmp(&a.1 .0).then(a.0 .0.cmp(&b.0 .0)).then(a.0 .2.cmp(&b.0 .2)));
 
+    let mut by_media_vec: Vec<((String, String, String, String), i64)> = by_media.into_iter().collect();
+    // ms desc, then title, then site — same ordering as the server's by_media.
+    by_media_vec.sort_by(|a, b| b.1.cmp(&a.1).then(a.0 .0.cmp(&b.0 .0)).then(a.0 .1.cmp(&b.0 .1)));
+
     let timeline = merge_intervals(timeline_raw);
 
     json!({
@@ -840,6 +910,17 @@ fn summarize(events: &[EventRow], start_ms: i64, end_ms: i64) -> Value {
         "end_ms": end_ms,
         "total_ms": total_ms,
         "idle_ms": idle_ms,
+        // Additive media keys (mirror of the server's summary): media_ms is the
+        // playback total (subset of total_ms); by_media groups by (title, site,
+        // platform, media_type). Consumers that ignore them keep working.
+        "media_ms": media_ms,
+        "by_media": by_media_vec.into_iter().map(|((title, site, platform, media_type), ms)| json!({
+            "title": title,
+            "site": site,
+            "platform": platform,
+            "media_type": media_type,
+            "ms": ms,
+        })).collect::<Vec<_>>(),
         "by_app": by_app_vec.into_iter().map(|(name, ms)| json!({ "name": name, "ms": ms })).collect::<Vec<_>>(),
         // Sites carry the optional detail (channel/subreddit/account) + per-browser split;
         // additive fields — consumers that ignore them keep working (§5.5 parity).
@@ -857,6 +938,24 @@ fn summarize(events: &[EventRow], start_ms: i64, end_ms: i64) -> Value {
         }).collect::<Vec<_>>(),
         "timeline": timeline.into_iter().map(|(s, e, t, n)| json!({ "start_ms": s, "end_ms": e, "type": t, "name": n })).collect::<Vec<_>>(),
     })
+}
+
+/// Display name for a MEDIA row: the stored `title` wins (verbatim, as ingested);
+/// fallback `"<site> — <detail>"`; fallback the (normalized) site. Media rows
+/// must NEVER land in the App(data.app) arm — they are their own dimension
+/// (mirror of the server's `media_name`).
+fn media_name(data: &Value) -> String {
+    let title = data.get("title").and_then(Value::as_str).unwrap_or("").trim();
+    if !title.is_empty() {
+        return title.to_string();
+    }
+    let site = names::display_site(data, "unknown");
+    let detail = data.get("detail").and_then(Value::as_str).unwrap_or("");
+    if !detail.is_empty() {
+        format!("{site} — {detail}")
+    } else {
+        site
+    }
 }
 
 /// Sort by start and merge adjacent intervals with the same (type, name).
@@ -1916,6 +2015,78 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn media_ingest_passthrough_stamps_and_queues() {
+        // Media events (aw-watcher-media) pass through to the local cache +
+        // relay queue exactly like web events — NO local enrichment (the
+        // extension ships domain/site/title/platform/media_type itself; local
+        // enrichment is WEB-only and must NOT corrupt them) — and a successful
+        // ingest stamps the media freshness gate the idle watcher consults.
+        let _guard = crate::extension::MEDIA_STAMP_TEST_LOCK.lock().unwrap();
+        let (state, handle, path) = test_state("mediapass");
+        let app = router(state.clone());
+        let ts = win32::now_ms() - 10_000;
+
+        // NOTE: deliberately NO domain/site keys — local enrichment must not
+        // add them to media events.
+        let media_data = json!({
+            "title": "Some Podcast Episode",
+            "url": "https://open.spotify.com/episode/abc",
+            "platform": "spotify",
+            "media_type": "podcast",
+            "browser": "Librewolf",
+            "playing": true
+        });
+        let req = post_events_req(
+            BUCKET_MEDIA,
+            json!({ "events": [{ "timestamp_ms": ts, "duration_ms": 5_000, "data": media_data }] }),
+        );
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), 200);
+        let v = body_json(resp).await;
+        assert_eq!(v["inserted"].as_u64(), Some(1));
+
+        // The cached row is VERBATIM: extension fields intact, no enrichment
+        // keys added.
+        let cached = state.db.last_event(BUCKET_MEDIA).unwrap().expect("media row cached");
+        assert_eq!(cached.duration_ms, 5_000);
+        assert_eq!(cached.data.get("title").and_then(Value::as_str), Some("Some Podcast Episode"));
+        assert_eq!(cached.data.get("platform").and_then(Value::as_str), Some("spotify"));
+        assert_eq!(cached.data.get("media_type").and_then(Value::as_str), Some("podcast"));
+        assert!(cached.data.get("domain").is_none(), "local enrichment must not touch media events");
+        assert!(cached.data.get("site").is_none(), "local enrichment must not touch media events");
+
+        // Relay passthrough: the forward queue carries the row with data intact.
+        let queued = state.db.peek_queue(10).unwrap();
+        assert_eq!(queued.len(), 1);
+        assert_eq!(queued[0].bucket, BUCKET_MEDIA);
+        let qv: Value = serde_json::from_str(&queued[0].data).unwrap();
+        assert_eq!(qv["title"].as_str(), Some("Some Podcast Episode"));
+        assert_eq!(qv["platform"].as_str(), Some("spotify"));
+        assert_eq!(qv["media_type"].as_str(), Some("podcast"));
+
+        // Heartbeat re-emit (same ts + same data, longer duration) merges —
+        // media heartbeats fold into ONE growing row like web events.
+        let req = post_events_req(
+            BUCKET_MEDIA,
+            json!({ "events": [{ "timestamp_ms": ts, "duration_ms": 9_000, "data": media_data }] }),
+        );
+        let resp = app.clone().oneshot(req).await.unwrap();
+        let v = body_json(resp).await;
+        assert_eq!(v["inserted"].as_u64(), Some(0));
+        assert_eq!(v["merged"].as_u64(), Some(1));
+        let cached = state.db.last_event(BUCKET_MEDIA).unwrap().unwrap();
+        assert_eq!(cached.duration_ms, 9_000);
+
+        // The successful ingest stamped the media gate (idle suppression).
+        assert!(crate::extension::media_active());
+
+        drop(app);
+        drop(state);
+        let _ = handle.join();
+        cleanup(&path);
+    }
+
+    #[tokio::test]
     async fn health_endpoints_shapes() {
         let (state, handle, path) = test_state("health");
         let app = router(state.clone());
@@ -2551,6 +2722,116 @@ mod tests {
         let timeline = v["timeline"].as_array().unwrap();
         let chrome_parts: Vec<&Value> = timeline.iter().filter(|t| t["name"].as_str() == Some("Chrome")).collect();
         assert_eq!(chrome_parts.len(), 2); // [100,200] and [300,400] — split by the idle gap
+    }
+
+    #[test]
+    fn summarize_media_arm_and_idle_exclusion() {
+        // Media playback is its OWN dimension and is subtracted from the idle
+        // union before clipping (mirror of the server's IdleBook):
+        //   window Chrome [10_000..70_000], idle [30_000..50_000],
+        //   media A "vid" [35_000..45_000], media B (no title → "<site> —
+        //   <detail>" fallback) [55_000..60_000].
+        //   idle union [30,50] − media [35,45] → [30,35] ∪ [45,50] (idle 10 s)
+        //   window clipped against the REDUCED union → [10,30] ∪ [35,45] ∪
+        //   [50,70] (50 s — the media gap no longer clips the window row,
+        //   exactly like the server's excl_for)
+        //   media rows are never idle-clipped (playback left the union) → 15 s
+        let events = vec![
+            EventRow {
+                id: 1, bucket_id: BUCKET_WINDOW.into(), timestamp_ms: 10_000, duration_ms: 60_000,
+                data: json!({"app": "Chrome"}),
+            },
+            EventRow {
+                id: 2, bucket_id: BUCKET_AFK.into(), timestamp_ms: 30_000, duration_ms: 20_000,
+                data: json!({"status": "idle"}),
+            },
+            EventRow {
+                id: 3, bucket_id: BUCKET_MEDIA.into(), timestamp_ms: 35_000, duration_ms: 10_000,
+                data: json!({"title": "vid", "domain": "youtube.com", "site": "YouTube", "platform": "youtube", "media_type": "video"}),
+            },
+            EventRow {
+                id: 4, bucket_id: BUCKET_MEDIA.into(), timestamp_ms: 55_000, duration_ms: 5_000,
+                data: json!({"domain": "spotify.com", "site": "Spotify", "detail": "Show", "detail_kind": "show", "platform": "spotify", "media_type": "podcast"}),
+            },
+        ];
+
+        let v = summarize(&events, 0, 100_000);
+        assert_eq!(v["total_ms"].as_i64(), Some(65_000)); // window 50 s + media 15 s
+        assert_eq!(v["idle_ms"].as_i64(), Some(10_000)); // media-subtracted union
+        assert_eq!(v["media_ms"].as_i64(), Some(15_000));
+
+        // Media rows are NEVER the app "unknown" arm — Chrome is the only app.
+        let by_app = v["by_app"].as_array().unwrap();
+        assert_eq!(by_app.len(), 1);
+        assert_eq!(by_app[0]["name"].as_str(), Some("Chrome"));
+        assert_eq!(by_app[0]["ms"].as_i64(), Some(50_000));
+
+        // by_media: grouped by (title, site, platform, media_type), ms desc;
+        // the title-less row falls back to "<site> — <detail>".
+        let by_media = v["by_media"].as_array().unwrap();
+        assert_eq!(by_media.len(), 2);
+        assert_eq!(by_media[0]["title"].as_str(), Some("vid"));
+        assert_eq!(by_media[0]["site"].as_str(), Some("YouTube"));
+        assert_eq!(by_media[0]["platform"].as_str(), Some("youtube"));
+        assert_eq!(by_media[0]["media_type"].as_str(), Some("video"));
+        assert_eq!(by_media[0]["ms"].as_i64(), Some(10_000));
+        assert_eq!(by_media[1]["title"].as_str(), Some("Spotify — Show"));
+        assert_eq!(by_media[1]["site"].as_str(), Some("Spotify"));
+        assert_eq!(by_media[1]["media_type"].as_str(), Some("podcast"));
+        assert_eq!(by_media[1]["ms"].as_i64(), Some(5_000));
+
+        // Timeline: the idle gap is CARVED INTO TWO PIECES by the media row;
+        // the window row is split into THREE pieces by the media-reduced union;
+        // media segments render their full extent (never idle-clipped) and stay
+        // separate from the overlapping Chrome piece (cross-identity, like the
+        // server's timeline).
+        let timeline = v["timeline"].as_array().unwrap();
+        let idles: Vec<&Value> = timeline.iter().filter(|t| t["type"].as_str() == Some("idle")).collect();
+        assert_eq!(idles.len(), 2, "idle [30,50] minus media [35,45] splits into two");
+        assert_eq!((idles[0]["start_ms"].as_i64(), idles[0]["end_ms"].as_i64()), (Some(30_000), Some(35_000)));
+        assert_eq!((idles[1]["start_ms"].as_i64(), idles[1]["end_ms"].as_i64()), (Some(45_000), Some(50_000)));
+        let chrome_parts: Vec<&Value> = timeline
+            .iter()
+            .filter(|t| t["type"].as_str() == Some("app") && t["name"].as_str() == Some("Chrome"))
+            .collect();
+        assert_eq!(chrome_parts.len(), 3, "window split by the media-reduced idle union");
+        assert_eq!((chrome_parts[0]["start_ms"].as_i64(), chrome_parts[0]["end_ms"].as_i64()), (Some(10_000), Some(30_000)));
+        assert_eq!((chrome_parts[1]["start_ms"].as_i64(), chrome_parts[1]["end_ms"].as_i64()), (Some(35_000), Some(45_000)));
+        assert_eq!((chrome_parts[2]["start_ms"].as_i64(), chrome_parts[2]["end_ms"].as_i64()), (Some(50_000), Some(70_000)));
+        let media_segs: Vec<&Value> = timeline.iter().filter(|t| t["type"].as_str() == Some("media")).collect();
+        assert_eq!(media_segs.len(), 2);
+        assert_eq!(
+            (media_segs[0]["name"].as_str(), media_segs[0]["start_ms"].as_i64(), media_segs[0]["end_ms"].as_i64()),
+            (Some("vid"), Some(35_000), Some(45_000))
+        );
+        assert_eq!(
+            (media_segs[1]["name"].as_str(), media_segs[1]["start_ms"].as_i64(), media_segs[1]["end_ms"].as_i64()),
+            (Some("Spotify — Show"), Some(55_000), Some(60_000))
+        );
+    }
+
+    #[test]
+    fn summarize_without_media_rows_is_unchanged() {
+        // Regression guard: with NO media rows, the idle union / idle timeline
+        // segments are exactly the pre-media behavior (subtract by ∅ = identity).
+        let events = vec![
+            EventRow {
+                id: 1, bucket_id: BUCKET_WINDOW.into(), timestamp_ms: 10_000, duration_ms: 60_000,
+                data: json!({"app": "Chrome"}),
+            },
+            EventRow {
+                id: 2, bucket_id: BUCKET_AFK.into(), timestamp_ms: 30_000, duration_ms: 20_000,
+                data: json!({"status": "idle"}),
+            },
+        ];
+        let v = summarize(&events, 0, 100_000);
+        assert_eq!(v["total_ms"].as_i64(), Some(40_000));
+        assert_eq!(v["idle_ms"].as_i64(), Some(20_000));
+        assert_eq!(v["media_ms"].as_i64(), Some(0));
+        assert_eq!(v["by_media"].as_array().unwrap().len(), 0);
+        let timeline = v["timeline"].as_array().unwrap();
+        let idle = timeline.iter().find(|t| t["type"].as_str() == Some("idle")).unwrap();
+        assert_eq!((idle["start_ms"].as_i64(), idle["end_ms"].as_i64()), (Some(30_000), Some(50_000)));
     }
 
     #[test]

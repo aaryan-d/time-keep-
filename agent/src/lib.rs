@@ -12,7 +12,8 @@ pub mod autostart;
 pub mod config;
 pub mod db;
 /// Browser-extension activity stamps — the sole source of browser time (§18);
-/// the freshness/seen stamps are /health reporting only.
+/// the freshness/seen stamps are /health reporting only, while the MEDIA stamp
+/// gates idle-transition suppression (podcast + no input = podcast time).
 pub mod extension;
 pub mod http_client;
 /// Idle-aware active-time accounting (mirrored in `server/src/idle_clip.rs`).

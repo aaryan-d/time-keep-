@@ -296,6 +296,12 @@ function loadBackground({ health = null, dom = null, executeScriptResult = undef
     fireMessage: (channel, tabId, url) => listeners.onMessage.forEach((fn) => fn(
       url == null ? { type: "yt-channel", channel } : { type: "yt-channel", channel, url },
       { tab: { id: tabId } })),
+    // Deliver a Tier-2 yt-media playback-transition message from the given tab
+    // (sender.tab.id). event ∈ play|pause|ended|loadedmetadata; title = rich video
+    // title; url = the page url the transition was read from.
+    fireYtMedia: (event, tabId, title, url) => listeners.onMessage.forEach((fn) => fn(
+      { type: "yt-media", event, title, url },
+      { tab: { id: tabId } })),
     fireAlarm: () => listeners.onAlarm.forEach((fn) => fn({ name: "time-tracker-recheck" })),
     // windowId -1 = browser lost focus; >= 0 = focus regained / window switch.
     fireFocusChanged: (windowId) => listeners.onFocusChanged.forEach((fn) => fn(windowId)),
@@ -1527,7 +1533,10 @@ console.log(`smoke: background.js target modes (brand=${EXPECTED_BRAND})`);
   const allEvents = (env) => env.calls.fetch
     .filter((c) => (c.opts?.method ?? "GET") === "POST")
     .flatMap((c) => JSON.parse(c.opts.body).events || []);
-  const evsFor = (env, url) => allEvents(env).filter((e) => e.data?.url === url);
+  // Web-segment events only: media playback sessions (data.platform) now ride the
+  // same data.url, so filter them out — this scenario asserts the WEB segments.
+  // (Media-session assertions live in the dedicated media scenarios below.)
+  const evsFor = (env, url) => allEvents(env).filter((e) => e.data?.url === url && e.data.platform === undefined);
 
   const TW = { id: 100, url: "https://x.com/user", title: "Twitter" };          // focused
   const AUDIO = { id: 101, url: "https://example.com/stream", title: "Audio" }; // audible, unfocused
@@ -1879,6 +1888,266 @@ console.log(`smoke: background.js target modes (brand=${EXPECTED_BRAND})`);
   check("reboot offline: replay contains no reboot-spanning event",
     replayed.every((e) => e.duration_ms <= 120_000),
     JSON.stringify(replayed.map((e) => [e.timestamp_ms - t0, e.duration_ms])));
+}
+
+// ---------------------------------------------------------------------------
+// MEDIA PLAYBACK TRACKING (aw-watcher-media) — scenarios 28-34
+// ---------------------------------------------------------------------------
+
+// 28. TIER 1 AUDIBLE DISCOVERY opens a media session (aw-watcher-media) and flags
+//     the media tab's web row with data.media:true. Full pinned data shape.
+{
+  const allEvents = (env) => env.calls.fetch
+    .filter((c) => (c.opts?.method ?? "GET") === "POST")
+    .flatMap((c) => JSON.parse(c.opts.body).events || []);
+  const mediaEvs = (env) => allEvents(env).filter((e) => e.data?.platform !== undefined);
+  const webEvs = (env) => allEvents(env).filter((e) => e.data?.platform === undefined);
+
+  const SPOT = { id: 200, url: "https://open.spotify.com/track/xyz", title: "My Song" };
+  const env = loadBackground();
+  await sleep(150); // startup seeds the default tab
+  env.setTab(SPOT);            // focused tab IS the media tab
+  env.setAudibleTabs([SPOT]);  // ...and it's audible (playing)
+  env.fireActivated();
+  await sleep(300);
+
+  const me = mediaEvs(env).filter((e) => e.data?.url === SPOT.url);
+  check("media: audible discovery opens a media session (aw-watcher-media)",
+    me.length >= 1, JSON.stringify(me.map((e) => e.data)));
+  check("media: session data carries platform/media_type/title/tab_id/playing",
+    me[0]?.data?.platform === "spotify" && me[0]?.data?.media_type === "music"
+      && me[0]?.data?.title === "My Song" && me[0]?.data?.tab_id === "200"
+      && me[0]?.data?.playing === true, JSON.stringify(me[0]?.data));
+  check("media: session opens with duration_ms 0 at the discovery timestamp",
+    me[0]?.duration_ms === 0 && typeof me[0]?.timestamp_ms === "number",
+    JSON.stringify(me[0] && [me[0].timestamp_ms, me[0].duration_ms]));
+  check("media: session data carries domain + browser + url",
+    me[0]?.data?.domain === "open.spotify.com" && me[0]?.data?.browser === EXPECTED_BRAND
+      && me[0]?.data?.url === SPOT.url, JSON.stringify(me[0]?.data));
+  check("media: non-YouTube detail = tab title context (detail_kind=title)",
+    me[0]?.data?.detail === "My Song" && me[0]?.data?.detail_kind === "title",
+    JSON.stringify(me[0]?.data));
+
+  // The media tab's WEB row is flagged data.media:true (server excludes it from totals).
+  const we = webEvs(env).filter((e) => e.data?.url === SPOT.url);
+  check("media: web row of a media tab carries data.media === true",
+    we.length === 1 && we[0].data.media === true, JSON.stringify(we.map((e) => e.data)));
+
+  // agent mode: media events POST to the bucket-specific v1 URL.
+  const mediaPost = env.calls.fetch.find((c) => String(c.url).includes("/buckets/aw-watcher-media/events"));
+  check("media: media events POST to the aw-watcher-media bucket URL", !!mediaPost, mediaPost?.url);
+  const webPost = env.calls.fetch.find((c) => String(c.url).includes("/buckets/aw-watcher-web/events"));
+  check("media: web events still POST to the aw-watcher-web bucket URL", !!webPost, webPost?.url);
+}
+
+// 29. HEARTBEAT DISCIPLINE — a media session re-sends the SAME timestamp_ms with a
+//     growing duration (merge-on-ingest folds it into ONE growing row).
+{
+  const allEvents = (env) => env.calls.fetch
+    .filter((c) => (c.opts?.method ?? "GET") === "POST")
+    .flatMap((c) => JSON.parse(c.opts.body).events || []);
+  const mediaEvs = (env) => allEvents(env).filter((e) => e.data?.platform !== undefined);
+
+  const t0 = Date.now();
+  const startMs = t0 - 60_000; // session opened 60 s ago, last heartbeat 60 s ago
+  const SPOT_URL = "https://open.spotify.com/track/xyz";
+  const env = loadBackground();
+  // Seed a persisted media session whose last heartbeat is STALE (60 s ago) so the
+  // next sync pass is due to heartbeat it (mediaKey matches the tab URL → no restart).
+  env.store.timeTrackerState = JSON.stringify({
+    states: {},
+    mediaStates: {
+      200: { tabId: 200, startMs, lastSentAt: startMs, title: "My Song", url: SPOT_URL,
+             domain: "open.spotify.com", site: "Open", platform: "spotify", mediaType: "music",
+             mediaKey: "/track/xyz", detail: null, detailKind: null, openSeq: 1 },
+    },
+    queue: [],
+  });
+  env.setAudibleTabs([{ id: 200, url: SPOT_URL, title: "My Song" }]);
+  await sleep(300); // startup sync: heartbeat due (lastSentAt 60 s old)
+
+  const me = mediaEvs(env).filter((e) => e.data?.url === SPOT_URL);
+  check("media heartbeat: re-sends the SAME timestamp_ms (session start, not now)",
+    me.length >= 1 && me[0].timestamp_ms === startMs,
+    JSON.stringify(me.map((e) => [e.timestamp_ms - t0, e.duration_ms])));
+  check("media heartbeat: growing duration (~60 s since session start)",
+    me[0] && me[0].duration_ms >= 60_000, JSON.stringify(me[0] && me[0].duration_ms));
+}
+
+// 30. BLUR POLICY — media sessions on audible tabs STAY OPEN while the browser
+//     window loses focus (a podcast keeps counting); web segments close + reopen.
+{
+  const allEvents = (env) => env.calls.fetch
+    .filter((c) => (c.opts?.method ?? "GET") === "POST")
+    .flatMap((c) => JSON.parse(c.opts.body).events || []);
+  const mediaEvs = (env) => allEvents(env).filter((e) => e.data?.platform !== undefined);
+  const webEvs = (env) => allEvents(env).filter((e) => e.data?.platform === undefined);
+
+  const SPOT = { id: 200, url: "https://open.spotify.com/track/xyz", title: "My Song" };
+  const env = loadBackground();
+  await sleep(150);
+  env.setTab(SPOT);
+  env.setAudibleTabs([SPOT]);
+  env.fireActivated();
+  await sleep(300);
+  const meBefore = mediaEvs(env).filter((e) => e.data?.url === SPOT.url);
+  check("media blur: session opened (one media event so far)", meBefore.length === 1,
+    JSON.stringify(meBefore.map((e) => e.duration_ms)));
+
+  // Browser loses focus: web segments close, but the media session stays open.
+  env.fireFocusChanged(-1);
+  await sleep(200);
+  const meAfterBlur = mediaEvs(env).filter((e) => e.data?.url === SPOT.url);
+  check("media blur: media session does NOT close on window blur (podcast keeps counting)",
+    meAfterBlur.length === 1, JSON.stringify(meAfterBlur.map((e) => [e.timestamp_ms, e.duration_ms])));
+  const persisted = JSON.parse(env.store.timeTrackerState || "{}");
+  check("media blur: media session state persists as open after blur",
+    persisted.mediaStates && persisted.mediaStates["200"] != null,
+    JSON.stringify(Object.keys(persisted.mediaStates || {})));
+  const weBlur = webEvs(env).filter((e) => e.data?.url === SPOT.url);
+  check("media blur: web segment closes on blur (close event, same ts)",
+    weBlur.length === 2 && weBlur[1].timestamp_ms === weBlur[0].timestamp_ms,
+    JSON.stringify(weBlur.map((e) => [e.timestamp_ms, e.duration_ms])));
+
+  // Focus regained: the web segment reopens (still flagged media:true — session active).
+  env.fireFocusChanged(0);
+  await sleep(300);
+  const weAfter = webEvs(env).filter((e) => e.data?.url === SPOT.url);
+  check("media blur: focus-regain reopens the web segment, still flagged media:true",
+    weAfter.length === 3 && weAfter[2].data.media === true, JSON.stringify(weAfter.map((e) => e.data.media)));
+  const meFinal = mediaEvs(env).filter((e) => e.data?.url === SPOT.url);
+  check("media blur: media session still open after blur + refocus (no close event)",
+    meFinal.length === 1, JSON.stringify(meFinal.map((e) => e.duration_ms)));
+}
+
+// 31. TAB REMOVAL — a closed tab (tabs.onRemoved) closes its media session too.
+{
+  const allEvents = (env) => env.calls.fetch
+    .filter((c) => (c.opts?.method ?? "GET") === "POST")
+    .flatMap((c) => JSON.parse(c.opts.body).events || []);
+  const mediaEvs = (env) => allEvents(env).filter((e) => e.data?.platform !== undefined);
+
+  const SPOT = { id: 200, url: "https://open.spotify.com/track/xyz", title: "My Song" };
+  const env = loadBackground();
+  await sleep(150);
+  env.setTab(SPOT);
+  env.setAudibleTabs([SPOT]);
+  env.fireActivated();
+  await sleep(300);
+
+  env.fireRemoved(200);
+  await sleep(300);
+  const me = mediaEvs(env).filter((e) => e.data?.url === SPOT.url);
+  check("media removal: closed tab closes its media session (open + close, same ts)",
+    me.length === 2 && me[1].timestamp_ms === me[0].timestamp_ms,
+    JSON.stringify(me.map((e) => [e.timestamp_ms, e.duration_ms])));
+  const persisted = JSON.parse(env.store.timeTrackerState || "{}");
+  check("media removal: media session state is gone after tab removal",
+    !persisted.mediaStates || persisted.mediaStates["200"] == null,
+    JSON.stringify(Object.keys(persisted.mediaStates || {})));
+}
+
+// 32. YOUTUBE IDENTITY — the mediaKey is the v= VIDEO ID: seek-induced &t= churn
+//     (same v=) does NOT restart the session.
+{
+  const allEvents = (env) => env.calls.fetch
+    .filter((c) => (c.opts?.method ?? "GET") === "POST")
+    .flatMap((c) => JSON.parse(c.opts.body).events || []);
+  const mediaEvs = (env) => allEvents(env).filter((e) => e.data?.platform !== undefined);
+
+  const url1 = "https://www.youtube.com/watch?v=abc123";
+  const url2 = "https://www.youtube.com/watch?v=abc123&t=45"; // seek churn, same v=
+  const env = loadBackground();
+  await sleep(150);
+  env.setTab({ id: 201, url: url1, title: "My Video" });
+  env.setAudibleTabs([{ id: 201, url: url1, title: "My Video" }]);
+  env.fireActivated();
+  await sleep(300);
+  const me1 = mediaEvs(env).filter((e) => e.data?.url === url1);
+  check("media youtube: session opened for the v= video id (media_type=video)",
+    me1.length === 1 && me1[0].data.media_type === "video", JSON.stringify(me1.map((e) => e.data)));
+  const startTs = me1[0]?.timestamp_ms;
+
+  // Seek churn: the URL gains &t=45 (same v=). The media session must NOT restart.
+  env.setTab({ id: 201, url: url2, title: "My Video" });
+  env.setAudibleTabs([{ id: 201, url: url2, title: "My Video" }]);
+  env.fireUpdated(201, { url: url2 }); // URL change → debounced sync pass
+  await sleep(700);
+
+  const persisted = JSON.parse(env.store.timeTrackerState || "{}");
+  const ms = persisted.mediaStates && persisted.mediaStates["201"];
+  check("media youtube: &t= churn keeps the SAME media session (startMs + mediaKey unchanged)",
+    ms != null && ms.startMs === startTs && ms.mediaKey === "abc123",
+    JSON.stringify(ms && { startDelta: ms.startMs - startTs, mediaKey: ms.mediaKey }));
+  const distinctTs = new Set(mediaEvs(env).filter((e) => e.data?.tab_id === "201").map((e) => e.timestamp_ms));
+  check("media youtube: &t= churn did NOT open a new media session (one timestamp)",
+    distinctTs.size === 1, JSON.stringify([...distinctTs]));
+}
+
+// 33. data.media FLAG — a media tab's web row is flagged true; a non-media tab's
+//     web row carries NO media flag (the server excludes only flagged rows).
+{
+  const allEvents = (env) => env.calls.fetch
+    .filter((c) => (c.opts?.method ?? "GET") === "POST")
+    .flatMap((c) => JSON.parse(c.opts.body).events || []);
+  const webEvs = (env) => allEvents(env).filter((e) => e.data?.platform === undefined);
+
+  const SPOT = { id: 200, url: "https://open.spotify.com/track/xyz", title: "My Song" }; // audible (media)
+  const BROWSE = { id: 300, url: "https://example.com/page", title: "Browsing" };        // focused, NOT audible
+  const env = loadBackground();
+  await sleep(150);
+  env.setTab(BROWSE);
+  env.setAudibleTabs([SPOT]);
+  env.fireActivated();
+  await sleep(300);
+
+  const weMedia = webEvs(env).filter((e) => e.data?.url === SPOT.url);
+  const weBrowse = webEvs(env).filter((e) => e.data?.url === BROWSE.url);
+  check("media flag: media tab's web row carries data.media === true",
+    weMedia.length === 1 && weMedia[0].data.media === true, JSON.stringify(weMedia.map((e) => e.data)));
+  check("media flag: non-media tab's web row carries NO media flag",
+    weBrowse.length === 1 && weBrowse[0].data.media === undefined, JSON.stringify(weBrowse.map((e) => e.data)));
+}
+
+// 34. YOUTUBE TIER 2 (yt-media messages) — play opens the media session with the
+//     rich video title; pause closes it; a play of a NEW video id opens a new session.
+{
+  const allEvents = (env) => env.calls.fetch
+    .filter((c) => (c.opts?.method ?? "GET") === "POST")
+    .flatMap((c) => JSON.parse(c.opts.body).events || []);
+  const mediaEvs = (env) => allEvents(env).filter((e) => e.data?.platform !== undefined);
+
+  const url1 = "https://www.youtube.com/watch?v=vid1";
+  const url2 = "https://www.youtube.com/watch?v=vid2";
+  const env = loadBackground();
+  await sleep(150);
+  // Tab 201 is focused but NOT audible — only the yt-media play message opens the
+  // media session (Tier 2, no Tier 1 audible discovery).
+  env.setTab({ id: 201, url: url1, title: "Video One" });
+  env.setAudibleTabs([]);
+  env.fireActivated();
+  await sleep(300); // web state opens (held for detail — irrelevant to the media session)
+
+  env.fireYtMedia("play", 201, "Rich Video Title", url1);
+  await sleep(250);
+  let me = mediaEvs(env).filter((e) => e.data?.url === url1);
+  check("yt-media: play opens the media session with the rich video title",
+    me.length === 1 && me[0].data.title === "Rich Video Title" && me[0].data.platform === "youtube"
+      && me[0].data.media_type === "video", JSON.stringify(me.map((e) => e.data)));
+
+  env.fireYtMedia("pause", 201, "Rich Video Title", url1);
+  await sleep(250);
+  me = mediaEvs(env).filter((e) => e.data?.url === url1);
+  check("yt-media: pause closes the media session (open + close, same ts)",
+    me.length === 2 && me[1].timestamp_ms === me[0].timestamp_ms,
+    JSON.stringify(me.map((e) => [e.timestamp_ms, e.duration_ms])));
+
+  env.fireYtMedia("play", 201, "Video Two Title", url2);
+  await sleep(250);
+  const me2 = mediaEvs(env).filter((e) => e.data?.url === url2);
+  check("yt-media: play of a new video id opens a NEW media session (rich title)",
+    me2.length === 1 && me2[0].data.title === "Video Two Title" && me2[0].data.url === url2,
+    JSON.stringify(me2.map((e) => e.data)));
 }
 
 console.log(failures === 0 ? "\nsmoke: ALL PASS" : `\nsmoke: ${failures} FAILURE(S)`);

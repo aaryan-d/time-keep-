@@ -34,6 +34,9 @@ pub const DEFAULT_IDLE_THRESHOLD_SECS: i64 = 180;
 pub const BUCKET_WINDOW: &str = "aw-watcher-window";
 pub const BUCKET_AFK: &str = "aw-watcher-afk";
 pub const BUCKET_WEB: &str = "aw-watcher-web";
+/// Media playback sessions (video/podcast/music in browser tabs) — emitted by
+/// the extension's media watcher; heartbeats merge like web events.
+pub const BUCKET_MEDIA: &str = "aw-watcher-media";
 
 /// Default bucket name/type for auto-created buckets (pinned v1 mapping).
 pub fn bucket_defaults(bucket_id: &str) -> (&'static str, &'static str) {
@@ -41,6 +44,7 @@ pub fn bucket_defaults(bucket_id: &str) -> (&'static str, &'static str) {
         BUCKET_WINDOW => ("Window watcher", "currentwindow"),
         BUCKET_AFK => ("AFK watcher", "afkstatus"),
         BUCKET_WEB => ("Web watcher", "web.tab.current"),
+        BUCKET_MEDIA => ("Media watcher", "media.session"),
         _ => ("Custom watcher", "unknown"),
     }
 }

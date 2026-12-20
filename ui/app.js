@@ -151,6 +151,7 @@ const PALETTE = [
 ];
 const IDLE_COLOR = "#52525b";   // server IDLE_COLOR
 const UNCAT_COLOR = "#71717a";  // server UNCATEGORIZED_COLOR
+const MEDIA_COLOR = "#c084fc";  // media playback — server Media preset color
 
 const _encoder = new TextEncoder();
 const _MASK64 = 0xFFFFFFFFFFFFFFFFn;
@@ -231,6 +232,16 @@ function isRealDetail(detail, site) {
 function siteLabel(site, detail) {
   const s = String(site ?? "").trim() || "Website";
   return isRealDetail(detail, s) ? `${s} — ${String(detail).trim()}` : s;
+}
+
+/** "title — site" label for a by_media / top_media row. Every field is
+ *  optional on older servers, so each side falls back gracefully. */
+function mediaRowLabel(m) {
+  m = m || {};
+  const title = String(m.title || "").trim();
+  const site = String(m.site || "").trim();
+  if (title && site) return `${title} — ${site}`;
+  return title || site || "Media";
 }
 
 // ---------------------------------------------------------------------------
@@ -753,14 +764,14 @@ function clearPendingCharts() {
 function rerenderCharts() {
   const c = state.cache;
   if (state.page === "overview") {
-    if (c.timeline) scheduleChart($("timeline-band"), () => renderTimelineBand($("timeline-band"), $("timeline-hours"), $("timeline-summary"), c.timeline.segs, c.timeline.start, c.timeline.end));
+    if (c.timeline) scheduleChart($("timeline-band"), () => renderTimelineBand($("timeline-band"), $("timeline-hours"), $("timeline-summary"), c.timeline.segs, c.timeline.start, c.timeline.end, $("timeline-media")));
     if (c.week) scheduleChart($("week-chart"), () => renderWeekChart($("week-chart"), $("week-summary"), c.week.days));
   } else if (state.page === "analytics") {
     if (c.trend) scheduleChart($("trend-chart"), () => renderTrendArea($("trend-chart"), $("trend-summary"), c.trend.periods, c.trend.granularity));
     if (c.daily) scheduleChart($("daily-chart"), () => renderStackedDaily($("daily-chart"), $("daily-legend"), $("daily-summary"), c.daily.days));
     if (c.heatmap) scheduleChart($("heatmap-chart"), () => renderHeatmap($("heatmap-chart"), c.heatmap.days));
     if (c.tree) scheduleChart($("treemap-chart"), () => renderTreemap($("treemap-chart"), $("treemap-legend"), filterTree(c.tree.raw)));
-    if (c.atimeline) scheduleChart($("analytics-timeline"), () => renderTimelineBand($("analytics-timeline"), $("analytics-timeline-hours"), $("analytics-timeline-summary"), filterSegments(c.atimeline.segs), c.atimeline.start, c.atimeline.end));
+    if (c.atimeline) scheduleChart($("analytics-timeline"), () => renderTimelineBand($("analytics-timeline"), $("analytics-timeline-hours"), $("analytics-timeline-summary"), filterSegments(c.atimeline.segs), c.atimeline.start, c.atimeline.end, $("analytics-timeline-media")));
   }
 }
 
@@ -782,7 +793,7 @@ async function loadOverview() {
     state.cache.insights = insights;
 
     renderStats(summary);
-    scheduleChart($("timeline-band"), () => renderTimelineBand($("timeline-band"), $("timeline-hours"), $("timeline-summary"), summary.timeline || [], summary.start_ms, summary.end_ms));
+    scheduleChart($("timeline-band"), () => renderTimelineBand($("timeline-band"), $("timeline-hours"), $("timeline-summary"), summary.timeline || [], summary.start_ms, summary.end_ms, $("timeline-media")));
     renderTopBars($("top-apps"), $("top-apps-total"), (summary.by_app || []).map((a) => ({ name: a.name, ms: a.ms })), summary.total_ms);
     // Sites carry the detail (channel/subreddit/account). The label is the
     // site name (data.site — server/agent-enriched, e.g. "YouTube"); the
@@ -822,6 +833,19 @@ async function loadOverview() {
     }
     topSites.sort((a, b) => b.ms - a.ms);
     renderTopBars($("top-sites"), $("top-sites-total"), topSites, summary.total_ms);
+    // Top media playback (by_media — optional): "title — site" rows, capped
+    // like the other lists. The card stays hidden when the server predates
+    // media (no by_media) or nothing played in the range.
+    const mediaRows = (Array.isArray(summary.by_media) ? summary.by_media : []).map((m) => ({
+      name: mediaRowLabel(m),
+      sub: [String(m.platform || "").trim(), String(m.media_type || "").trim()].filter(Boolean).join(" · "),
+      ms: Number(m.ms) || 0,
+      color: MEDIA_COLOR,
+    }));
+    $("card-top-media").hidden = mediaRows.length === 0;
+    if (mediaRows.length) {
+      renderTopBars($("top-media"), $("top-media-total"), mediaRows, summary.media_ms ?? 0, "media");
+    }
     scheduleChart($("week-chart"), () => renderWeekChart($("week-chart"), $("week-summary"), weekRes.days || []));
     renderInsights(insights);
     updateRing();
@@ -841,6 +865,13 @@ function weekStartMs() {
 function renderStats(summary) {
   $("stat-tracked").textContent = fmtDur(summary.total_ms);
   $("stat-idle").textContent = fmtDur(summary.idle_ms);
+  // Media playback total. media_ms is an optional field (older servers omit
+  // it): fmtDur(null) renders "—", never "undefined".
+  $("stat-media").textContent = fmtDur(summary.media_ms ?? null);
+  const bm = Array.isArray(summary.by_media) ? summary.by_media : [];
+  $("stat-media-hint").textContent = bm.length
+    ? `${bm.length} title${bm.length === 1 ? "" : "s"} in range`
+    : "no playback in range";
   const devs = summary.devices || [];
   $("stat-devices").textContent = String(devs.length);
   $("stat-devices-hint").textContent = devs.length
@@ -861,11 +892,12 @@ function renderStats(summary) {
   }
 }
 
-/** Horizontal time bars for top apps / sites. Items: {name, ms, sub?, color?,
- *  badge?, browsers?} — `color` overrides the name-derived hue (sites key it on
- *  the brand even when the label carries a detail); `badge` is the top browser;
- *  `browsers` (per-browser ms split) enrich the tooltip. */
-function renderTopBars(container, totalEl, items, totalMs) {
+/** Horizontal time bars for top apps / sites / media. Items: {name, ms, sub?,
+ *  color?, badge?, browsers?} — `color` overrides the name-derived hue (sites
+ *  key it on the brand even when the label carries a detail); `badge` is the
+ *  top browser; `browsers` (per-browser ms split) enrich the tooltip. `unit`
+ *  words the total/percentage ("active" by default, "media" for playback). */
+function renderTopBars(container, totalEl, items, totalMs, unit = "active") {
   container.innerHTML = "";
   if (!items.length) {
     container.innerHTML = '<p class="empty-row">No activity recorded for this period.</p>';
@@ -874,7 +906,7 @@ function renderTopBars(container, totalEl, items, totalMs) {
   }
   const top = items.slice(0, 8);
   const max = Math.max(...top.map((i) => i.ms), 1);
-  totalEl.textContent = fmtDur(totalMs) + " active";
+  totalEl.textContent = `${fmtDur(totalMs)} ${unit}`;
   for (const item of top) {
     const color = item.color || entityColor(item.name);
     const row = document.createElement("div");
@@ -884,7 +916,7 @@ function renderTopBars(container, totalEl, items, totalMs) {
     for (const b of item.browsers || []) {
       tip += `<div class="tt-row">${escHtml(b.browser)} · ${fmtDur(b.ms)}</div>`;
     }
-    tip += `<div class="tt-row">${fmtDur(item.ms)} · ${totalMs > 0 ? Math.round((item.ms / totalMs) * 100) : 0}% of active</div>`;
+    tip += `<div class="tt-row">${fmtDur(item.ms)} · ${totalMs > 0 ? Math.round((item.ms / totalMs) * 100) : 0}% of ${unit}</div>`;
     row.dataset.tip = tip;
     row.innerHTML =
       `<span class="bar-swatch" style="background:${color};color:${color}"></span>` +
@@ -908,19 +940,45 @@ function renderTopBars(container, totalEl, items, totalMs) {
 // Timeline band (div segments + adaptive tick labels)
 // ---------------------------------------------------------------------------
 
-function renderTimelineBand(container, hoursEl, summaryEl, segs, start, end) {
+/** Sequential day band + optional media lane. `mediaEl` (optional) is the
+ *  time-positioned lane BELOW the band: playback blocks placed at their true
+ *  start/span so overlapping sessions render honestly (the flex strip clips
+ *  them at 100%). The lane hides itself when the range has no media segments
+ *  (older servers never emit type "media" → lane stays hidden). */
+function renderTimelineBand(container, hoursEl, summaryEl, segs, start, end, mediaEl) {
   container.innerHTML = "";
   hoursEl.innerHTML = "";
   const span = Math.max(1, end - start);
 
   let activeMs = 0;
   let idleMs = 0;
+  let mediaMs = 0;
+  let mediaCount = 0;
+  if (mediaEl) mediaEl.innerHTML = "";
+
   segs.forEach((s, idx) => {
     const a = Math.max(s.start_ms, start);
     const b = Math.min(s.end_ms, end);
     if (b <= a) return;
     const dur = b - a;
     if (s.type === "idle") idleMs += dur; else activeMs += dur;
+
+    // Media lane: same clamping/percentage math as the main band segments and
+    // hour ticks (position = (x - start) / span), so the lane lines up with
+    // both. Segments stay in the main lane too (unchanged sequential strip).
+    if (s.type === "media" && mediaEl) {
+      mediaCount += 1;
+      mediaMs += dur;
+      const mseg = document.createElement("div");
+      mseg.className = "timeline-media-seg";
+      mseg.style.left = `${((a - start) / span) * 100}%`;
+      mseg.style.width = `${(dur / span) * 100}%`;
+      mseg.dataset.tip =
+        `<div class="tt-title"><span class="tt-dot" style="background:${MEDIA_COLOR}"></span>${escHtml(s.name)}</div>` +
+        `<div class="tt-row">${fmtClock(s.start_ms)} – ${fmtClock(s.end_ms)}</div>` +
+        `<div class="tt-row">${fmtDur(dur)} · media playback</div>`;
+      mediaEl.appendChild(mseg);
+    }
 
     const color = s.type === "idle" ? IDLE_COLOR : s.color;
     const div = document.createElement("div");
@@ -934,6 +992,9 @@ function renderTimelineBand(container, hoursEl, summaryEl, segs, start, end) {
       `<div class="tt-row">${fmtDur(dur)} · ${s.type}</div>`;
     container.appendChild(div);
   });
+
+  // Empty media lane → hide it (no empty box under the band).
+  if (mediaEl) mediaEl.hidden = mediaCount === 0;
 
   // Tick labels: hour steps for day-scale ranges, day steps beyond that.
   // Hours/days are computed at the SELECTED tz offset (start is its local midnight).
@@ -963,8 +1024,11 @@ function renderTimelineBand(container, hoursEl, summaryEl, segs, start, end) {
   }
 
   if (summaryEl) {
+    // Media count/duration term only when playback actually happened (media
+    // time is part of "active" — the term makes the split visible).
+    const mediaTerm = mediaCount ? ` · ${mediaCount} media · ${fmtDur(mediaMs)}` : "";
     summaryEl.textContent = segs.length
-      ? `${segs.length} activities · ${fmtDur(activeMs)} active · ${fmtDur(idleMs)} idle`
+      ? `${segs.length} activities · ${fmtDur(activeMs)} active · ${fmtDur(idleMs)} idle${mediaTerm}`
       : "No activity recorded for this range.";
   }
 }
@@ -1037,10 +1101,23 @@ function renderInsights(ins) {
     .map((c) => `<span class="cat-chip" style="--cat-color:${escHtml(c.color)}">${escHtml(c.name)} · ${fmtDurShort(c.ms)}</span>`)
     .join(" ");
 
+  // Top media playback sessions (top_media — optional): the section is skipped
+  // entirely on older servers / when nothing played, so no empty "—" block.
+  const mediaChips = (Array.isArray(ins.top_media) ? ins.top_media : [])
+    .map((m) => `<span class="media-chip">${escHtml(mediaRowLabel(m))} · ${fmtDurShort(m.ms ?? 0)}</span>`)
+    .join(" ");
+  const mediaSection = mediaChips
+    ? `<div>
+      <span class="k muted" style="font-size:12px">Top media</span>
+      <div class="focus-hours">${mediaChips}</div>
+    </div>`
+    : "";
+
   box.innerHTML = `
     <div class="insight-grid">
       <div class="insight-item"><span class="k">Active</span><span class="v">${fmtDur(t.tracked_ms)}</span>${deltaHtml(deltas.tracked_ms)}</div>
       <div class="insight-item"><span class="k">Idle</span><span class="v">${fmtDur(t.idle_ms)}</span>${deltaHtml(deltas.idle_ms)}</div>
+      <div class="insight-item"><span class="k">Media</span><span class="v">${fmtDur(t.media_ms ?? null)}</span>${deltaHtml(deltas.media_ms)}</div>
       <div class="insight-item"><span class="k">Days tracked</span><span class="v">${t.days_tracked ?? 0}</span><span class="muted" style="font-size:12px">this week</span></div>
     </div>
     <div>
@@ -1051,6 +1128,7 @@ function renderInsights(ins) {
       <span class="k muted" style="font-size:12px">Top categories</span>
       <div class="focus-hours">${catChips || '<span class="muted" style="font-size:13px">—</span>'}</div>
     </div>
+    ${mediaSection}
     <div class="insight-item"><span class="k">Distracting time (rules marked distracting)</span><span class="v">${fmtDur(ins.distraction_ms)}</span></div>
   `;
 }
@@ -1084,6 +1162,47 @@ function heroFallbackDetail(cur) {
     if (ms > bestMs) { bestMs = ms; best = detail; } // most tracked ms wins
   }
   return best;
+}
+
+/** Elapsed ms for a /current.media session: the server-capped duration at
+ *  fetch time plus the local delta since the response arrived, so the chip
+ *  ticks smoothly between 5 s polls (same softening idea as the hero timer). */
+function mediaChipElapsed(c) {
+  const m = c && c.media;
+  if (!m || typeof m !== "object") return 0;
+  const base = Number(m.duration_ms) || 0;
+  // currentAt is 0 until the first /current lands — no delta then.
+  const delta = state.currentAt ? Math.max(0, Date.now() - state.currentAt) : 0;
+  return base + delta;
+}
+
+/** "Now playing" chip: the ADDITIVE media session from /current.media — shown
+ *  alongside the browsing/app entry, never replacing it. Hidden when the field
+ *  is absent (older servers / no running session) so nothing renders stale. */
+function renderMediaChip(c) {
+  const chip = $("hero-media");
+  if (!chip) return;
+  const m = c && c.media;
+  if (!m || typeof m !== "object") {
+    chip.hidden = true;
+    chip.textContent = "";
+    chip.removeAttribute("data-tip");
+    return;
+  }
+  const title = String(m.title || "").trim();
+  const site = String(m.site || "").trim();
+  const label = title || site || "Media";
+  const parts = [label];
+  if (site && site !== label) parts.push(site);
+  parts.push(fmtDur(mediaChipElapsed(c)));
+  chip.hidden = false;
+  chip.textContent = parts.join(" · ");
+  const meta = [String(m.platform || "").trim(), String(m.media_type || "").trim()].filter(Boolean).join(" · ");
+  chip.dataset.tip =
+    `<div class="tt-title"><span class="tt-dot" style="background:${MEDIA_COLOR}"></span>${escHtml(label)}</div>` +
+    (site ? `<div class="tt-row">${escHtml(site)}</div>` : "") +
+    (meta ? `<div class="tt-row">${escHtml(meta)}</div>` : "") +
+    `<div class="tt-row">playing ${fmtDur(mediaChipElapsed(c))}</div>`;
 }
 
 async function pollCurrent(force = false) {
@@ -1139,6 +1258,14 @@ function renderHero(c) {
       kind = "Website";
       sub = c.title || c.url || c.domain || "";
       color = rule ? rule.color : entityColor(site);
+    } else if (c.type === "media") {
+      // Media MAIN entry: the latest tracked event IS a playback session
+      // (server maps the media bucket to type "media"). The additive
+      // /current.media chip is separate — it may be absent (session ended).
+      name = String(c.title || "").trim() || String(c.site || "").trim() || "Media";
+      kind = "Media";
+      sub = String(c.site || "").trim() || String(c.domain || "").trim();
+      color = rule ? rule.color : MEDIA_COLOR;
     } else {
       // App activities use data.app — the SAME field top-apps aggregates, so
       // the hero name and the top-apps name always agree.
@@ -1163,6 +1290,7 @@ function renderHero(c) {
   kindEl.className = `chip${kind === "—" ? " chip-muted" : ""}`;
   nameEl.textContent = name;
   subEl.textContent = sub;
+  renderMediaChip(c);
 
   if (catName) {
     catEl.hidden = false;
@@ -1173,8 +1301,9 @@ function renderHero(c) {
   }
   devEl.textContent = c && c.device ? `device ${c.device.slice(0, 8)}` : "";
 
+  const playing = c && c.media && String(c.media.title || "").trim();
   card.setAttribute("aria-label",
-    `Current activity: ${name}${catName ? `, category ${catName}` : ""}${c && c.browser ? `, browser ${c.browser}` : ""}. Elapsed timer below; ring shows the share of the selected period that is active (idle excluded).`);
+    `Current activity: ${name}${catName ? `, category ${catName}` : ""}${c && c.browser ? `, browser ${c.browser}` : ""}${playing ? `, now playing ${playing}` : ""}. Elapsed timer below; ring shows the share of the selected period that is active (idle excluded).`);
 
   updateRing();
   tickTimer();
@@ -1194,6 +1323,9 @@ function updateRing() {
 }
 
 function tickTimer() {
+  // "Now playing" elapsed ticks too — media keeps playing while the main
+  // entry is idle/null, so this runs before the main timer's early return.
+  renderMediaChip(state.current);
   const c = state.current;
   const el = $("hero-timer");
   if (!c || !c.type || c.since_ms == null) {
@@ -1412,18 +1544,22 @@ async function loadAnalyticsTimeline() {
     const r = await api(`/api/v2/timeline${qs({ start_ms: start, end_ms: end, device: f.device || undefined, category: f.category || undefined, browser: f.browser || undefined, detail_kind: f.detail || undefined })}`);
     state.cache.atimeline = { segs: r.intervals || [], start: r.start_ms, end: r.end_ms };
     scheduleChart($("analytics-timeline"), () => renderTimelineBand($("analytics-timeline"), $("analytics-timeline-hours"), $("analytics-timeline-summary"),
-      filterSegments(r.intervals || []), r.start_ms, r.end_ms));
+      filterSegments(r.intervals || []), r.start_ms, r.end_ms, $("analytics-timeline-media")));
   } catch (e) {
     if (e.status !== 401) toast(e.message, true);
   }
 }
 
-/** Client-side app/site/keyword filter over timeline segments (name match). */
+/** Client-side app/site/keyword filter over timeline segments (name match).
+ *  Media segments carry no app/site dimension on the wire, so they survive the
+ *  app/site filters (the media lane must not vanish under an unrelated filter)
+ *  and match the keyword search by title — like every other segment type. */
 function filterSegments(segs) {
   const f = state.filters;
   if (!f.app && !f.site && !f.q) return segs;
   return segs.filter((s) => {
     const n = String(s.name).toLowerCase();
+    if (s.type === "media") return !f.q || n.includes(f.q.toLowerCase());
     if (f.app && !(s.type === "app" && n === f.app.toLowerCase())) return false;
     if (f.site && !(s.type === "browser" && n === f.site.toLowerCase())) return false;
     if (f.q && !n.includes(f.q.toLowerCase())) return false;
@@ -2400,7 +2536,7 @@ async function loadOverviewDataOnly() {
     state.cache.overviewSummary = summary;
     state.cache.timeline = { segs: summary.timeline || [], start: summary.start_ms, end: summary.end_ms };
     renderStats(summary);
-    scheduleChart($("timeline-band"), () => renderTimelineBand($("timeline-band"), $("timeline-hours"), $("timeline-summary"), summary.timeline || [], summary.start_ms, summary.end_ms));
+    scheduleChart($("timeline-band"), () => renderTimelineBand($("timeline-band"), $("timeline-hours"), $("timeline-summary"), summary.timeline || [], summary.start_ms, summary.end_ms, $("timeline-media")));
     updateRing();
   } catch { /* offline handling already done */ }
 }
