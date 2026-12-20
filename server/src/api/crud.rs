@@ -519,12 +519,15 @@ pub async fn goals_progress(
     let last_seen = state.db.device_last_seen(principal.user_id)?;
     let rows = crate::api::analytics::extend_open_segments(rows, now, end, &last_seen);
     let rules = crate::api::analytics::load_rules(&state.db, principal.user_id)?;
-    let idle = crate::api::analytics::idle_intervals_from(&rows);
+    // §21.2(b): goals use the SAME idle book as the summary — afk idle + per-device
+    // reporting gaps — so a "total" goal still equals the summary's tracked ms.
+    let idle_threshold_ms = settings.idle_threshold_secs.saturating_mul(1000);
+    let book = crate::api::analytics::IdleBook::new(&rows, start, end, idle_threshold_ms);
     let web_by_device: HashMap<String, Vec<(i64, i64)>> = crate::api::analytics::web_intervals_by_device(&rows);
 
     let mut out = Vec::with_capacity(goals.len());
     for g in &goals {
-        let current_ms = goal_current_ms(&rows, &rules, &idle, &web_by_device, g, offset);
+        let current_ms = goal_current_ms(&rows, &rules, &book, &web_by_device, g, offset);
         let pct = if g.target_ms > 0 { (current_ms as f64 / g.target_ms as f64) * 100.0 } else { 0.0 };
         let hit = if g.direction == "more" { current_ms >= g.target_ms } else { current_ms <= g.target_ms };
         out.push(json!({
@@ -548,7 +551,7 @@ pub async fn goals_progress(
 fn goal_current_ms(
     rows: &[crate::db::EventRow],
     rules: &[CategoryRule],
-    idle: &[(i64, i64)],
+    book: &crate::api::analytics::IdleBook,
     web_by_device: &HashMap<String, Vec<(i64, i64)>>,
     g: &crate::db::GoalRow,
     offset_ms: i64,
@@ -558,7 +561,7 @@ fn goal_current_ms(
         if row.bucket_id == BUCKET_AFK {
             continue; // afk idle / not-idle rows never count toward goals
         }
-        for (s, e) in crate::api::analytics::effective_intervals(row, idle, web_by_device) {
+        for (s, e) in crate::api::analytics::effective_intervals(row, book, web_by_device) {
             if !schedule_ok(g.schedule.as_deref(), s, offset_ms) {
                 continue; // piece outside the goal's schedule window
             }

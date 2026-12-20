@@ -242,6 +242,99 @@ fn idle_union_ms(idle: &[(i64, i64)]) -> i64 {
 }
 
 // ---------------------------------------------------------------------------
+// §21.2(b) — reporting gaps as IDLE
+// ---------------------------------------------------------------------------
+
+/// Idle bookkeeping for one query range.
+///
+/// - `afk`: the merged afk "idle" intervals across ALL devices (the existing
+///   clipping source — unchanged behavior).
+/// - `gaps`: synthesized IDLE intervals for each device's REPORTING GAPS —
+///   spans where the device sent no events at all and the span is longer than
+///   the idle threshold (plan §21.2: "treat a reporting gap as idle in
+///   analytics"). Kept PER DEVICE so one device's offline span never clips
+///   another device's active rows; `idle_ms` still reports the merged union.
+#[derive(Debug, Default, Clone)]
+pub(crate) struct IdleBook {
+    afk: Vec<(i64, i64)>,
+    gaps: HashMap<String, Vec<(i64, i64)>>,
+}
+
+impl IdleBook {
+    /// Build from already-extended, range-clipped rows + the idle threshold (ms).
+    pub(crate) fn new(rows: &[EventRow], range_start: i64, range_end: i64, idle_threshold_ms: i64) -> Self {
+        Self {
+            afk: idle_intervals_from(rows),
+            gaps: gap_idle_by_device(rows, range_start, range_end, idle_threshold_ms),
+        }
+    }
+
+    /// Total idle ms = merged union of the afk idle intervals + every device's
+    /// gap-idle spans (gaps and afk idle are disjoint by construction, so this
+    /// is the full "unattended" picture for the range).
+    fn idle_ms(&self) -> i64 {
+        let mut all = self.afk.clone();
+        for g in self.gaps.values() {
+            all.extend_from_slice(g);
+        }
+        idle_union_ms(&merge_intervals(all))
+    }
+
+    /// Exclusion intervals for ONE row: the afk union PLUS this row's own
+    /// device's gap-idle spans (never another device's gaps).
+    fn excl_for(&self, device_id: &str) -> Vec<(i64, i64)> {
+        let mut v = self.afk.clone();
+        if let Some(g) = self.gaps.get(device_id) {
+            v.extend_from_slice(g);
+        }
+        v
+    }
+}
+
+/// Per-device reporting gaps (> `idle_threshold_ms`) as idle intervals. Rows
+/// are already clipped to [range_start, range_end] and open segments extended,
+/// so a device's "reporting stream" is the union of its event intervals. A
+/// REPORTING GAP is a span between two consecutive coverage intervals of the
+/// SAME device with no events in between and length > the threshold: the device
+/// demonstrably reported before AND after the span, so it was not reporting
+/// during it → IDLE for that device (plan §21.2).
+///
+/// Leading (before the first coverage) and trailing (after the last coverage)
+/// spans are deliberately NOT synthesized: the range boundary is a query
+/// artifact, not a reporting event, and a trailing span is indistinguishable
+/// from a live-but-stationary device (which emits nothing while stable). Only
+/// bracketed gaps — the off→on case — are idle. Returns a sorted, disjoint gap
+/// list per device; devices with no qualifying gap are absent. Pure — tested.
+pub(crate) fn gap_idle_by_device(
+    rows: &[EventRow],
+    _range_start: i64,
+    _range_end: i64,
+    idle_threshold_ms: i64,
+) -> HashMap<String, Vec<(i64, i64)>> {
+    let mut per_device: HashMap<String, Vec<(i64, i64)>> = HashMap::new();
+    for r in rows {
+        per_device.entry(r.device_id.clone()).or_default().push((r.starttime_ms, r.endtime_ms));
+    }
+    let mut gaps = HashMap::new();
+    for (device, spans) in per_device {
+        let merged = merge_intervals(spans);
+        let mut list: Vec<(i64, i64)> = Vec::new();
+        // Gap between consecutive disjoint coverage spans.
+        for w in merged.windows(2) {
+            let gap_start = w[0].1;
+            let gap_end = w[1].0;
+            if gap_end > gap_start && gap_end - gap_start > idle_threshold_ms {
+                list.push((gap_start, gap_end));
+            }
+        }
+        if !list.is_empty() {
+            gaps.insert(device, list);
+        }
+    }
+    gaps
+}
+
+// ---------------------------------------------------------------------------
 // Browser cancel-out (§18 parity, query-time — works for historical data)
 // ---------------------------------------------------------------------------
 
@@ -264,16 +357,17 @@ pub(crate) fn web_intervals_by_device(rows: &[EventRow]) -> HashMap<String, Vec<
     raw
 }
 
-/// Effective (counted) sub-intervals of a row: idle overlaps are always removed;
+/// Effective (counted) sub-intervals of a row: idle overlaps are always removed
+/// (afk union + this row's OWN device's reporting-gap idle spans), and
 /// browser-exe WINDOW rows additionally have their same-device web intervals
 /// removed (cancel-out — see [`web_intervals_by_device`]). Web/afk rows only
 /// lose idle overlap.
 pub(crate) fn effective_intervals(
     row: &EventRow,
-    idle: &[(i64, i64)],
+    book: &IdleBook,
     web_by_device: &HashMap<String, Vec<(i64, i64)>>,
 ) -> Vec<(i64, i64)> {
-    let mut excl: Vec<(i64, i64)> = idle.to_vec();
+    let mut excl: Vec<(i64, i64)> = book.excl_for(&row.device_id);
     if row.bucket_id == BUCKET_WINDOW {
         let app = row.data.get("app").and_then(Value::as_str).unwrap_or("");
         let exe = row.data.get("exe").and_then(Value::as_str).unwrap_or("");
@@ -291,8 +385,8 @@ pub(crate) fn effective_intervals(
 }
 
 /// Sum of effective sub-interval lengths (active ms after idle + cancel-out).
-pub(crate) fn effective_ms(row: &EventRow, idle: &[(i64, i64)], web_by_device: &HashMap<String, Vec<(i64, i64)>>) -> i64 {
-    effective_intervals(row, idle, web_by_device)
+pub(crate) fn effective_ms(row: &EventRow, book: &IdleBook, web_by_device: &HashMap<String, Vec<(i64, i64)>>) -> i64 {
+    effective_intervals(row, book, web_by_device)
         .iter()
         .map(|(s, e)| e - s)
         .sum()
@@ -354,7 +448,7 @@ struct RowAgg {
 fn aggregate_rows(
     rows: &[EventRow],
     rules: &[CategoryRule],
-    idle: &[(i64, i64)],
+    book: &IdleBook,
     web_by_device: &HashMap<String, Vec<(i64, i64)>>,
 ) -> RowAgg {
     let mut total = 0i64;
@@ -370,7 +464,7 @@ fn aggregate_rows(
             // Idle is accounted once via the merged union below (not per row).
             Some(Activity::Idle) => {}
             Some(Activity::App(name)) => {
-                let dur = effective_ms(row, idle, web_by_device);
+                let dur = effective_ms(row, book, web_by_device);
                 if dur <= 0 {
                     continue;
                 }
@@ -380,7 +474,7 @@ fn aggregate_rows(
                 *cats.entry(category_name(rules, row)).or_insert(0) += dur;
             }
             Some(Activity::Browser(name)) => {
-                let dur = effective_ms(row, idle, web_by_device);
+                let dur = effective_ms(row, book, web_by_device);
                 if dur <= 0 {
                     continue;
                 }
@@ -424,7 +518,7 @@ fn aggregate_rows(
     let mut by_category: Vec<(String, i64)> = cats.into_iter().collect();
     by_category.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
 
-    RowAgg { total_ms: total, idle_ms: idle_union_ms(idle), by_app, by_site, by_browser, by_device, by_category }
+    RowAgg { total_ms: total, idle_ms: book.idle_ms(), by_app, by_site, by_browser, by_device, by_category }
 }
 
 /// Apply summary filters (category/app/site/browser/detail_kind/q) to rows.
@@ -522,7 +616,7 @@ fn build_timeline(
     rows: &[EventRow],
     rules: &[CategoryRule],
     bucket_filter: Option<&str>,
-    idle: &[(i64, i64)],
+    book: &IdleBook,
     web_by_device: &HashMap<String, Vec<(i64, i64)>>,
 ) -> Vec<Segment> {
     let mut raw: Vec<(i64, i64, String, String, String)> = Vec::new(); // start,end,kind,name,color
@@ -553,11 +647,22 @@ fn build_timeline(
                 raw.push((row.starttime_ms, row.endtime_ms, kind.to_string(), name, color));
             }
         } else {
-            // Active rows: idle overlaps become gaps; browser-exe rows also lose
-            // their same-device web overlap (cancel-out).
-            for (s, e) in effective_intervals(row, idle, web_by_device) {
+            // Active rows: idle overlaps (afk + own-device reporting gaps) become
+            // gaps; browser-exe rows also lose their same-device web overlap
+            // (cancel-out).
+            for (s, e) in effective_intervals(row, book, web_by_device) {
                 raw.push((s, e, kind.to_string(), name.clone(), color.clone()));
             }
+        }
+    }
+
+    // §21.2(b): reporting gaps render as muted IDLE segments too, so the band
+    // shows the off→on gap as idle rather than an unexplained blank. Gaps are
+    // device-level (not bucket rows), so they render regardless of bucket_filter;
+    // the merge step below folds them into adjacent idle segments.
+    for gaps in book.gaps.values() {
+        for &(s, e) in gaps {
+            raw.push((s, e, "idle".to_string(), "Idle".to_string(), IDLE_COLOR.to_string()));
         }
     }
 
@@ -751,6 +856,29 @@ pub async fn current(
     // the generic browser app (browser time counted once, as web).
     let active = preferred_active(&rows, active);
 
+    // §21.2 — OFFLINE DEVICE IS IDLE, NOT A STALE CARD: a device that stopped
+    // reporting more than the idle threshold ago is offline. Its stale rows are
+    // not "current activity" — report idle (since its last report) instead of a
+    // frozen multi-hour app card that keeps the hero timer guessing. This is the
+    // /current mirror of the analytics reporting-gap-as-idle rule.
+    let settings = state.db.get_settings(principal.user_id)?;
+    let idle_threshold_ms = settings.idle_threshold_secs.saturating_mul(1000);
+    let report_device = active
+        .map(|a| a.device_id.clone())
+        .or_else(|| afk_latest.map(|a| a.device_id.clone()));
+    if let Some(dev) = report_device {
+        let ls = last_seen_or(now, &last_seen, &dev);
+        if now.saturating_sub(ls) > idle_threshold_ms {
+            return Ok(Json(json!({
+                "type": "idle", "app": null, "title": null, "url": null, "domain": null, "site": null,
+                "detail": null, "detail_kind": null, "browser": null,
+                // Idle since the device's last report; duration = offline span.
+                "since_ms": ls, "duration_ms": now.saturating_sub(ls),
+                "open": false, "device": dev,
+            })));
+        }
+    }
+
     // Idle wins when the latest afk event is "idle" AND its interval overlaps
     // the latest activity (or there is no activity) — an app segment overlapping
     // idle is reported as idle, not active.
@@ -859,17 +987,20 @@ pub async fn summary(
     // cancel-out source (web intervals per device) is computed from the UNFILTERED
     // rows so filtering never changes what gets cancelled. Open (dur-0) segments
     // are extended first (§20.1 S1) so the idle union + totals see live activity.
+    // §21.2(b): reporting gaps beyond the idle threshold fold into the idle union
+    // as IDLE, so an off→on gap is shown as idle instead of vanishing.
     let now = timeutil::now_ms();
+    let idle_threshold_ms = settings.idle_threshold_secs.saturating_mul(1000);
     let rows = state.db.events_in_range(principal.user_id, start, end, device)?;
     let last_seen = state.db.device_last_seen(principal.user_id)?;
     let rows = extend_open_segments(rows, now, end, &last_seen);
-    let idle = idle_intervals_from(&rows);
+    let book = IdleBook::new(&rows, start, end, idle_threshold_ms);
     let web_by_device = web_intervals_by_device(&rows);
 
     let filtered_path =
         q.category.is_some() || q.app.is_some() || q.site.is_some() || q.q.is_some() || q.browser.is_some() || q.detail_kind.is_some();
     let rows = if filtered_path { apply_filters(rows, &rules, &q) } else { rows };
-    let agg = aggregate_rows(&rows, &rules, &idle, &web_by_device);
+    let agg = aggregate_rows(&rows, &rules, &book, &web_by_device);
 
     let devices = state.db.list_devices(principal.user_id)?;
     let host: HashMap<String, String> = devices
@@ -882,7 +1013,7 @@ pub async fn summary(
         .map(|(id, ms)| json!({ "id": id, "hostname": host.get(id).cloned().unwrap_or_else(|| id.clone()), "ms": ms }))
         .collect();
 
-    let timeline = build_timeline(&rows, &rules, None, &idle, &web_by_device);
+    let timeline = build_timeline(&rows, &rules, None, &book, &web_by_device);
     Ok(Json(summary_json(
         start, end, &agg.by_app, &agg.by_site, &agg.by_browser, &agg.by_category,
         &agg.total_ms, &agg.idle_ms, &devices_json, &timeline, &rules,
@@ -943,10 +1074,11 @@ pub async fn timeline(
     let (start, end) = crate::api::resolve_range(q.start_ms, q.end_ms, settings.day_start_hour, offset)?;
     let rules = load_rules(&state.db, principal.user_id)?;
     let now = timeutil::now_ms();
+    let idle_threshold_ms = settings.idle_threshold_secs.saturating_mul(1000);
     let rows = state.db.events_in_range(principal.user_id, start, end, q.device.as_deref())?;
     let last_seen = state.db.device_last_seen(principal.user_id)?;
     let mut rows = extend_open_segments(rows, now, end, &last_seen);
-    let idle = idle_intervals_from(&rows);
+    let book = IdleBook::new(&rows, start, end, idle_threshold_ms);
     // Cancel-out source from UNFILTERED rows (filters never change cancellations).
     let web_by_device = web_intervals_by_device(&rows);
 
@@ -960,7 +1092,7 @@ pub async fn timeline(
         rows.retain(|r| row_matches_detail_kind(r, kf));
     }
 
-    let segments = build_timeline(&rows, &rules, q.bucket.as_deref(), &idle, &web_by_device);
+    let segments = build_timeline(&rows, &rules, q.bucket.as_deref(), &book, &web_by_device);
     Ok(Json(json!({ "start_ms": start, "end_ms": end, "intervals": segments.iter().map(segment_json).collect::<Vec<_>>() })))
 }
 
@@ -981,10 +1113,11 @@ pub async fn daily(
     let h = settings.day_start_hour;
     let rules = load_rules(&state.db, principal.user_id)?;
     let now = timeutil::now_ms();
+    let idle_threshold_ms = settings.idle_threshold_secs.saturating_mul(1000);
     let rows = state.db.events_in_range(principal.user_id, start, end, q.device.as_deref())?;
     let last_seen = state.db.device_last_seen(principal.user_id)?;
     let mut rows = extend_open_segments(rows, now, end, &last_seen);
-    let idle = idle_intervals_from(&rows);
+    let book = IdleBook::new(&rows, start, end, idle_threshold_ms);
     let web_by_device = web_intervals_by_device(&rows);
     // §20.1 S5: the `category` param is HONORED here (the UI sends it) — rows
     // outside the category drop out before day bucketing.
@@ -1008,7 +1141,7 @@ pub async fn daily(
             continue;
         }
         let cat = category_name(&rules, row);
-        for (s, e) in effective_intervals(row, &idle, &web_by_device) {
+        for (s, e) in effective_intervals(row, &book, &web_by_device) {
             let mut cursor = s;
             while cursor < e {
                 let idx = timeutil::shifted_day_index(cursor, offset, h);
@@ -1065,10 +1198,11 @@ pub async fn heatmap(
     // browser-exe rows cancelled against same-device web events), pieces are
     // split at shifted-day boundaries (same partition as `shifted_day_index`).
     let now = timeutil::now_ms();
+    let idle_threshold_ms = settings.idle_threshold_secs.saturating_mul(1000);
     let rows = state.db.events_in_range(principal.user_id, start, end, q.device.as_deref())?;
     let last_seen = state.db.device_last_seen(principal.user_id)?;
     let mut rows = extend_open_segments(rows, now, end, &last_seen);
-    let idle = idle_intervals_from(&rows);
+    let book = IdleBook::new(&rows, start, end, idle_threshold_ms);
     let web_by_device = web_intervals_by_device(&rows);
     if let Some(bf) = q.browser.as_deref() {
         rows.retain(|r| row_matches_browser(r, bf));
@@ -1081,7 +1215,7 @@ pub async fn heatmap(
         if !is_active_bucket(&row.bucket_id) {
             continue;
         }
-        for (s, e) in effective_intervals(row, &idle, &web_by_device) {
+        for (s, e) in effective_intervals(row, &book, &web_by_device) {
             let mut cursor = s;
             while cursor < e {
                 let idx = timeutil::shifted_day_index(cursor, offset, h);
@@ -1124,10 +1258,11 @@ pub async fn sunburst(
     let (start, end) = crate::api::resolve_range(q.start_ms, q.end_ms, settings.day_start_hour, offset)?;
     let rules = load_rules(&state.db, principal.user_id)?;
     let now = timeutil::now_ms();
+    let idle_threshold_ms = settings.idle_threshold_secs.saturating_mul(1000);
     let rows = state.db.events_in_range(principal.user_id, start, end, q.device.as_deref())?;
     let last_seen = state.db.device_last_seen(principal.user_id)?;
     let mut rows = extend_open_segments(rows, now, end, &last_seen);
-    let idle = idle_intervals_from(&rows);
+    let book = IdleBook::new(&rows, start, end, idle_threshold_ms);
     let web_by_device = web_intervals_by_device(&rows);
     if let Some(bf) = q.browser.as_deref() {
         rows.retain(|r| row_matches_browser(r, bf));
@@ -1149,7 +1284,7 @@ pub async fn sunburst(
         }
         // ACTIVE ms only — idle overlap excluded; browser-exe rows also cancelled
         // against same-device web intervals (cancel-out).
-        let dur = effective_ms(row, &idle, &web_by_device);
+        let dur = effective_ms(row, &book, &web_by_device);
         if dur <= 0 {
             continue;
         }
@@ -1201,10 +1336,11 @@ pub async fn trends(
     let (start, end) = crate::api::resolve_range(q.start_ms, q.end_ms, settings.day_start_hour, offset)?;
     let rules = load_rules(&state.db, principal.user_id)?;
     let now = timeutil::now_ms();
+    let idle_threshold_ms = settings.idle_threshold_secs.saturating_mul(1000);
     let rows = state.db.events_in_range(principal.user_id, start, end, q.device.as_deref())?;
     let last_seen = state.db.device_last_seen(principal.user_id)?;
     let mut rows = extend_open_segments(rows, now, end, &last_seen);
-    let idle = idle_intervals_from(&rows);
+    let book = IdleBook::new(&rows, start, end, idle_threshold_ms);
     let web_by_device = web_intervals_by_device(&rows);
     // §20.1 S5: the `category` param is HONORED here (the UI sends it).
     if let Some(cf) = q.category.as_deref() {
@@ -1249,7 +1385,7 @@ pub async fn trends(
             continue;
         }
         let cat = category_name(&rules, row);
-        for (s, e) in effective_intervals(row, &idle, &web_by_device) {
+        for (s, e) in effective_intervals(row, &book, &web_by_device) {
             let mut cursor = s;
             while cursor < e {
                 let ps = period_of(cursor);
@@ -1365,7 +1501,7 @@ pub async fn export(
             None => ("afk", String::new()), // afk not-idle: keep in exports, unlabeled
         };
         let cat = categorize(&rules, &row.data).map(|r| r.name.clone()).unwrap_or_default();
-        for (s, e) in effective_intervals(row, &[], &web_by_device) {
+        for (s, e) in effective_intervals(row, &IdleBook::default(), &web_by_device) {
             row_objs.push(json!({
                 "date": timeutil::local_date_str(s, offset),
                 "start_ms": s,
@@ -1487,13 +1623,15 @@ pub async fn insights_weekly(
     );
 
     // ACTIVE-clipped totals for this week and the previous one (idle clipping +
-    // browser-exe cancel-out against same-device web intervals).
-    let idle = idle_intervals_from(&rows);
-    let prev_idle = idle_intervals_from(&prev_rows);
+    // browser-exe cancel-out against same-device web intervals). §21.2(b):
+    // reporting gaps fold into each week's idle union as IDLE.
+    let idle_threshold_ms = settings.idle_threshold_secs.saturating_mul(1000);
+    let book = IdleBook::new(&rows, ws, we, idle_threshold_ms);
+    let prev_book = IdleBook::new(&prev_rows, ws - 7 * timeutil::DAY_MS, ws, idle_threshold_ms);
     let web_by_device = web_intervals_by_device(&rows);
     let prev_web_by_device = web_intervals_by_device(&prev_rows);
-    let agg = aggregate_rows(&rows, &rules, &idle, &web_by_device);
-    let prev_agg = aggregate_rows(&prev_rows, &rules, &prev_idle, &prev_web_by_device);
+    let agg = aggregate_rows(&rows, &rules, &book, &web_by_device);
+    let prev_agg = aggregate_rows(&prev_rows, &rules, &prev_book, &prev_web_by_device);
 
     // Days tracked + best focus hours (local hour-of-day over ACTIVE ms:
     // idle overlaps clipped out per piece, browser-exe rows cancelled).
@@ -1506,7 +1644,7 @@ pub async fn insights_weekly(
         }
         let distracting = categorize(&rules, &row.data)
             .is_some_and(|rule| rule.productivity.as_deref() == Some("distracting"));
-        for (s, e) in effective_intervals(row, &idle, &web_by_device) {
+        for (s, e) in effective_intervals(row, &book, &web_by_device) {
             let dur = e - s;
             // Shifted-day index so "days tracked" matches the day_start_hour
             // week boundary (§20.1 S14).
@@ -1712,7 +1850,7 @@ mod tests {
             row_on(BUCKET_WEB, 15_000, 20_000, "dev", json!({"domain": "twitter.com", "site": "X", "url": "https://twitter.com/explore"})),
             row_on(BUCKET_WEB, 12_000, 40_000, "dev", json!({"domain": "youtube.com", "site": "YouTube", "url": "https://youtube.com/watch?v=x"})),
         ];
-        let agg = aggregate_rows(&rows, &[], &[], &HashMap::new());
+        let agg = aggregate_rows(&rows, &[], &IdleBook::default(), &HashMap::new());
         // Every concurrent tab's time counts: 30 + 20 + 40.
         assert_eq!(agg.total_ms, 90_000);
         assert_eq!(agg.by_site.len(), 2, "one row per site");
@@ -1731,7 +1869,7 @@ mod tests {
             row_on(BUCKET_WEB, 10_000, 30_000, "dev", json!({"domain": "twitter.com", "site": "X", "url": "https://twitter.com/home"})),
             row_on(BUCKET_WEB, 15_000, 20_000, "dev", json!({"domain": "twitter.com", "site": "X", "url": "https://twitter.com/explore"})),
         ];
-        let segs = build_timeline(&rows, &[], None, &[], &HashMap::new());
+        let segs = build_timeline(&rows, &[], None, &IdleBook::default(), &HashMap::new());
         assert_eq!(segs.len(), 1, "overlapping same-site tabs render as ONE band segment");
         assert_eq!(segs[0].kind, "browser");
         assert_eq!(segs[0].name, "X");
@@ -1746,7 +1884,7 @@ mod tests {
         let rows = vec![
             row_on(BUCKET_WEB, 10_000, 30_000, "dev", json!({"domain": "youtube.com", "site": "YouTube", "url": "https://youtube.com/watch?v=x"})),
         ];
-        let agg = aggregate_rows(&rows, &[], &[], &HashMap::new());
+        let agg = aggregate_rows(&rows, &[], &IdleBook::default(), &HashMap::new());
         assert_eq!(agg.total_ms, 30_000);
         assert_eq!(agg.by_site[0].ms, 30_000);
     }
@@ -2009,6 +2147,77 @@ mod tests {
         let r3 = row_on(BUCKET_WINDOW, 5_000, 0, "gone", json!({"app": "Chrome"}));
         let rows3 = extend_open_segments(vec![r3], now, 20_000, &HashMap::new());
         assert_eq!(rows3[0].endtime_ms, 10_000);
+    }
+
+    // --- §21.2(b): reporting gaps as IDLE ----------------------------------
+
+    #[test]
+    fn gap_idle_flags_bounded_offline_gap() {
+        // Device reports [0,1000] and [10000,11000]; the 9 s span between them
+        // exceeds the 3 s threshold → idle [1000, 10000].
+        let rows = vec![
+            row_on(BUCKET_WINDOW, 0, 1_000, "dev", json!({"app": "A"})),
+            row_on(BUCKET_WINDOW, 10_000, 1_000, "dev", json!({"app": "B"})),
+        ];
+        let gaps = gap_idle_by_device(&rows, 0, 12_000, 3_000);
+        assert_eq!(gaps.get("dev"), Some(&vec![(1_000, 10_000)]));
+    }
+
+    #[test]
+    fn gap_idle_ignores_gaps_at_or_below_threshold() {
+        // 2 s gap ≤ 3 s threshold → continuous, not idle.
+        let rows = vec![
+            row_on(BUCKET_WINDOW, 0, 1_000, "dev", json!({"app": "A"})),
+            row_on(BUCKET_WINDOW, 3_000, 1_000, "dev", json!({"app": "B"})),
+        ];
+        let gaps = gap_idle_by_device(&rows, 0, 5_000, 3_000);
+        assert!(gaps.get("dev").is_none(), "a gap at/below the threshold is not idle");
+    }
+
+    #[test]
+    fn gap_idle_does_not_synthesize_leading_or_trailing_spans() {
+        // Leading (range starts before first coverage) and trailing (device's
+        // last coverage before range end) spans are query artifacts, NOT
+        // reporting gaps — a single coverage span produces NO idle gap even
+        // when the range extends far beyond it.
+        let rows = vec![row_on(BUCKET_WINDOW, 5_000, 1_000, "dev", json!({"app": "A"}))];
+        let gaps = gap_idle_by_device(&rows, 0, 100_000, 3_000);
+        assert!(gaps.get("dev").is_none(), "leading/trailing spans are not reporting gaps");
+    }
+
+    #[test]
+    fn gap_idle_is_per_device_and_never_cross_contaminates() {
+        // Two devices each bracketing their OWN offline gap: the idle span is
+        // attributed to the device that stopped reporting, never the other.
+        let rows = vec![
+            // dev-a: coverage [0,1000] then [20000,21000] → bounded gap [1000,20000].
+            row_on(BUCKET_WINDOW, 0, 1_000, "dev-a", json!({"app": "A"})),
+            row_on(BUCKET_WINDOW, 20_000, 1_000, "dev-a", json!({"app": "A2"})),
+            // dev-b: coverage [5000,6000] then [30000,31000] → bounded gap [6000,30000].
+            row_on(BUCKET_WINDOW, 5_000, 1_000, "dev-b", json!({"app": "B"})),
+            row_on(BUCKET_WINDOW, 30_000, 1_000, "dev-b", json!({"app": "B2"})),
+        ];
+        let gaps = gap_idle_by_device(&rows, 0, 40_000, 3_000);
+        assert_eq!(gaps.get("dev-a"), Some(&vec![(1_000, 20_000)]));
+        assert_eq!(gaps.get("dev-b"), Some(&vec![(6_000, 30_000)]));
+    }
+
+    #[test]
+    fn idle_book_idle_ms_merges_afk_idle_and_gap_idle() {
+        // afk idle [2000,3000] + reporting gap idle [3000,9000] → merged union
+        // [2000,9000] = 7000 ms of idle.
+        let rows = vec![
+            row_on(BUCKET_WINDOW, 0, 2_000, "dev", json!({"app": "A"})),
+            row_on(BUCKET_AFK, 2_000, 1_000, "dev", json!({"status": "idle"})),
+            row_on(BUCKET_WINDOW, 9_000, 1_000, "dev", json!({"app": "B"})),
+        ];
+        let book = IdleBook::new(&rows, 0, 11_000, 3_000);
+        assert_eq!(book.idle_ms(), 7_000);
+        // Clipping: a window row overlapping the gap loses that overlap.
+        let web = HashMap::new();
+        let win = row_on(BUCKET_WINDOW, 0, 2_000, "dev", json!({"app": "A"}));
+        // [0,2000] does not overlap idle [2000,9000] → untouched.
+        assert_eq!(effective_ms(&win, &book, &web), 2_000);
     }
 
     // --- §20.1 S16: CSV formula-injection guard ----------------------------
