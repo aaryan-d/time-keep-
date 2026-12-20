@@ -79,6 +79,19 @@
  *      source: document-wide a[href*="/@"] / a[href*="/channel/"] scans are removed,
  *      so a page with only sidebar anchors stays URL-only instead of stamping e.g.
  *      "Remcosoys Perspective" onto an xQc video; live streams report the video owner.
+ *  24. REBOOT FIX — browser restart with persisted previous-session state (session
+ *      storage cleared): the pre-restart segment closes CAPPED at last-alive + tail
+ *      (never a reboot-spanning duration the agent would merge into the old row) and
+ *      a FRESH segment opens at the current time — even when the session-restored tab
+ *      has the SAME tab id + url as the persisted state.
+ *  25. REBOOT FIX — tabs.onUpdated has NO tracked-tab guard: a navigation on a tab
+ *      with no open state (browser restart / navigated through an untrackable page
+ *      and back) is picked up promptly via the debounced sync pass — no 60 s alarm.
+ *  26. REBOOT FIX regression guard — a WORKER restart inside the SAME browser
+ *      session (boot marker intact) CONTINUES the segment (growing heartbeat, old
+ *      start): no close+reopen churn for the common Chromium worker-kill case.
+ *  27. REBOOT FIX with the agent DOWN at startup: no reboot-spanning event enters
+ *      the buffer; the replay after the agent returns keeps ORIGINAL timestamps.
  * No real network, no browser needed — pure Node.
  */
 
@@ -136,9 +149,15 @@ function check(name, cond, extra) {
  *  fallback read): array = Chrome per-frame shape, string = Firefox bare shape;
  *  undefined → the call rejects (fallback failure).
  *  `windowId` — id the stubbed windows.getLastFocused reports (E7 startup probe).
- *  `initialTab` — the tab tabs.query reports (default: example.com/start, id 1). */
-function loadBackground({ health = null, dom = null, executeScriptResult = undefined, windowId = 1, initialTab = null } = {}) {
+ *  `initialTab` — the tab tabs.query reports (default: example.com/start, id 1).
+ *  `sessionMarker` — storage.session boot marker state (REBOOT FIX): true (default)
+ *  = SAME browser session (worker/background restart — marker survives); false =
+ *  BROWSER restart (session storage cleared → marker absent → detectBrowserRestart
+ *  closes previous-session segments capped). */
+function loadBackground({ health = null, dom = null, executeScriptResult = undefined, windowId = 1, initialTab = null, sessionMarker = true } = {}) {
   const store = {}; // storage.local backing map
+  const sess = {};  // storage.session backing map (in-memory per browser session)
+  if (sessionMarker) sess.tt_boot = Date.now(); // same browser session (worker restart)
   const st = { health, paused: false, deviceDisabled: false, dom, focused: true, ingestFail: false, executeScriptResult, windowId, audibleTabs: [] }; // mutable server behaviour; `dom` = what the stubbed page DOM yields (null → nothing found); `audibleTabs` = tabs the stubbed tabs.query({audible:true}) reports (FIX 2)
   const calls = { fetch: [], alarms: [], executeScript: [], query: [] };
   let currentTab = initialTab || { id: 1, url: "https://example.com/start", title: "Start" };
@@ -176,6 +195,23 @@ function loadBackground({ health = null, dom = null, executeScriptResult = undef
         },
         set(obj) {
           Object.assign(store, obj);
+          return Promise.resolve();
+        },
+      },
+      // storage.session (REBOOT FIX): in-memory, survives worker/background
+      // restarts, CLEARED on browser restart. `sessionMarker: false` wipes it,
+      // simulating a browser restart (background.js detectBrowserRestart).
+      session: {
+        get(keys) {
+          if (Array.isArray(keys)) {
+            const out = {};
+            for (const k of keys) if (Object.prototype.hasOwnProperty.call(sess, k)) out[k] = sess[k];
+            return Promise.resolve(out);
+          }
+          return Promise.resolve(Object.prototype.hasOwnProperty.call(sess, keys) ? { [keys]: sess[keys] } : {});
+        },
+        set(obj) {
+          Object.assign(sess, obj);
           return Promise.resolve();
         },
       },
@@ -243,12 +279,15 @@ function loadBackground({ health = null, dom = null, executeScriptResult = undef
 
   return {
     store,
+    sess,
     st,
     calls,
     setTab: (t) => { currentTab = t; },
     // FIX 2: set the audible (playing-video) tabs the stubbed query reports.
     setAudibleTabs: (arr) => { st.audibleTabs = arr || []; },
     fireActivated: (info) => listeners.onActivated.forEach((fn) => fn(info)),
+    // REBOOT FIX: a tabs.onUpdated event (URL/title change) for any tab.
+    fireUpdated: (tabId, changeInfo) => listeners.onUpdated.forEach((fn) => fn(tabId, changeInfo)),
     // FIX 2: a tab closes (tabs.onRemoved) — fires the removal listener.
     fireRemoved: (tabId) => listeners.onRemoved.forEach((fn) => fn(tabId)),
     // Deliver a content-script channel message from the given tab (sender.tab.id).
@@ -1709,6 +1748,137 @@ console.log(`smoke: background.js target modes (brand=${EXPECTED_BRAND})`);
   );
   check("owner: LIVE stream owner-scoped DOM anchor → owner (no ytInitialData needed)",
     s8 === "Lofi Girl", JSON.stringify(s8));
+}
+
+// 24. REBOOT FIX — browser restart with persisted previous-session state
+// (storage.session cleared): the pre-restart segment closes CAPPED at
+// last-alive + tail (never a reboot-spanning duration the agent would merge
+// into the old row) and a FRESH segment opens at the current time — even when
+// the session-restored tab has the SAME tab id + url as the persisted state
+// (the reported "stuck on the last page I viewed before the reboot" bug).
+{
+  const allEvents = (env) => env.calls.fetch
+    .filter((c) => (c.opts?.method ?? "GET") === "POST")
+    .flatMap((c) => JSON.parse(c.opts.body).events || []);
+  const t0 = Date.now();
+  const OLD_URL = "https://old.example/pre-reboot-page";
+  const env = loadBackground({ sessionMarker: false }); // browser restart: session storage wiped
+  // Seeded synchronously — the startup chain's storage reads run as microtasks
+  // after this assignment (same pattern as scenarios 14/15/16).
+  env.store.timeTrackerState = JSON.stringify({
+    states: { 1: { tabId: 1, url: OLD_URL, title: "Pre reboot", startMs: t0 - 3_600_000, lastSentAt: t0 - 3_600_000, detail: null, detailKind: null, pendingDetail: false, openSeq: 7 } },
+    queue: [],
+  });
+  env.setTab({ id: 1, url: OLD_URL, title: "Pre reboot" }); // session restore: same tab id + url
+  await sleep(400);
+  const evs = allEvents(env).filter((e) => e.data?.url === OLD_URL);
+  check("reboot: no event claims a duration spanning the reboot gap (> STALE_GAP)",
+    evs.length > 0 && evs.every((e) => e.duration_ms <= 120_000),
+    JSON.stringify(evs.map((e) => [e.timestamp_ms - t0, e.duration_ms])));
+  check("reboot: the pre-restart segment closes capped at last-alive + 60 s tail",
+    evs.some((e) => e.timestamp_ms <= t0 - 3_500_000 && e.duration_ms <= 62_000),
+    JSON.stringify(evs.map((e) => [e.timestamp_ms - t0, e.duration_ms])));
+  check("reboot: a FRESH segment opens at the current time (actual current page state)",
+    evs.some((e) => e.timestamp_ms >= t0 - 5_000 && e.duration_ms === 0),
+    JSON.stringify(evs.map((e) => [e.timestamp_ms - t0, e.duration_ms])));
+}
+
+// 25. REBOOT FIX — tabs.onUpdated has NO tracked-tab guard: a navigation on a
+// tab with no open state (new-tab page after a restart; or a tab that
+// navigated through an untrackable page and back) is picked up promptly via
+// the debounced sync pass — no 60 s alarm needed.
+{
+  const allEvents = (env) => env.calls.fetch
+    .filter((c) => (c.opts?.method ?? "GET") === "POST")
+    .flatMap((c) => JSON.parse(c.opts.body).events || []);
+  const NEW_URL = "https://news.example/article";
+
+  // a) After a browser restart: the focused tab sits on an untrackable page
+  //    (no open state); the user navigates to an http page.
+  const env = loadBackground({ sessionMarker: false });
+  env.store.timeTrackerState = JSON.stringify({ states: {}, queue: [] });
+  env.setTab({ id: 1, url: "chrome://newtab", title: "New Tab" });
+  await sleep(300);
+  env.setTab({ id: 1, url: NEW_URL, title: "Article" });
+  env.fireUpdated(1, { url: NEW_URL, status: "complete", title: "Article" });
+  await sleep(1_200); // 500 ms debounce + sync pass — NO alarm fired
+  check("reboot: navigation on an untracked tab is picked up promptly (no alarm needed)",
+    allEvents(env).some((e) => e.data?.url === NEW_URL),
+    JSON.stringify(allEvents(env).map((e) => e.data?.url)));
+
+  // b) Same session, alive worker: the focused tab navigates through an
+  //    untrackable page (its segment closes) and BACK — the return navigation
+  //    is still tracked promptly.
+  const env2 = loadBackground({ sessionMarker: true });
+  await sleep(300); // startup opens the default tab
+  env2.setTab({ id: 1, url: "chrome://settings", title: "Settings" });
+  env2.fireAlarm(); // sync: tab no longer trackable → segment closes
+  await sleep(300);
+  env2.setTab({ id: 1, url: NEW_URL, title: "Article" });
+  env2.fireUpdated(1, { url: NEW_URL, status: "complete", title: "Article" });
+  await sleep(1_200); // NO alarm after the return navigation
+  check("reboot: navigating back from an untrackable page is tracked promptly (alive worker)",
+    allEvents(env2).some((e) => e.data?.url === NEW_URL),
+    JSON.stringify(allEvents(env2).map((e) => e.data?.url)));
+}
+
+// 26. REBOOT FIX regression guard — a WORKER restart inside the SAME browser
+// session (boot marker intact) CONTINUES the segment (growing heartbeat, old
+// start): no close+reopen churn for the common Chromium worker-kill case.
+{
+  const allEvents = (env) => env.calls.fetch
+    .filter((c) => (c.opts?.method ?? "GET") === "POST")
+    .flatMap((c) => JSON.parse(c.opts.body).events || []);
+  const t0 = Date.now();
+  const URL = "https://example.com/continued";
+  const env = loadBackground({ sessionMarker: true }); // same browser session
+  env.store.timeTrackerState = JSON.stringify({
+    states: { 1: { tabId: 1, url: URL, title: "C", startMs: t0 - 100_000, lastSentAt: t0 - 40_000, detail: null, detailKind: null, pendingDetail: false, openSeq: 3 } },
+    queue: [],
+  });
+  env.setTab({ id: 1, url: URL, title: "C" });
+  await sleep(400);
+  const evs = allEvents(env).filter((e) => e.data?.url === URL);
+  check("reboot guard: same-session worker restart CONTINUES the segment (old start, growing duration)",
+    evs.some((e) => e.timestamp_ms === t0 - 100_000 && e.duration_ms >= 100_000),
+    JSON.stringify(evs.map((e) => [e.timestamp_ms - t0, e.duration_ms])));
+  check("reboot guard: same-session worker restart does NOT close+reopen the segment",
+    !evs.some((e) => e.timestamp_ms >= t0 - 5_000),
+    JSON.stringify(evs.map((e) => [e.timestamp_ms - t0, e.duration_ms])));
+}
+
+// 27. REBOOT FIX with the agent DOWN at startup: no reboot-spanning event
+// enters the buffer; the replay after the agent returns keeps ORIGINAL
+// timestamps (historical events, not re-stamped at replay time).
+{
+  const allEvents = (env) => env.calls.fetch
+    .filter((c) => (c.opts?.method ?? "GET") === "POST")
+    .flatMap((c) => JSON.parse(c.opts.body).events || []);
+  const t0 = Date.now();
+  const staleTs = t0 - 3_600_000;
+  const OLD_URL = "https://old.example/pre-reboot-page";
+  const env = loadBackground({ sessionMarker: false, ingestFail: true }); // agent down at startup
+  env.store.timeTrackerState = JSON.stringify({
+    states: { 1: { tabId: 1, url: OLD_URL, title: "Pre reboot", startMs: staleTs, lastSentAt: staleTs, detail: null, detailKind: null, pendingDetail: false, openSeq: 7 } },
+    queue: [{ timestamp_ms: staleTs, duration_ms: 30_000, data: { url: OLD_URL, title: "Pre reboot", browser: "Test" } }],
+  });
+  env.setTab({ id: 1, url: OLD_URL, title: "Pre reboot" });
+  await sleep(400); // agent down: everything buffers
+  const queued = JSON.parse(env.store.timeTrackerState || '{"queue":[]}').queue || [];
+  check("reboot offline: no reboot-spanning event enters the buffer",
+    queued.every((e) => e.duration_ms <= 120_000),
+    JSON.stringify(queued.map((e) => [e.timestamp_ms - t0, e.duration_ms])));
+  env.st.ingestFail = false; // agent comes back
+  await sleep(1_200); // backoff expires
+  env.fireAlarm();
+  await sleep(400);
+  const replayed = allEvents(env);
+  check("reboot offline: replay keeps ORIGINAL timestamps",
+    replayed.some((e) => e.timestamp_ms === staleTs),
+    JSON.stringify(replayed.map((e) => [e.timestamp_ms - t0, e.duration_ms])));
+  check("reboot offline: replay contains no reboot-spanning event",
+    replayed.every((e) => e.duration_ms <= 120_000),
+    JSON.stringify(replayed.map((e) => [e.timestamp_ms - t0, e.duration_ms])));
 }
 
 console.log(failures === 0 ? "\nsmoke: ALL PASS" : `\nsmoke: ${failures} FAILURE(S)`);

@@ -111,6 +111,17 @@
  *   - Chromium MV3 may kill the idle service worker: state is persisted to
  *     storage.local and rehydrated on restart; listeners are registered
  *     synchronously at top level so events still wake the worker.
+ *   - RESTART CORRECTNESS (the reboot fix): storage.session is in-memory — it
+ *     survives worker restarts but is CLEARED on browser restart — so its boot
+ *     marker detects a BROWSER restart at startup: previous-session segments
+ *     close capped at last-alive + tail (forceCap) and the current tabs reopen
+ *     fresh, so a session-restored tab is never reported as the pre-restart
+ *     page with a reboot-spanning duration. syncTabs ALSO refuses to heartbeat
+ *     a segment whose last heartbeat is older than STALE_GAP_MS (backstop for
+ *     sleep/hibernate and engines without session storage), and tabs.onUpdated
+ *     schedules a sync pass for ANY tab (no tracked-tab guard), so the actual
+ *     current page is picked up promptly after a restart instead of waiting
+ *     for the 60 s alarm.
  */
 
 "use strict";
@@ -420,6 +431,44 @@ function loadState() {
     .catch((err) => console.warn("time-tracker: storage read failed", err));
 }
 
+// --- browser-restart detection (the reboot fix) --------------------------------
+// storage.session is in-memory: it survives service-worker / background-script
+// restarts WITHIN a browser session, but it is CLEARED when the browser
+// restarts (Chrome docs; Firefox 115+ — Bugzillas 1823713/1823714) and when the
+// extension is reloaded/updated. So a MISSING boot marker at startup means the
+// persisted per-tab state is from a PREVIOUS browser session: those segments
+// must be closed — capped at their last-alive moment + tail, because the
+// machine was down during the gap and no time can be claimed for it (forceCap,
+// even for a fast reboot shorter than STALE_GAP_MS) — and the current tabs
+// reopened fresh by the startup syncTabs pass. Without this, a session-restored
+// tab that matches the persisted state (same tab id + url — common: tab ids are
+// re-assigned deterministically after a restart) was heartbeated as if still
+// open, reporting the last page viewed before the restart as the current one
+// with a reboot-spanning duration (the agent merges it into the old row).
+// The STALE_GAP gate in syncTabs is the backstop for engines without
+// storage.session (or a marker that unexpectedly survived). An extension
+// reload/update also clears the marker → one harmless close+reopen boundary
+// (contiguous intervals — time accounting stays correct).
+const SESSION_BOOT_KEY = "tt_boot";
+
+async function detectBrowserRestart() {
+  const area = api.storage && api.storage.session;
+  if (!area || typeof area.get !== "function") return; // no session storage → backstop only
+  let fresh = false;
+  try {
+    const s = await Promise.resolve(area.get(SESSION_BOOT_KEY));
+    fresh = !(s && s[SESSION_BOOT_KEY]);
+  } catch (err) {
+    return; // read failure → backstop only
+  }
+  try {
+    area.set({ [SESSION_BOOT_KEY]: Date.now() });
+  } catch (err) { /* marker write failure → backstop only */ }
+  if (!fresh) return; // same browser session (worker restart): keep the segments
+  const now = Date.now();
+  for (const key of Object.keys(states)) closeTab(Number(key), now, true);
+}
+
 // --- event buffering + serialized delivery -----------------------------------
 
 function sameData(a, b) {
@@ -663,9 +712,14 @@ function eventData(state) {
 
 /** Close ONE tab's open segment (FIX 2: per-tab). Called when the tab lost BOTH
  *  focus and audio (no longer concurrently active), when its URL/title changed
- *  (close + reopen), when its tab was removed, or when the browser lost focus
- *  (all segments close — the away time isn't counted). */
-function closeTab(tabId, now) {
+ *  (close + reopen), when its tab was removed, when the browser lost focus
+ *  (all segments close — the away time isn't counted), or at startup when a
+ *  BROWSER RESTART is detected (see detectBrowserRestart — forceCap).
+ *  forceCap: the browser session itself ended (reboot fix) — cap the segment at
+ *  last-alive + tail REGARDLESS of the gap size, because the machine was down
+ *  during the gap and no time can be claimed for it (even a fast reboot shorter
+ *  than STALE_GAP_MS). */
+function closeTab(tabId, now, forceCap) {
   const st = states[tabId];
   if (!st || st.startMs == null) return;
   const { startMs, lastSentAt } = st;
@@ -673,7 +727,7 @@ function closeTab(tabId, now) {
   // If heartbeats stopped a while ago (worker killed / browser closed), don't
   // claim time beyond the last known-alive moment + a small tail.
   const lastAlive = lastSentAt || startMs;
-  if (now - lastAlive > STALE_GAP_MS) {
+  if (forceCap || now - lastAlive > STALE_GAP_MS) {
     end = Math.min(end, lastAlive + STALE_TAIL_MS);
   }
   const data = eventData(st); // carries detail when the page had one
@@ -1045,6 +1099,18 @@ async function syncTabs() {
       // URL or title changed: close + reopen so heartbeat-merge data stays consistent.
       closeTab(tabId, now);
       openTab(tab, now);
+    } else if (now - (st.lastSentAt || st.startMs) > STALE_GAP_MS) {
+      // RESTART STALENESS (reboot fix — backstop): this segment's last heartbeat
+      // is older than STALE_GAP_MS, so the worker/browser was DEAD and the
+      // segment must NOT be continued as if the page were still open — that is
+      // the reboot bug (the last page viewed before the restart keeps being
+      // reported as the current one, with a duration spanning the gap; the
+      // agent merges it into the old row). Close it capped at last-alive + tail
+      // and reopen a FRESH segment at the current time. detectBrowserRestart()
+      // is the primary fix; this gate also covers sleep/hibernate excursions
+      // and engines where the session marker is unavailable.
+      closeTab(tabId, now);
+      openTab(tab, now);
     } else {
       // Same page: extend the growing event if due. E5 (per-tab) — a forced first emit
       // after a worker restart bypasses the 30 s gate for THIS tab; the per-state flag
@@ -1164,9 +1230,16 @@ api.tabs.onActivated.addListener((activeInfo) => schedule(async () => {
 }));
 
 api.tabs.onUpdated.addListener((tabId, changeInfo) => {
-  // FIX 2: any TRACKED tab (focused OR audible background) — a URL/title change on
-  // an audible tab must close + reopen its segment just like the focused tab's.
-  if (!states[tabId]) return;
+  // NO tracked-tab guard (reboot fix): a URL/title change on a tab with no open
+  // state — right after startup / worker restart, after the tab navigated
+  // through an untrackable page and back, or after a browser restart re-assigned
+  // tab ids — must STILL schedule a sync pass. The old `if (!states[tabId])
+  // return` guard dropped exactly those events, so the actual current page went
+  // untracked until the 60 s alarm ("stuck on the last page" / browsing not
+  // reported). FIX 2 (tracked tabs) still works: a URL/title change on a tracked
+  // tab closes + reopens its segment via the sync pass. syncTabs is debounced
+  // (500 ms) and idempotent (it reconciles the desired set), so extra passes
+  // from background tabs are cheap and never duplicate or mis-order events.
   const urlChanged = typeof changeInfo.url === "string";
   const titleSettled = changeInfo.status === "complete" && typeof changeInfo.title === "string";
   if (urlChanged || titleSettled) scheduleRecheck();
@@ -1229,6 +1302,7 @@ loaded = loadTarget()
     if (target.mode === "server") return resolveDeviceId();
   })
   .then(() => loadState())
+  .then(() => detectBrowserRestart()) // reboot fix: previous-session segments close capped
   .then(() => {
     // A worker killed mid detail-hold leaves `pendingDetail` persisted: clear it for
     // EVERY tracked tab so syncTabs emits each page's first event right away (URL-only
