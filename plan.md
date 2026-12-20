@@ -1239,3 +1239,30 @@ component; rebuild agent exe + server image + reload extension after fixes land.
 
 ### 20.5 Status log
 - [ ] 2026-12-16: ยง20 audit fix plan written; Fix-S/Fix-A/Fix-E dispatched (P1 first).
+---
+
+## 21 — Restart / shutdown robustness + tray menu fix (2026-12-17)
+
+User reports after PC off?on: server shows a bogus shell process ("StartMenuExperienceHost") with a multi-hour elapsed, 0 devices/active, and the PC-off?on gap is not recorded as idle; the taskbar tray menu renders as an empty white bar (no Quit/options).
+
+### 21.1 Shell/system process skip (agent)
+- The window watcher must treat Windows shell/system hosts as NON-activity: skip exes like `StartMenuExperienceHost.exe`, `ShellExperienceHost.exe`, `SearchHost.exe`, `StartMenuHost.exe`, `ShellHost.exe`, `RuntimeBroker.exe`, `TextInputHost.exe`, `SearchProtocolHost.exe`, `SearchFilterHost.exe`, `Conhost.exe`, `LockApp.exe`, `LogonUI.exe` (never emit rows for them).
+- Prevents bogus "StartMenuExperienceHost 9h" rows.
+
+### 21.2 Shutdown/off?on gap recorded as IDLE (agent + server)
+- On agent startup: compute the gap = now - last_event_ts. If gap > idle threshold: close any open segment at its start (do NOT let it span the off period) and emit an IDLE event covering [gap_start, gap_end] so the in-between time is idle on the server (not active/sleep). Seed the idle watcher's clock so the gap isn't double-counted.
+- Server: treat a reporting gap as idle in analytics (open-segment/idle union) so the dashboard shows the gap as idle, and /current doesn't show a stale multi-hour app.
+
+### 21.3 Tray menu fix (agent)
+- The tray context menu renders as an empty white bar. Fix the Shell_NotifyIcon menu handling: ensure the popup menu is created and tracked on WM_CONTEXTMENU (or the tray callback message) so the options (Open status / Pause / Resume / Quit) appear and are clickable. Verify the menu is not empty.
+
+### 21.4 Idle correctness while PC on
+- Confirm idle detection works while the PC is on but the user is inactive (GetLastInputInfo), and the idle gap from 21.2 merges correctly with ongoing idle.
+
+### 21.5 Phases + assignment
+- Investigate (Q4B): read server db + agent db + sources; identify the exact error rows (StartMenuExperienceHost span, 0 devices, gap handling) and report.
+- Implement (Q4SUB): 21.1 + 21.2 + 21.3 + 21.4 fixes; tests; rebuild exe.
+- Orchestrator: verify + rebuild + publish.
+
+### 21.6 Status log
+- [ ] 2026-12-17: ง21 written; Q4B investigate + Q4SUB implement dispatched.
